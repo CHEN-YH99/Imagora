@@ -1,4 +1,4 @@
-import { aspectRatios, type AspectRatio, type ImageGenerationSnapshot } from "@imagora/shared";
+import { aspectRatios, resolveImageProtocolUrl, type AspectRatio, type ImageGenerationSnapshot } from "@imagora/shared";
 import { createHash } from "node:crypto";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
@@ -37,6 +37,7 @@ export interface ImageModelDiscoveryStatus {
 function fingerprint(channel: ImageChannelConfig): string {
   const identity = [channel.name, channel.baseUrl, channel.apiKey];
   if (channel.manualModel) identity.push(channel.manualModel);
+  if (channel.protocol) identity.push(JSON.stringify(channel.protocol));
   return createHash("sha256").update(JSON.stringify(identity)).digest("hex");
 }
 
@@ -228,11 +229,14 @@ export class ImageModelDiscovery {
     await (this.options.validateBaseUrl ?? assertSafeImageChannelBaseUrl)(channel.baseUrl);
     let text: string;
     try {
-      const response = await (this.options.fetch ?? fetch)(channel.baseUrl + "/models", {
-        headers: { Authorization: "Bearer " + channel.apiKey, Accept: "application/json" },
-        signal: AbortSignal.timeout(this.options.timeoutMs ?? 10_000),
-        redirect: "error"
-      });
+      const response = await (this.options.fetch ?? fetch)(
+        resolveImageProtocolUrl(channel.baseUrl, channel.protocol?.modelsPath ?? "/models"),
+        {
+          headers: { Authorization: "Bearer " + channel.apiKey, Accept: "application/json" },
+          signal: AbortSignal.timeout(this.options.timeoutMs ?? 10_000),
+          redirect: "error"
+        }
+      );
       if (!response.ok) throw await modelDirectoryHttpError(response);
       text = await response.text();
     } catch (error) {
@@ -411,14 +415,17 @@ export class ImageModelDiscovery {
     return {
       version: 1,
       model: snapshotModel,
-      channels: candidates.map(({ name, baseUrl, priority, upstreamModel, costCentsPerImage, aspectRatios }) => ({
-        name,
-        baseUrl,
-        priority,
-        upstreamModel,
-        costCentsPerImage,
-        aspectRatios
-      }))
+      channels: candidates.map(
+        ({ name, baseUrl, priority, upstreamModel, costCentsPerImage, aspectRatios, protocol }) => ({
+          name,
+          baseUrl,
+          priority,
+          upstreamModel,
+          costCentsPerImage,
+          aspectRatios,
+          ...(protocol ? { protocol: structuredClone(protocol) } : {})
+        })
+      )
     };
   }
 
@@ -500,11 +507,14 @@ export class ImageModelDiscovery {
   private requestDirectory(target: DiscoveryTarget) {
     const channel = this.currentChannel(target);
     if (!channel) return undefined;
-    return (this.options.fetch ?? fetch)(channel.baseUrl + "/models", {
-      headers: { Authorization: "Bearer " + channel.apiKey, Accept: "application/json" },
-      signal: AbortSignal.timeout(this.options.timeoutMs ?? 10_000),
-      redirect: "error"
-    });
+    return (this.options.fetch ?? fetch)(
+      resolveImageProtocolUrl(channel.baseUrl, channel.protocol?.modelsPath ?? "/models"),
+      {
+        headers: { Authorization: "Bearer " + channel.apiKey, Accept: "application/json" },
+        signal: AbortSignal.timeout(this.options.timeoutMs ?? 10_000),
+        redirect: "error"
+      }
+    );
   }
 
   private pruneCatalogs(targets: DiscoveryTarget[]) {

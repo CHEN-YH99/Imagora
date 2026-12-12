@@ -87,6 +87,7 @@ export interface ImageGenerationSnapshot {
   channels: Array<{
     name: string;
     baseUrl: string;
+    protocol?: import("./image-protocol.js").ImageChannelProtocol;
     priority: number;
     upstreamModel?: string;
     costCentsPerImage?: number;

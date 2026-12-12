@@ -272,7 +272,7 @@ async function processClaimedTask(claimedTask: ClaimedTask): Promise<void> {
   });
   let outcome: TaskExecutionResult;
   try {
-    outcome = await executeTask(claimedTask, reporter.report);
+    outcome = await executeTask(claimedTask, reporter.report, reporter.recordUpstreamTask);
   } finally {
     await reporter.close();
   }
@@ -289,7 +289,8 @@ interface ImageDeliveryFailure {
 
 async function executeTask(
   { task, referenceImageUrl }: ClaimedTask,
-  reportProgress: ReportGenerationProgress
+  reportProgress: ReportGenerationProgress,
+  recordUpstreamTask: (task: { imageIndex: number; channelName: string; taskId: string }) => Promise<void>
 ): Promise<TaskExecutionResult> {
   const createdImages: GeneratedImage[] = [];
   const imageFailures: ImageDeliveryFailure[] = [];
@@ -317,6 +318,7 @@ async function executeTask(
       onStage: ({ stage, imageIndex }) =>
         reportProgress({ stage }, { index: imageIndex, step: stage === "GENERATING" ? 1 : 2 }),
       onProgress: ({ completedImages }) => reportProgress({ generatedImages: completedImages }),
+      onUpstreamTask: recordUpstreamTask,
       async onImage(image) {
         let createdImage: GeneratedImage | undefined;
         try {

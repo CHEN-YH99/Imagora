@@ -9,10 +9,25 @@ import {
   withRequestImageChannels,
   IMAGE_CHANNEL_LEASE_TTL_MS
 } from "../image-model-discovery.js";
-import type { Plan, SafetyAppeal, SafetyRule } from "@imagora/shared";
+import {
+  parseImageChannelProtocol,
+  type ImageChannelProtocol,
+  type Plan,
+  type SafetyAppeal,
+  type SafetyRule
+} from "@imagora/shared";
 import type { ApiRouteApp, ApiRouteContext } from "./types.js";
 import { z } from "zod";
 import type { FastifyRequest } from "fastify";
+
+const imageProtocolSchema = z.unknown().transform((value, context) => {
+  try {
+    return parseImageChannelProtocol(value) ?? null;
+  } catch (error) {
+    context.addIssue({ code: "custom", message: error instanceof Error ? error.message : "接口协议配置无效。" });
+    return z.NEVER;
+  }
+});
 
 const customImageChannelInputSchema = z
   .object({
@@ -30,7 +45,8 @@ const customImageChannelInputSchema = z
       .max(160)
       .regex(/^[^\r\n\0]+$/)
       .optional(),
-    leaseId: z.string().uuid()
+    leaseId: z.string().uuid(),
+    protocol: imageProtocolSchema.optional()
   })
   .strict();
 
@@ -61,7 +77,8 @@ const persistentImageChannelCreateSchema = z
       .regex(/^[^\r\n\0]*$/)
       .optional(),
     priority: z.number().int().min(0).max(10_000).default(50),
-    enabled: z.boolean().default(true)
+    enabled: z.boolean().default(true),
+    protocol: imageProtocolSchema.optional()
   })
   .strict();
 
@@ -82,7 +99,8 @@ const persistentImageChannelPatchSchema = z
       .regex(/^[^\r\n\0]*$/)
       .optional(),
     priority: z.number().int().min(0).max(10_000).optional(),
-    enabled: z.boolean().optional()
+    enabled: z.boolean().optional(),
+    protocol: imageProtocolSchema.optional()
   })
   .strict()
   .refine((value) => Object.keys(value).length > 0, "至少修改一项线路配置。");
@@ -164,7 +182,11 @@ export function registerAdminRoutes(app: ApiRouteApp, context: ApiRouteContext):
         models: catalog.channel === customChannel?.name ? [] : catalog.models,
         discovery: imageModelDiscovery.status(),
         customChannel: customChannel
-          ? { baseUrl: customChannel.baseUrl, apiKeyConfigured: true }
+          ? {
+              baseUrl: customChannel.baseUrl,
+              apiKeyConfigured: true,
+              ...(customChannel.protocol ? { protocol: customChannel.protocol } : {})
+            }
           : { baseUrl: "", apiKeyConfigured: false },
         customModels: customCatalog?.models ?? [],
         manualModel: customCatalog?.manualModel ?? null
@@ -192,6 +214,7 @@ export function registerAdminRoutes(app: ApiRouteApp, context: ApiRouteContext):
         enabled: channel.enabled,
         apiKeyConfigured: channel.apiKeyConfigured,
         manualModel,
+        protocol: channel.protocol ?? null,
         lastVerifiedAt: channel.lastVerifiedAt ? new Date(channel.lastVerifiedAt).toISOString() : null,
         models,
         discovery: discovery.channels.find((entry) => entry.name === channel.name) ?? {
@@ -208,6 +231,7 @@ export function registerAdminRoutes(app: ApiRouteApp, context: ApiRouteContext):
     baseUrl: string;
     apiKey: string;
     model?: string;
+    protocol?: ImageChannelProtocol | null;
     priority: number;
     enabled: boolean;
   }) {
@@ -220,7 +244,8 @@ export function registerAdminRoutes(app: ApiRouteApp, context: ApiRouteContext):
             apiKey: input.apiKey,
             ...(input.model ? { manualModel: input.model } : {}),
             priority: input.priority,
-            enabled: input.enabled
+            enabled: input.enabled,
+            protocol: input.protocol
           }
         ])
       );
@@ -343,6 +368,7 @@ export function registerAdminRoutes(app: ApiRouteApp, context: ApiRouteContext):
       baseUrl: input.baseUrl ?? current.baseUrl,
       apiKey: input.apiKey ?? current.apiKey,
       model: input.model === undefined ? current.manualModel : input.model || undefined,
+      protocol: input.protocol === undefined ? current.protocol : input.protocol,
       priority: input.priority ?? current.priority,
       enabled: input.enabled ?? current.enabled
     });
@@ -351,12 +377,18 @@ export function registerAdminRoutes(app: ApiRouteApp, context: ApiRouteContext):
       (input.enabled === true ||
         input.baseUrl !== undefined ||
         input.apiKey !== undefined ||
-        input.model !== undefined);
-    const hasEndpointChange = input.baseUrl !== undefined || input.apiKey !== undefined || input.model !== undefined;
+        input.model !== undefined ||
+        input.protocol !== undefined);
+    const hasEndpointChange =
+      input.baseUrl !== undefined ||
+      input.apiKey !== undefined ||
+      input.model !== undefined ||
+      input.protocol !== undefined;
     const patch: Parameters<typeof imageChannelConfigStore.updatePersistentIfUnchanged>[2] = {
       ...(input.baseUrl !== undefined ? { baseUrl: merged.baseUrl } : {}),
       ...(input.apiKey !== undefined ? { apiKey: merged.apiKey } : {}),
       ...(input.model !== undefined ? { manualModel: merged.manualModel ?? "" } : {}),
+      ...(input.protocol !== undefined ? { protocol: merged.protocol ?? null } : {}),
       ...(input.priority !== undefined ? { priority: merged.priority } : {}),
       ...(input.enabled !== undefined ? { enabled: merged.enabled } : {}),
       ...(hasEndpointChange ? { lastVerifiedAt: null } : {})
@@ -372,6 +404,7 @@ export function registerAdminRoutes(app: ApiRouteApp, context: ApiRouteContext):
           baseUrl: current.baseUrl,
           apiKey: current.apiKey,
           manualModel: current.manualModel,
+          protocol: current.protocol,
           priority: current.priority,
           enabled: current.enabled
         },
@@ -424,6 +457,7 @@ export function registerAdminRoutes(app: ApiRouteApp, context: ApiRouteContext):
           baseUrl: current.baseUrl,
           apiKey: current.apiKey,
           manualModel: current.manualModel,
+          protocol: current.protocol,
           priority: current.priority,
           enabled: current.enabled
         },
@@ -492,7 +526,8 @@ export function registerAdminRoutes(app: ApiRouteApp, context: ApiRouteContext):
             apiKey: input.apiKey,
             ...(input.model ? { manualModel: input.model } : {}),
             priority: 50,
-            enabled: true
+            enabled: true,
+            protocol: input.protocol
           }
         ])
       );

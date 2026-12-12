@@ -97,6 +97,7 @@ export type {
   ProviderModelConfig,
   ImageGenerationSnapshot
 } from "./image-models.js";
+export * from "./image-protocol.js";
 
 export type GenerationProgressStage = "QUEUED" | "GENERATING" | "RECEIVING" | "REVIEWING" | "SAVING" | "COMPLETED";
 
@@ -108,6 +109,8 @@ export interface GenerationProgressSnapshot {
   generatedImages: number;
   reviewedImages: number;
   savedImages: number;
+  /** 已接纳的上游异步任务，用于排障与恢复，不包含凭据。 */
+  upstreamTasks?: Array<{ imageIndex: number; channelName: string; taskId: string }>;
   updatedAt: string;
 }
 

@@ -111,6 +111,43 @@ test("persistent channel create is atomic and compare-and-set updates require th
   assert.equal((await fixture.store.read())[0].lastVerifiedAt, undefined);
 });
 
+test("persistent protocols survive reload, partial edits, revision checks and reset without exposing credentials", async (t) => {
+  const fixture = await createFixture(t);
+  const protocol = {
+    version: 1,
+    generationPath: "/render",
+    responseFormat: "url",
+    result: { path: "output.url", format: "url" }
+  };
+  const config = {
+    name: "configured",
+    baseUrl: "https://provider.example/v1",
+    apiKey: "protocol-provider-secret",
+    priority: 1,
+    enabled: true,
+    protocol
+  };
+  await fixture.store.createPersistent(config);
+  assert.deepEqual((await fixture.store.read())[0].protocol, protocol);
+  const metadata = await fixture.store.readMetadata();
+  assert.deepEqual(metadata[0].protocol, protocol);
+  assert.doesNotMatch(JSON.stringify(metadata), /protocol-provider-secret|encryptedApiKey/);
+  assert.equal(
+    await fixture.store.updatePersistentIfUnchanged(
+      config.name,
+      { ...config, protocol: { version: 1 } },
+      { enabled: false }
+    ),
+    false
+  );
+  assert.equal(await fixture.store.updatePersistentIfUnchanged(config.name, config, { priority: 2 }), true);
+  assert.deepEqual((await fixture.store.read())[0].protocol, protocol);
+  assert.equal(await fixture.store.updatePersistent(config.name, { protocol: null }), true);
+  assert.equal((await fixture.store.read())[0].protocol, undefined);
+  const saved = await readFile(fixture.filePath, "utf8");
+  assert.doesNotMatch(saved, /protocol-provider-secret/);
+});
+
 async function createFixture(t, env = {}) {
   const directory = await mkdtemp(join(tmpdir(), "imagora-image-channel-persistent-"));
   const filePath = join(directory, "channels.json");

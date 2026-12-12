@@ -1,4 +1,4 @@
-import type { AspectRatio } from "@imagora/shared";
+import { parseImageChannelProtocol, type AspectRatio, type ImageChannelProtocol } from "@imagora/shared";
 import { lookup } from "node:dns/promises";
 import { isIP } from "node:net";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -12,6 +12,7 @@ export interface ImageChannelConfig {
   upstreamModel?: string;
   /** 管理员在线路目录不可用时明确填写的型号。 */
   manualModel?: string;
+  protocol?: ImageChannelProtocol;
   /** 数值越小越优先，同值按声明顺序 */
   priority: number;
   enabled: boolean;
@@ -180,6 +181,7 @@ function normalizeChannelEntry(
     apiKey,
     ...(upstreamModel ? { upstreamModel } : {}),
     ...(manualModel ? { manualModel } : {}),
+    ...(record.protocol == null ? {} : { protocol: parseImageChannelProtocol(record.protocol) }),
     priority: readOptionalPriority(record.priority, index, name) ?? index,
     enabled: record.enabled === undefined ? true : readBoolean(record.enabled, index, name),
     ...(costCentsPerImage === undefined ? {} : { costCentsPerImage })
