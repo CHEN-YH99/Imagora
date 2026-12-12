@@ -112,7 +112,7 @@ async function loginAdmin() {
 
   const response = await fetch(`${apiBaseUrl}/api/auth/login`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", Origin: new URL(webBaseUrl).origin },
     body: JSON.stringify({
       email: adminEmail,
       password: adminPassword,
@@ -465,7 +465,7 @@ async function getJson(url, options = {}) {
 async function postJson(url, body, options = {}) {
   const response = await fetch(url, {
     method: "POST",
-    headers: { "Content-Type": "application/json", ...(options.headers ?? {}) },
+    headers: { "Content-Type": "application/json", Origin: new URL(webBaseUrl).origin, ...(options.headers ?? {}) },
     body: JSON.stringify(body)
   });
   const payload = await response.json();

@@ -640,7 +640,7 @@ test("API 切换保留首页跳转、刷新、报价与任务线路", async ({ p
   const models = page.getByRole("combobox", { name: "选择模型", exact: true });
   await expect(models.locator("option")).toHaveText(["GPT Image 2", "gpt-image-2-4k"]);
   await expect(models.locator("optgroup")).toHaveCount(0);
-  await api.getByRole("button", { name: "备用线路1", exact: true }).click();
+  await api.getByRole("button", { name: "备用 API", exact: true }).click();
   await expect(models).toHaveValue("xai:grok-imagine-image");
   await expect(models.locator("option")).toHaveText(["Grok Imagine"]);
   await page.getByRole("button", { name: "生成预览", exact: true }).click();
@@ -703,7 +703,7 @@ test("API 快速切换隔离迟到目录，维护与失效线路可恢复", asyn
   await selectChannel(page, "backup");
   await expect(page.getByText("备用目录正在维护，请稍后重试。", { exact: true }).first()).toBeVisible();
   await expect(model).toBeDisabled();
-  await expect(model.locator("option")).toHaveText(["请选择模型"]);
+  await expect(model.locator("option")).toHaveText(["该线路模型目录不可用"]);
   await page.goto("/generate?channel=removed");
   // 无法读取已失效线路的目录时，仍可选择默认线路来恢复。
   await selectChannel(page, "");
@@ -919,15 +919,15 @@ test("生成进度显示真实阶段和耗时，不推算百分比，断线与�
   };
   const readsBeforePush = reads;
   await push();
-  await expect(stages.getByRole("listitem", { name: "接收：已完成" })).toBeVisible();
+  await expect(stages.getByRole("listitem", { name: "接收：进行中" })).toBeVisible();
   expect(reads).toBe(readsBeforePush);
-  await expect(card.getByText("已返回，待审核", { exact: true })).toBeVisible();
+  await expect(card.getByText("接收图片中", { exact: true })).toBeVisible();
   await expect(second).toContainText("等待模型返回");
   await expect(activity).toContainText("已接收 1 / 4 张");
   await expect(stages.getByRole("listitem", { name: "审核：未开始" })).toBeVisible();
   const beforeReload = await elapsed.innerText();
   await page.reload();
-  await expect(stages.getByRole("listitem", { name: "接收：已完成" })).toBeVisible();
+  await expect(stages.getByRole("listitem", { name: "接收：进行中" })).toBeVisible();
   await expect(elapsed).toHaveText(beforeReload);
   snapshot = {
     ...snapshot,
@@ -942,7 +942,7 @@ test("生成进度显示真实阶段和耗时，不推算百分比，断线与�
     ...snapshot,
     progress: {
       ...snapshot.progress,
-      imageSteps: [4, 3, 3, 3],
+      imageSteps: [5, 3, 3, 3],
       sequence: 5,
       stage: "SAVING",
       reviewedImages: 4,
@@ -1596,6 +1596,7 @@ test("临时 API 页面保留去重 URL 历史，SPA 导航保活且刷新和新
         return route.fallback();
       }
       const leaseId = request.headers()["x-image-channel-lease"] ?? "";
+      if (path === "/api/admin/generation/channels") return fulfillData(route, { channels: [] });
       if (request.method() === "GET") return fulfillData(route, snapshot(leaseId));
       const body = request.postDataJSON() as { leaseId: string; baseUrl?: string; apiKey?: string };
       expect(body.leaseId).toBe(leaseId);
@@ -2687,7 +2688,7 @@ test("未确认比例显示禁用原因，刷新能力后恢复报价与提交",
   await page.screenshot({ path: testInfo.outputPath("blocked-model-375.png"), fullPage: true });
   holdRefresh = true;
   await channelSelector(page);
-  await page.getByRole("button", { name: "刷新模型", exact: true }).click();
+  await page.getByRole("button", { name: "刷新模型目录", exact: true }).click();
   await expect(page.getByRole("combobox", { name: "模型", exact: true })).toBeDisabled();
   await expect(submit).toBeDisabled();
   supported = true;
@@ -2740,12 +2741,12 @@ test("重试提交会重新发送请求，模型能力失效时改为更新模�
   await expect.poll(() => submissions).toBe(2);
   supported = false;
   await channelSelector(page);
-  await page.getByRole("button", { name: "刷新模型", exact: true }).click();
+  await page.getByRole("button", { name: "刷新模型目录", exact: true }).click();
   await expect(submit).toBeDisabled();
   await expect(page.locator(".chat-composer-hint")).toContainText("该型号的可用画面比例尚未确认");
   expect(submissions).toBe(2);
   supported = true;
-  await page.getByRole("button", { name: "刷新模型", exact: true }).click();
+  await page.getByRole("button", { name: "刷新模型目录", exact: true }).click();
   await expect(submit).toBeEnabled();
   await submit.click();
   await expect.poll(() => submissions).toBe(3);
@@ -2761,9 +2762,9 @@ async function selectChannel(page: Page, channel: string) {
   if (new URL(page.url()).pathname === "/") {
     await page
       .getByRole("group", { name: "API 线路", exact: true })
-      .getByRole("button", { name: channel === "main" ? "主线路" : "备用线路1", exact: true })
+      .getByRole("button", { name: channel === "main" ? "主线路 API" : "备用 API", exact: true })
       .click();
     return;
   }
-  await (await channelSelector(page)).selectOption(channel);
+  await (await channelSelector(page)).selectOption(channel || "main");
 }

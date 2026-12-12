@@ -256,7 +256,14 @@ test("postgres stream batches 100 subscriptions and omits unchanged image and re
     const tasks = users.map((user) => taskData(user.id));
     await prisma.session.createMany({ data: sessions });
     await prisma.generationTask.createMany({ data: tasks });
-    await prisma.generatedImage.createMany({ data: tasks.map((task) => imageData(task)) });
+    const images = tasks.map((task) => imageData(task));
+    await prisma.generatedImage.createMany({ data: images });
+    await prisma.imageFavorite.createMany({
+      data: [
+        { userId: users[0].id, imageId: images[0].id },
+        { userId: users[0].id, imageId: images[1].id }
+      ]
+    });
     await prisma.creditLedgerEntry.createMany({
       data: tasks.map((task) => ledgerData(task.userId, "REFUND", 1, task.id))
     });
@@ -267,9 +274,16 @@ test("postgres stream batches 100 subscriptions and omits unchanged image and re
     assert.equal(data.generationTasks.length, 100);
     assert.equal(data.generatedImages.length, 100);
     assert.equal(data.creditLedgerEntries.length, 100);
+    assert.equal(data.generatedImages.find((image) => image.id === images[0].id).favorite, true);
+    assert.equal(data.generatedImages.find((image) => image.id === images[1].id).favorite, false);
     assert.ok(!data.generationTasks.some((task) => task.userId === users[100].id || task.userId === users[101].id));
     const selects = queries.filter((entry) => /^SELECT\b/.test(entry.query));
-    assert.ok(selects.length >= 4 && selects.length <= 5, `100 subscriptions issued ${selects.length} SELECTs`);
+    // 收藏关联额外增加一次批量查询，查询总数不随订阅数量增长。
+    assert.ok(selects.length >= 4 && selects.length <= 6, `100 subscriptions issued ${selects.length} SELECTs`);
+    const favoriteQueries = selects.filter((entry) => /FROM "public"\."image_favorites"/.test(entry.query));
+    assert.equal(favoriteQueries.length, 1);
+    assert.match(favoriteQueries[0].query, /"user_id" IN/);
+    assert.match(favoriteQueries[0].query, /"image_id" IN/);
     assert.ok(!selects.some((entry) => /FROM "public"\."(plans|orders|user_credit_accounts)"/.test(entry.query)));
     queries.length = 0;
     const unchanged = await store.readGenerationStream({

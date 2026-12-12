@@ -23,8 +23,7 @@ function fetchCatalog(channel: string, force = false): Promise<ImageModelCatalog
   const requestKey = (getImageChannelSession()?.leaseId ?? "") + ":" + channel;
   const current = pending.get(requestKey);
   if (current && !force) return current;
-  let request: Promise<ImageModelCatalog>;
-  request = apiFetch<ImageModelCatalog>(
+  const request: Promise<ImageModelCatalog> = apiFetch<ImageModelCatalog>(
     "/api/generation/models" + (channel ? "?channel=" + encodeURIComponent(channel) : "")
   ).then(
     (catalog) => {
@@ -114,9 +113,7 @@ export function useImageModelCatalog(initialChannel?: string | null) {
         const sameChannel = previous.requestKey === channel;
         return {
           requestKey: channel,
-          catalog: sameChannel
-            ? previous.catalog
-            : { ...previous.catalog, channel, models: [], defaultModel: null },
+          catalog: sameChannel ? previous.catalog : { ...previous.catalog, channel, models: [], defaultModel: null },
           loading: false,
           error:
             sameChannel && previous.catalog.models.length && message === "该线路模型列表加载失败，请重试。"

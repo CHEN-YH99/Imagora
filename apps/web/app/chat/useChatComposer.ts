@@ -34,11 +34,7 @@ export function useChatComposer(
   const draftKey = `imagora:chat-draft:${session.user?.id ?? "guest"}:${conversationId ?? legacyTaskId ?? "new"}`;
   const lastTask = session.thread.tasks.at(-1);
   const parent = parentOverride === undefined ? (lastTask ?? null) : parentOverride;
-  const model =
-    (catalogState.catalog.models.some((item) => item.id === requestedModel) ? requestedModel : "") ||
-    catalogState.preferredModel ||
-    catalogState.catalog.defaultModel ||
-    "";
+  const model = requestedModel || catalogState.preferredModel || catalogState.catalog.defaultModel || "";
   const selectedModel = catalogState.catalog.models.find((item) => item.id === model);
   const quality = selectedModel?.qualities.includes("standard")
     ? "standard"

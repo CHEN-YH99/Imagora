@@ -20,11 +20,11 @@
     "@imagora/queue": "0.1.0",
     "@imagora/safety": "0.1.0",
     "@imagora/shared": "0.1.0",
-    "fastify": "5.12.5",
+    "fastify": "5.12.9",
     "ioredis": "^5.10.1",
     "pino": "9.14.0",
     "pino-pretty": "12.1.0",
-    "zod": "^3.24.1"
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@types/node": "^22.10.5",
