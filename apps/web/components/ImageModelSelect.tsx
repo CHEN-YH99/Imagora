@@ -1,6 +1,6 @@
 "use client";
 
-import type { ImageModelOption, ImageApiChannelOption } from "../lib/api";
+import { formatImageApiChannelLabel, type ImageModelOption, type ImageApiChannelOption } from "../lib/api";
 
 interface Props {
   models: ImageModelOption[];
@@ -36,7 +36,7 @@ export function ImageModelSelect({
         <span className="shrink-0 text-sm text-white/70">{label}</span>
         {channels.length > 0 ? (
           <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="API 线路">
-            {channels.map((item, index) => (
+            {channels.map((item) => (
               <button
                 key={item.id}
                 type="button"
@@ -51,7 +51,7 @@ export function ImageModelSelect({
                     : "border-white/12 bg-black/24 text-white/65 hover:border-white/30 hover:text-white")
                 }
               >
-                {index === 0 ? "主线路" : `备用线路${index}`}
+                {formatImageApiChannelLabel(item)}
               </button>
             ))}
           </div>

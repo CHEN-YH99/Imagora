@@ -1,4 +1,4 @@
-import { apiFetch } from "./client";
+import { apiFetch, closeImageChannelLease } from "./client";
 import { ApiRequestError } from "./errors";
 import type {
   CaptchaChallenge,
@@ -98,6 +98,7 @@ export async function register(
 }
 
 export async function logout(): Promise<void> {
+  await closeImageChannelLease("logout");
   await apiFetch<{ ok: boolean }>("/api/auth/logout", {
     method: "POST"
   });
@@ -131,6 +132,7 @@ export async function logoutOtherSessions(): Promise<{ removed: number }> {
 }
 
 export async function deleteAccount(currentPassword: string, reason?: string): Promise<void> {
+  await closeImageChannelLease("logout");
   await apiFetch<{ ok: boolean }>("/api/auth/delete-account", {
     method: "POST",
     body: { currentPassword, ...(reason ? { reason } : {}) }

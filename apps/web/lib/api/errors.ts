@@ -1,4 +1,6 @@
 const apiErrorCodeMap: Record<string, string> = {
+  CONVERSATION_BUSY: "本会话还有图片正在生成，请等待本轮完成。",
+  CONVERSATION_ARCHIVED: "该会话已归档，请先恢复会话后继续创作。",
   CONFLICT: "账号信息无法完成注册，请检查邮箱或直接登录。",
   CAPTCHA_INVALID: "图片验证已失效或输入错误，请刷新后重试。",
   CAPTCHA_REQUIRED: "请先完成图片验证。",
@@ -47,6 +49,29 @@ const apiErrorMessageMap: Record<string, string> = {
   "User is not active": "账号当前不可用，请联系管理员。"
 };
 
+// 仅显示服务端定义的固定验证文案，不能透传上游响应或拼接了凭据的异常消息。
+const publicValidationMessages = new Set([
+  "当前上下文过长，请清除引用并输入完整描述，或新建对话。",
+  "引用的生成记录不属于当前会话。",
+  "旧记录不属于当前会话。",
+  "页面会话已变化，请重新填写 API Key。",
+  "临时会话已关闭，请重新填写 API Key。",
+  "线路名与环境配置冲突，请调整环境中的线路名称。",
+  "Base URL 无效。",
+  "Base URL 格式无效，请填写不含账号、密码、查询参数或片段的 HTTPS API 地址。",
+  "Base URL 或线路配置无效，请填写不含账号、密码、查询参数或片段的 HTTPS API 地址。",
+  "Base URL 必须指向可公开访问的 HTTPS API；仅本地开发可使用 localhost。",
+  "生产服务尚未配置共享凭据加密密钥，暂时无法启用。",
+  "无法发现生图模型，临时 Key 已清除。请检查 Base URL、API Key，以及 /models 返回的模型能力信息。",
+  "模型目录鉴权失败：API Key 已过期，请在服务商后台更换有效 Key。",
+  "模型目录鉴权失败：API Key 无效，请检查后重新填写。",
+  "模型目录鉴权失败：API Key 无权访问，请检查服务商权限。",
+  "模型目录接口不存在，请检查 Base URL 是否包含正确的 API 路径。",
+  "模型目录同步失败或超时，保留上次成功结果",
+  "模型目录返回非 JSON 内容（可能处于维护中）",
+  "无法发现生图模型。请检查 Base URL、API Key 和模型目录接口；如果服务商不提供 /models，请填写手动模型 ID。"
+]);
+
 export class ApiRequestError extends Error {
   constructor(
     public readonly code: string | undefined,
@@ -68,6 +93,10 @@ export function formatApiErrorMessage(
   if (code === "VALIDATION_ERROR") {
     const validationMessage = formatPromptValidationError(details);
     if (validationMessage) return validationMessage;
+    if (message && apiErrorMessageMap[message]) return apiErrorMessageMap[message];
+    if (message && (publicValidationMessages.has(message) || /^模型目录 HTTP [45]\d{2}$/.test(message))) {
+      return message;
+    }
   }
   if (code && apiErrorCodeMap[code]) {
     return apiErrorCodeMap[code];

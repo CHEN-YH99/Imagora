@@ -22,16 +22,23 @@ export interface ImageModelOption {
 export interface ImageApiChannelOption {
   id: string;
   label: string;
+  kind?: "environment" | "persistent" | "temporary";
+  role?: "primary" | "backup";
 }
 
 export interface ImageModelCatalog {
   channel?: string | null;
   defaultChannel?: string | null;
   channels?: ImageApiChannelOption[];
+  manualModel?: string | null;
   error?: string | null;
   updatedAt?: string | null;
   models: ImageModelOption[];
   defaultModel: string | null;
+}
+
+export function formatImageApiChannelLabel(channel: ImageApiChannelOption): string {
+  return channel.kind === "temporary" ? "临时线路" : channel.label;
 }
 
 export function normalizeImageModel(modelName?: string | null): string {
