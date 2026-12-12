@@ -4,6 +4,31 @@ import { test } from "node:test";
 
 const root = process.cwd();
 
+test("four-image progress follows original requests after out-of-order delivery", () => {
+  const script = String.raw`
+    import assert from "node:assert/strict";
+    import { resolvePendingImageIndexes, resolveImageProgressStages, resolveImageProgressLabel } from "./apps/web/app/generate/generationState.ts";
+    const task = {
+      quantity: 4, status: "RUNNING",
+      progress: { sequence: 17, stage: "SAVING", generatedImages: 2, reviewedImages: 2, savedImages: 2, imageSteps: [5, 1, 1, 5] }
+    };
+    assert.deepEqual(resolvePendingImageIndexes(task, 2), [1, 2]);
+    assert.equal(resolveImageProgressLabel(task, 1), "等待模型返回");
+    assert.equal(resolveImageProgressLabel(task, 2), "等待模型返回");
+    assert.equal(resolveImageProgressLabel(task, 3), "已保存，确认结果中");
+    assert.deepEqual(resolveImageProgressStages(task, 1).map(stage => stage.state), ["active", "pending", "pending", "pending"]);
+    assert.deepEqual(resolveImageProgressStages(task, 3).map(stage => stage.state), ["complete", "complete", "complete", "complete"]);
+    task.progress.imageSteps = [5, 5, 1, 5];
+    task.progress.savedImages = 3;
+    assert.deepEqual(resolvePendingImageIndexes(task, 3), [2]);
+    assert.equal(resolveImageProgressLabel(task, 2), "等待模型返回");
+    task.progress.imageSteps = [5, 5, 5, 5];
+    task.status = "SUCCEEDED";
+    assert.deepEqual(resolvePendingImageIndexes(task, 4), []);
+  `;
+  execFileSync("node", ["node_modules/tsx/dist/cli.mjs", "-e", script], { cwd: root, stdio: "pipe" });
+});
+
 test("generation view state helper resolves visible states and placeholder count", () => {
   const script = String.raw`
     import assert from "node:assert/strict";
@@ -134,13 +159,13 @@ test("generation view state helper resolves visible states and placeholder count
     const liveProgress = { stage: "GENERATING", imageSteps: [2, 1, 0, 0], sequence: 3, generatedImages: 1, reviewedImages: 0, savedImages: 0, updatedAt: baseTask.updatedAt };
     const liveTask = { ...baseTask, status: "RUNNING", progress: liveProgress };
     const stagesAt = (progress, index = 0) => resolveImageProgressStages({ ...liveTask, progress }, index).map(stage => stage.state);
-    assert.deepEqual(stagesAt(liveProgress), ["complete", "complete", "pending", "pending"]);
+    assert.deepEqual(stagesAt(liveProgress), ["complete", "active", "pending", "pending"]);
     assert.deepEqual(stagesAt(liveProgress, 1), ["active", "pending", "pending", "pending"]);
     assert.deepEqual(stagesAt(liveProgress, 2), ["pending", "pending", "pending", "pending"]);
     assert.deepEqual(stagesAt(undefined), ["unknown", "unknown", "unknown", "unknown"]);
     assert.deepEqual(stagesAt({ ...liveProgress, generatedImages: 0, imageSteps: [2] }), ["complete", "active", "pending", "pending"]);
     assert.equal(progressAt("RUNNING", liveProgress).generatedImages, 1);
-    assert.equal(resolveImageProgressLabel({ ...baseTask, status: "RUNNING", progress: liveProgress }, 0), "已返回，待审核");
+    assert.equal(resolveImageProgressLabel({ ...baseTask, status: "RUNNING", progress: liveProgress }, 0), "接收图片中");
     assert.equal(resolveImageProgressLabel({ ...baseTask, status: "RUNNING", progress: liveProgress }, 1), "等待模型返回");
     assert.equal(resolveImageProgressLabel({ ...baseTask, status: "RUNNING", progress: liveProgress }, 2), "等待生成");
     const originalNow = Date.now;
@@ -149,7 +174,7 @@ test("generation view state helper resolves visible states and placeholder count
     Date.now = originalNow;
     assert.deepEqual(stagesAt({ ...liveProgress, imageSteps: [3] }), ["complete", "complete", "active", "pending"]);
     assert.deepEqual(stagesAt({ ...liveProgress, imageSteps: [4], reviewedImages: 1 }), ["complete", "complete", "complete", "active"]);
-    assert.deepEqual(stagesAt({ ...liveProgress, imageSteps: [4], reviewedImages: 1, savedImages: 1 }), ["complete", "complete", "complete", "complete"]);
+    assert.deepEqual(stagesAt({ ...liveProgress, imageSteps: [5], reviewedImages: 1, savedImages: 1 }), ["complete", "complete", "complete", "complete"]);
     assert.deepEqual(stagesAt({ ...liveProgress, imageSteps: undefined }), ["complete", "complete", "pending", "pending"]);
     assert.deepEqual(stagesAt({ ...liveProgress, imageSteps: [NaN], generatedImages: 0 }), ["unknown", "unknown", "unknown", "unknown"]);
     assert.deepEqual(resolveImageProgressStages({ ...liveTask, status: "FAILED" }, 0), []);

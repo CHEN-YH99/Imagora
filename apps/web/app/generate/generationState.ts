@@ -33,6 +33,19 @@ export function resolveProcessingPlaceholderCount(task: Task | null, quantity: n
   return Math.max(1, task?.quantity ?? quantity);
 }
 
+export function resolvePendingImageIndexes(task: Task, deliveredImages: number): number[] {
+  if (isTerminalTaskStatus(task.status)) return [];
+  const remaining = Math.max(0, task.quantity - deliveredImages);
+  const indexes = Array.from({ length: task.quantity }, (_, index) => index);
+  const steps = task.progress?.imageSteps;
+  if (!steps?.includes(5)) return indexes.slice(deliveredImages);
+  // 并发完成顺序不等于请求序号；已保存的请求不能再占用生成中卡片。
+  return [...indexes.filter((index) => steps[index] !== 5), ...indexes.filter((index) => steps[index] === 5)].slice(
+    0,
+    remaining
+  );
+}
+
 export function hasTerminalGenerationFailure(task: Task | null, images: GeneratedImage[]): boolean {
   if (!task) {
     return false;
@@ -99,10 +112,11 @@ export function resolveImageProgressStages(task: Task | null, index: number) {
   const progress = task?.progress;
   const reported = progress?.imageSteps?.[index];
   const step =
-    typeof reported === "number" && Number.isInteger(reported) && reported >= 0 && reported <= 4 ? reported : null;
-  const received = index < (progress?.generatedImages ?? 0);
-  const reviewed = index < (progress?.reviewedImages ?? 0);
-  const saved = index < (progress?.savedImages ?? 0);
+    typeof reported === "number" && Number.isInteger(reported) && reported >= 0 && reported <= 5 ? reported : null;
+  const legacyProgress = !Array.isArray(progress?.imageSteps);
+  const received = legacyProgress && index < (progress?.generatedImages ?? 0);
+  const reviewed = legacyProgress && index < (progress?.reviewedImages ?? 0);
+  const saved = legacyProgress && index < (progress?.savedImages ?? 0);
   const known = !task || task.status === "PENDING" || step !== null || received || reviewed || saved;
   const complete = [received || (step ?? 0) >= 2, received, reviewed, saved];
   return ["生成", "接收", "审核", "保存"].map((label, stageIndex) => {
@@ -133,14 +147,14 @@ export function resolveImageProgressLabel(task: Task | null, index: number): str
   const progress = task.progress;
   if (!progress) return "等待进度同步";
   const step = progress.imageSteps?.[index];
+  if (typeof step === "number" && Number.isInteger(step) && step >= 0 && step <= 5) {
+    return ["等待生成", "等待模型返回", "接收图片中", "图片审核中", "保存图片中", "已保存，确认结果中"][step];
+  }
+  if (Array.isArray(progress.imageSteps)) return "等待进度同步";
   if (index < progress.savedImages) return "已保存，确认结果中";
-  if (step === 4) return "保存图片中";
-  if (step === 3 && index >= progress.reviewedImages) return "图片审核中";
   if (index < progress.reviewedImages) return "已审核，待保存";
   if (index < progress.generatedImages) return "已返回，待审核";
-  if (step === 2) return "接收图片中";
-  if (step === 1) return "等待模型返回";
-  return step === 0 ? "等待生成" : "等待进度同步";
+  return "等待进度同步";
 }
 
 export function isTerminalTaskStatus(status: Task["status"]): boolean {

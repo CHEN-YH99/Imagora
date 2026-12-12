@@ -1,7 +1,7 @@
 "use client";
 
 import { Sparkles, X } from "lucide-react";
-import { useEffect, useRef, useState, type CSSProperties } from "react";
+import { useEffect, useRef, useState, type CSSProperties, type Ref } from "react";
 import { apiFetch, resolveImageSrc, type GeneratedImage } from "../lib/api";
 
 export function GeneratedImagePreviewButton({
@@ -9,6 +9,7 @@ export function GeneratedImagePreviewButton({
   alt,
   ariaLabel,
   onOpen,
+  buttonRef,
   className = "",
   imageClassName = "object-cover"
 }: {
@@ -16,6 +17,7 @@ export function GeneratedImagePreviewButton({
   alt: string;
   ariaLabel: string;
   onOpen: () => void;
+  buttonRef?: Ref<HTMLButtonElement>;
   className?: string;
   imageClassName?: string;
 }) {
@@ -25,6 +27,7 @@ export function GeneratedImagePreviewButton({
     <button
       aria-haspopup="dialog"
       aria-label={ariaLabel}
+      ref={buttonRef}
       className={`focus-ring group relative w-full cursor-zoom-in overflow-hidden rounded-2xl border border-white/12 bg-black/28 text-left motion-reduce:transform-none motion-reduce:transition-none transition duration-200 hover:-translate-y-0.5 hover:border-mint/60 hover:shadow-glow ${className}`}
       disabled={!thumbnailSrc}
       onClick={thumbnailSrc ? onOpen : undefined}
@@ -72,12 +75,14 @@ export function GeneratedImageLightbox({
   image,
   alt = "生成图片大图预览",
   ariaLabel = "生成图片大图预览",
-  onClose
+  onClose,
+  insideDialog = false
 }: {
   image: GeneratedImage | null;
   alt?: string;
   ariaLabel?: string;
   onClose: () => void;
+  insideDialog?: boolean;
 }) {
   const fallbackSrc = image ? resolveImageSrc(image.thumbnailUrl, image.publicUrl) : null;
   const [lightboxSrc, setLightboxSrc] = useState<string | null>(fallbackSrc);
@@ -86,7 +91,7 @@ export function GeneratedImageLightbox({
   const lightboxImageRef = useRef<HTMLImageElement | null>(null);
 
   useEffect(() => {
-    if (!image) {
+    if (!image || insideDialog) {
       return;
     }
 
@@ -95,6 +100,8 @@ export function GeneratedImageLightbox({
 
     function handleKeyDown(event: KeyboardEvent) {
       if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
         onClose();
       }
     }
@@ -104,7 +111,7 @@ export function GeneratedImageLightbox({
       document.body.style.overflow = previousOverflow;
       window.removeEventListener("keydown", handleKeyDown);
     };
-  }, [image, onClose]);
+  }, [image, insideDialog, onClose]);
 
   useEffect(() => {
     setLightboxSrc(fallbackSrc);
@@ -166,16 +173,19 @@ export function GeneratedImageLightbox({
 
   return (
     <div
-      aria-label={ariaLabel}
-      aria-modal="true"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-ink/94 px-4 py-6 backdrop-blur-xl"
+      aria-label={insideDialog ? undefined : ariaLabel}
+      aria-modal={insideDialog ? undefined : "true"}
+      className={`${insideDialog ? "absolute" : "fixed"} inset-0 z-50 flex items-center justify-center bg-ink/94 px-4 py-6 backdrop-blur-xl`}
       onClick={onClose}
-      role="dialog"
+      role={insideDialog ? undefined : "dialog"}
     >
       <button
         aria-label="关闭大图预览"
         className="focus-ring absolute right-4 top-4 inline-flex size-10 items-center justify-center rounded-full border border-white/12 bg-white/8 text-white/70 transition-colors duration-200 hover:bg-white/14 hover:text-white"
-        onClick={onClose}
+        onClick={(event) => {
+          event.stopPropagation();
+          onClose();
+        }}
         type="button"
       >
         <X className="size-5" aria-hidden="true" />

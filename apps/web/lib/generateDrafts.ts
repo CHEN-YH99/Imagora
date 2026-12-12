@@ -42,12 +42,12 @@ export function buildGeneratePath(params: GeneratePathParams): string {
   if (params.style) {
     searchParams.set("style", params.style);
   }
-  return `/generate?${searchParams.toString()}`;
+  return `/chat?${searchParams.toString()}`;
 }
 
 export function buildGenerateTaskPath(taskId: string): string {
   const searchParams = new URLSearchParams({ taskId });
-  return `/generate?${searchParams.toString()}`;
+  return `/chat?${searchParams.toString()}`;
 }
 
 export function saveGenerationDraft(input: string | GenerationDraft): void {

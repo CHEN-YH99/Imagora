@@ -16,8 +16,7 @@ import {
 } from "../lib/api";
 
 const navItems = [
-  { href: "/generate", label: "生成" },
-  { href: "/history", label: "历史" },
+  { href: "/chat", label: "创作" },
   { href: "/favorites", label: "收藏" },
   { href: "/pricing", label: "套餐" },
   { href: "/account", label: "账户" },
@@ -32,11 +31,15 @@ function isNavItemActive(pathname: string, href: string): boolean {
 export function AppFrame({
   title,
   subtitle,
-  children
+  children,
+  workspace = false,
+  compact = false
 }: {
   title: string;
   subtitle: string;
   children: React.ReactNode;
+  workspace?: boolean;
+  compact?: boolean;
 }) {
   const [user, setUserState] = useState<User | null | undefined>(() => peekCurrentUser());
   const [logoutConfirmOpen, setLogoutConfirmOpen] = useState(false);
@@ -72,7 +75,8 @@ export function AppFrame({
     function handleSessionExpired() {
       setCurrentUser(null);
       setUserState(null);
-      const next = pathname && pathname !== "/login" ? `?next=${encodeURIComponent(pathname)}` : "";
+      const returnPath = window.location.pathname + window.location.search;
+      const next = pathname && pathname !== "/login" ? `?next=${encodeURIComponent(returnPath)}` : "";
       router.replace(`/login${next}`);
     }
     window.addEventListener(SESSION_EXPIRED_EVENT, handleSessionExpired);
@@ -118,6 +122,7 @@ export function AppFrame({
       await apiLogout();
       setUserState(null);
       setLogoutConfirmOpen(false);
+      if (workspace || compact || pathname === "/admin") router.replace("/login");
     } catch (error) {
       setLogoutMessage(error instanceof Error ? error.message : "退出失败，请稍后重试。");
     } finally {
@@ -125,24 +130,26 @@ export function AppFrame({
     }
   }
 
-  const visibleNavItems = navItems.filter((item) => !item.adminOnly || user?.role === "ADMIN");
+  const visibleNavItems =
+    user?.role === "ADMIN" ? navItems.filter((item) => item.adminOnly) : navItems.filter((item) => !item.adminOnly);
 
   return (
-    <main className="min-h-screen bg-ink text-white">
+    <main className={`min-h-screen bg-ink text-white ${workspace ? "chat-frame" : compact ? "collection-frame" : ""}`}>
       <header className="sticky top-0 z-40 border-b border-white/10 bg-ink/90 px-4 py-3 backdrop-blur-xl">
-        <nav className="mx-auto grid max-w-7xl gap-3 lg:grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] lg:items-center">
+        <nav className="mx-auto grid min-w-0 max-w-7xl gap-3 lg:grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] lg:items-center">
           <Link className="focus-ring flex items-center gap-3 rounded-full lg:justify-self-start" href="/">
             <span className="flex size-10 items-center justify-center rounded-full bg-white text-ink">
               <Sparkles className="size-5" aria-hidden="true" />
             </span>
             <span className="text-lg font-semibold">Imagora</span>
           </Link>
-          <div className="flex gap-2 overflow-x-auto pb-1 lg:justify-self-center lg:pb-0">
+          <div className="flex min-w-0 gap-2 overflow-x-auto pb-1 lg:justify-self-center lg:pb-0">
             {visibleNavItems.map((item) => {
               const active = isNavItemActive(pathname, item.href);
               return (
                 <Link
                   key={item.href}
+                  aria-current={active ? "page" : undefined}
                   className={`focus-ring shrink-0 rounded-full border px-4 py-2 text-sm transition-colors duration-200 ${
                     active
                       ? "border-mint/40 bg-mint/12 text-white"
@@ -185,12 +192,18 @@ export function AppFrame({
         </nav>
       </header>
 
-      <section className="mx-auto max-w-7xl px-4 py-10">
-        <div className="mb-8 max-w-3xl">
-          <p className="text-sm text-mint">Imagora 创作控制台</p>
-          <h1 className="mt-3 text-4xl font-semibold leading-tight sm:text-5xl">{title}</h1>
-          <p className="mt-4 text-base leading-7 text-white/66">{subtitle}</p>
-        </div>
+      <section
+        className={
+          workspace ? "chat-frame-content" : compact ? "collection-frame-content" : "mx-auto max-w-7xl px-4 py-10"
+        }
+      >
+        {!workspace && !compact && (
+          <div className="mb-8 max-w-3xl">
+            <p className="text-sm text-mint">Imagora 创作控制台</p>
+            <h1 className="mt-3 text-4xl font-semibold leading-tight sm:text-5xl">{title}</h1>
+            <p className="mt-4 text-base leading-7 text-white/66">{subtitle}</p>
+          </div>
+        )}
         {children}
       </section>
 
@@ -254,9 +267,11 @@ export function AppFrame({
   );
 }
 
-export function Panel({ children, className = "" }: { children: React.ReactNode; className?: string }) {
+export function Panel({ children, className = "", ...props }: React.ComponentPropsWithoutRef<"section">) {
   return (
-    <section className={`rounded-[1.35rem] border border-white/12 bg-white/7 p-5 ${className}`}>{children}</section>
+    <section {...props} className={`rounded-[1.35rem] border border-white/12 bg-white/7 p-5 ${className}`}>
+      {children}
+    </section>
   );
 }
 

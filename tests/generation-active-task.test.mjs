@@ -21,17 +21,16 @@ test("generateDrafts exposes an active generation task pointer independent of UR
   assert.match(draftsFile, /sessionStorage\.removeItem\(ACTIVE_GENERATION_TASK_STORAGE_KEY\)/);
 });
 
-test("generate page saves, restores and clears the active task pointer", async () => {
-  const generatePage = await readFile(join(root, "apps/web/app/generate/page.tsx"), "utf8");
-
-  // 引入三个指针函数。
-  assert.match(generatePage, /saveActiveGenerationTaskId/);
-  assert.match(generatePage, /readActiveGenerationTaskId/);
-  assert.match(generatePage, /clearActiveGenerationTaskId/);
-  // 提交成功后存指针。
-  assert.match(generatePage, /saveActiveGenerationTaskId\(created\.task\.id\)/);
-  // URL 无 taskId 时读指针兜底恢复。
-  assert.match(generatePage, /readActiveGenerationTaskId\(\)/);
-  // 终态清指针，避免下次反复恢复已完成任务。
-  assert.match(generatePage, /clearActiveGenerationTaskId\(\)/);
+test("chat restores persisted conversations and subscribes only to their active tasks", async () => {
+  const session = await readFile(join(root, "apps/web/app/chat/useChatSession.ts"), "utf8");
+  const workspace = await readFile(join(root, "apps/web/app/chat/ChatWorkspace.tsx"), "utf8");
+  assert.match(session, /\/api\/conversations\/\$\{encodeURIComponent\(conversationId\)\}/);
+  assert.match(session, /\/api\/generation\/tasks\/\$\{encodeURIComponent\(legacyTaskId!\)\}/);
+  assert.match(session, /filter\(isActiveChatTask\)/);
+  assert.match(session, /subscribeGenerationTask\(taskId/);
+  assert.match(session, /controller\.abort\(\)/);
+  assert.match(session, /unsubscribe\(\)/);
+  assert.match(session, /clearTimeout\(timer\)/);
+  assert.match(workspace, /key=\{`\$\{conversationId \?\? legacyTaskId \?\? "new"\}/);
+  assert.doesNotMatch(session, /readActiveGenerationTaskId/);
 });

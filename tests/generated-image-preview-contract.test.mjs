@@ -7,16 +7,15 @@ const apiRateLimitFile = "apps/api/src/rate-limit-runtime.ts";
 const webApiFile = "apps/web/lib/api/images.ts";
 const previewConsumerFiles = [
   "apps/web/app/favorites/page.tsx",
-  "apps/web/app/generate/page.tsx",
-  "apps/web/app/history/page.tsx",
+  "apps/web/app/chat/ChatWorkspace.tsx",
+  "apps/web/app/history/HistoryLibrary.tsx",
   "apps/web/app/images/[imageId]/page.tsx"
 ];
 const listPreviewConsumerFiles = [
-  "apps/web/app/favorites/page.tsx",
-  "apps/web/app/generate/components/GenerationResults.tsx",
-  "apps/web/app/history/page.tsx"
+  "apps/web/app/favorites/FavoritesGallery.tsx",
+  "apps/web/app/chat/GenerationTurn.tsx",
+  "apps/web/app/history/HistoryLibrary.tsx"
 ];
-const previewWithDetailLinkFiles = ["apps/web/app/favorites/page.tsx", "apps/web/app/history/page.tsx"];
 
 test("shared preview button guards empty image sources with hover CTA and ratio badge", async () => {
   const content = await readFile(sharedPreviewFile, "utf8");
@@ -35,8 +34,8 @@ test("shared preview button guards empty image sources with hover CTA and ratio 
 test("shared lightbox renders the current image source in a proportional loading frame", async () => {
   const content = await readFile(sharedPreviewFile, "utf8");
 
-  assert.match(content, /role="dialog"/);
-  assert.match(content, /aria-modal="true"/);
+  assert.match(content, /role=\{insideDialog \? undefined : "dialog"\}/);
+  assert.match(content, /aria-modal=\{insideDialog \? undefined : "true"\}/);
   assert.match(
     content,
     /const fallbackSrc = image \? resolveImageSrc\(image\.thumbnailUrl, image\.publicUrl\) : null;/
@@ -57,7 +56,7 @@ test("web image elements do not bind potentially empty API URLs directly to src"
   const unsafeBindings = [
     [sharedPreviewFile, /src=\{image\.(thumbnailUrl|publicUrl)\}/],
     ["apps/web/app/admin/page.tsx", /src=\{(?:image|selectedDetail\.data\.image)\.thumbnailUrl\}/],
-    ["apps/web/app/generate/page.tsx", /src=\{referenceImage\.publicUrl\}/]
+    ["apps/web/app/chat/GenerationTurn.tsx", /src=\{image\.(thumbnailUrl|publicUrl)\}/]
   ];
 
   for (const [file, pattern] of unsafeBindings) {
@@ -77,29 +76,44 @@ test("user-facing pages wire the shared lightbox into generated image surfaces",
   for (const file of previewConsumerFiles) {
     const content = await readFile(file, "utf8");
     assert.match(content, /GeneratedImageLightbox/);
-    assert.match(content, /selectedPreviewImage/);
+    if (file.endsWith("ChatWorkspace.tsx")) {
+      assert.match(content, /<GeneratedImageLightbox image=\{preview\} onClose=\{\(\) => setPreview\(null\)\}/);
+    } else if (file.endsWith("favorites/page.tsx")) {
+      assert.match(content, /<dialog[\s\S]*aria-label="收藏原图预览"/);
+      assert.match(content, /<GeneratedImageLightbox[\s\S]*insideDialog/);
+    } else assert.match(content, /selectedPreviewImage/);
   }
 });
 
 test("gallery surfaces use the shared preview button", async () => {
   for (const file of listPreviewConsumerFiles) {
     const content = await readFile(file, "utf8");
-    assert.match(content, /GeneratedImagePreviewButton/);
-    if (file.endsWith("GenerationResults.tsx")) {
-      const page = await readFile("apps/web/app/generate/page.tsx", "utf8");
-      assert.match(content, /onOpen=\{\(\) => onPreview\(image\)\}/);
-      assert.match(page, /<GenerationResults\b[\s\S]*onPreview=\{setSelectedPreviewImage\}/);
+    if (file.endsWith("FavoritesGallery.tsx")) {
+      assert.match(content, /aria-haspopup="dialog"/);
+      assert.match(content, /onClick=\{\(\) => onOpen\(image\)\}/);
+      assert.match(content, /<FavoriteThumbnail[\s\S]*image=\{image\}/);
     } else {
+      assert.match(content, /GeneratedImagePreviewButton/);
+    }
+    if (file.endsWith("GenerationTurn.tsx")) {
+      const page = await readFile("apps/web/app/chat/ChatWorkspace.tsx", "utf8");
+      assert.match(content, /onOpen=\{\(\) => onPreview\(image\)\}/);
+      assert.match(page, /<GenerationTurn\b[\s\S]*onPreview=\{setPreview\}/);
+      assert.match(page, /images=\{thread\.images\.filter\(\(image\) => image\.taskId === task\.id\)\}/);
+    } else if (file.endsWith("HistoryLibrary.tsx")) {
       assert.match(content, /setSelectedPreviewImage\(image\)/);
     }
   }
 });
 
-test("history and favorites keep explicit detail navigation after image click becomes preview", async () => {
-  for (const file of previewWithDetailLinkFiles) {
-    const content = await readFile(file, "utf8");
-    assert.match(content, /详情/);
-  }
+test("history and favorite details keep explicit navigation to the full image record", async () => {
+  const history = await readFile("apps/web/app/history/HistoryLibrary.tsx", "utf8");
+  const favoriteDetails = await readFile("apps/web/app/favorites/FavoriteDetails.tsx", "utf8");
+
+  assert.match(history, /href=\{`\/images\/\$\{image\.id\}`\}/);
+  assert.match(history, /详情/);
+  assert.match(favoriteDetails, /href=\{`\/images\/\$\{image\.id\}`\}/);
+  assert.match(favoriteDetails, /完整详情/);
 });
 
 test("image detail page surfaces the real aspect ratio in both preview and metadata", async () => {

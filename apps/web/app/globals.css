@@ -63,6 +63,41 @@ button {
   color: #ffffff;
 }
 
+.collection-frame {
+  --collection-surface: #111415;
+  --collection-panel: #171c19;
+  --collection-muted: #95a39a;
+  --collection-line: #ffffff12;
+  --collection-accent: #b7d8c3;
+  background: var(--collection-surface);
+  color: #e6ede8;
+}
+
+.collection-frame > header {
+  padding-block: 10px;
+  background: #0b0e0d;
+}
+
+.collection-frame > header nav {
+  max-width: none;
+  padding-inline: 12px;
+}
+
+.collection-frame > header nav > a > span:first-child {
+  width: 32px;
+  height: 32px;
+}
+
+.collection-frame > header nav > div:nth-child(2) a {
+  border: 0;
+  border-radius: 6px;
+  padding: 6px 12px;
+}
+
+.collection-frame-content {
+  min-height: calc(100dvh - 61px);
+}
+
 .focus-ring {
   outline: none;
 }

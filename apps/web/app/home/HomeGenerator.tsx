@@ -20,7 +20,7 @@ export function HomeGenerator({ isLoggedIn, onLoginChange, promptPreset }: Props
   const router = useRouter();
   const [requestedModel, setSelectedModel] = useState("");
   const [aspectRatio, setAspectRatio] = useState("1:1");
-  const [quantity, setQuantity] = useState(2);
+  const [quantity, setQuantity] = useState(1);
   const [authCheckState, setAuthCheckState] = useState<"idle" | "checking">("idle");
   const [entryNotice, setEntryNotice] = useState<{ tone: "info" | "danger"; text: string } | null>(null);
   const {
