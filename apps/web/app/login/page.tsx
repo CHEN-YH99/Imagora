@@ -7,6 +7,7 @@ import { LogIn, RefreshCw, UserRound } from "lucide-react";
 import {
   ApiRequestError,
   getCaptchaConfig,
+  getCurrentUser,
   getLoginCaptcha,
   login,
   verifyLoginCaptcha,
@@ -36,6 +37,7 @@ export default function LoginPage() {
 function LoginForm() {
   const router = useRouter();
   const searchParams = useSearchParams();
+  const requestedNextPath = safeNextPath(searchParams.get("next"));
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [captcha, setCaptcha] = useState<CaptchaChallenge | null>(null);
@@ -53,6 +55,20 @@ function LoginForm() {
   const [loginRetryAvailable, setLoginRetryAvailable] = useState(false);
 
   const turnstileEnabled = captchaConfig?.turnstile.enabled ?? false;
+
+  useEffect(() => {
+    let active = true;
+    getCurrentUser()
+      .then((user) => {
+        if (active && user) {
+          router.replace(resolveLoginDestination(user.role, requestedNextPath));
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, [requestedNextPath, router]);
 
   useEffect(() => {
     let cancelled = false;
@@ -111,12 +127,12 @@ function LoginForm() {
     setLoading(true);
     setMessage("");
     try {
-      await login(
+      const result = await login(
         email.trim().toLowerCase(),
         password,
         turnstileEnabled ? { turnstileToken } : { captchaVerificationIds }
       );
-      router.push(safeNextPath(searchParams.get("next")) ?? "/generate");
+      router.push(resolveLoginDestination(result.user.role, requestedNextPath));
     } catch (error) {
       if (error instanceof ApiRequestError && error.code === "INVALID_CREDENTIALS") {
         setCaptchaVerificationIds([]);
@@ -461,4 +477,22 @@ function safeNextPath(value: string | null): string | null {
     return null;
   }
   return value;
+}
+
+function resolveLoginDestination(role: "USER" | "ADMIN", requestedPath: string | null): string {
+  const nextPath = safeNextPath(requestedPath);
+  if (nextPath && !(role === "USER" && isAdminPath(nextPath))) {
+    return nextPath;
+  }
+  return role === "ADMIN" ? "/admin" : "/chat";
+}
+
+function isAdminPath(path: string): boolean {
+  const pathname = path.split(/[?#]/, 1)[0] ?? "";
+  try {
+    const decodedPathname = decodeURIComponent(pathname);
+    return decodedPathname === "/admin" || decodedPathname.startsWith("/admin/");
+  } catch {
+    return false;
+  }
 }

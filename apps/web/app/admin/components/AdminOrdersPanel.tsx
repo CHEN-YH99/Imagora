@@ -34,7 +34,7 @@ export function AdminOrdersPanel({
     <Panel>
       <div className="mb-4 flex flex-wrap items-end justify-between gap-4">
         <h2 className="text-xl font-semibold">订单管理</h2>
-        <div className="grid min-w-[260px] gap-2 sm:grid-cols-2">
+        <div className="grid w-full min-w-0 gap-2 sm:w-auto sm:grid-cols-2">
           <Field label="订单号筛选">
             <input
               autoComplete="off"
@@ -61,6 +61,9 @@ export function AdminOrdersPanel({
           </Field>
         </div>
       </div>
+      <p className="mb-4 text-xs text-white/60">
+        当前展示最多 12 条匹配记录。通过订单号缩小范围，进入详情可查看支付记录与发起退款。
+      </p>
       <div className="space-y-3">
         {orderQueryPending && orders.length > 0 ? (
           <InlineNotice tone="info">

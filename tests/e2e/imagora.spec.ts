@@ -1,5 +1,6 @@
 import { expect, type Page, type Route, test } from "@playwright/test";
 import { aspectRatios } from "@imagora/shared/image-models";
+import { createServer } from "node:http";
 
 const now = "2026-07-01T08:00:00.000Z";
 const thumbnailUrl = `data:image/svg+xml,${encodeURIComponent(
@@ -15,6 +16,8 @@ type GenerationOutcome = "success" | "failed" | "recoverAfterPollingError" | "hi
 
 type MockOptions = {
   generationOutcome?: GenerationOutcome;
+  completionGate?: Promise<void>;
+  initialSessionUser?: User | null;
 };
 
 type MockState = {
@@ -31,6 +34,16 @@ type MockState = {
   safetyEvents: SafetyEvent[];
   safetyAppeals: SafetyAppeal[];
   tasks: Task[];
+  conversations: Conversation[];
+};
+
+type Conversation = {
+  id: string;
+  userId: string;
+  title: string;
+  createdAt: string;
+  updatedAt: string;
+  archivedAt: string | null;
 };
 
 type User = {
@@ -47,6 +60,9 @@ type User = {
 
 type Task = {
   id: string;
+  conversationId?: string | null;
+  userPrompt?: string;
+  parentTaskId?: string | null;
   userId: string;
   clientRequestId: string;
   referenceImageId: string | null;
@@ -235,10 +251,14 @@ test("认证流程覆盖注册、双轮图片验证登录、退出、找回和�
   await expect(page.getByRole("heading", { name: "账号创建成功" })).toBeVisible();
   await expect(page.getByText("验证邮件，请查收并点击其中的链接完成邮箱验证")).toBeVisible();
   await page.getByRole("link", { name: "先进入生成工作台" }).click();
-  await expect(page).toHaveURL(/\/generate$/);
-  await expect(page.getByRole("heading", { name: "图片生成" })).toBeVisible();
+  await expect(page).toHaveURL(/\/chat$/);
+  await expect(page.getByRole("heading", { name: "新建对话" })).toBeVisible();
 
-  await page.goto("/login");
+  await page.getByRole("button", { name: "退出" }).click();
+  await page.getByRole("dialog").getByRole("button", { name: "确认退出" }).click();
+  await expect(page).toHaveURL(/\/login$/);
+
+  await page.goto("/login?next=%2Fadmin");
   await page.getByLabel("邮箱").fill("creator@imagora.test");
   await page.getByLabel("密码", { exact: true }).fill("SecurePass123");
   await page.getByLabel(/登录安全准则/).check();
@@ -250,11 +270,15 @@ test("认证流程覆盖注册、双轮图片验证登录、退出、找回和�
   await page.getByRole("button", { name: "检查" }).click();
   await expect(page.getByRole("button", { name: "图片验证已完成" })).toBeVisible();
   await page.getByRole("button", { name: "登录" }).click();
-  await expect(page).toHaveURL(/\/generate$/);
+  await expect(page).toHaveURL(/\/chat$/);
+  await page.goto("/admin");
+  await expect(page).toHaveURL(/\/chat$/);
 
   await page.getByRole("button", { name: "退出" }).click();
   await page.getByRole("dialog").getByRole("button", { name: "确认退出" }).click();
-  await expect(page.getByRole("link", { name: "登录" })).toBeVisible();
+  await expect(page).toHaveURL(/\/login$/);
+  await expect(page.getByRole("heading", { name: "登录", exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "退出", exact: true })).toHaveCount(0);
 
   await page.goto("/forgot-password");
   await page.getByLabel("邮箱").fill("creator@imagora.test");
@@ -268,6 +292,145 @@ test("认证流程覆盖注册、双轮图片验证登录、退出、找回和�
   await expect(page.getByText("密码重置成功，请使用新密码登录。")).toBeVisible();
 });
 
+test("管理员登录默认进入管理系统，已登录管理员访问登录页时仍回到管理系统", async ({ page }) => {
+  await setupApiMocks(page, { initialSessionUser: null });
+
+  await page.goto("/login");
+  await page.getByLabel("邮箱").fill("admin@imagora.test");
+  await page.getByLabel("密码", { exact: true }).fill("SecurePass123");
+  await page.getByLabel(/登录安全准则/).check();
+  await page.getByRole("button", { name: "点击文字进行图片验证" }).click();
+  await page.getByRole("button", { name: /亮色方块/ }).click({ position: { x: 80, y: 60 } });
+  await page.getByRole("button", { name: "检查" }).click();
+  await expect(page.getByText("第 2/2 次")).toBeVisible();
+  await page.getByRole("button", { name: /亮色方块/ }).click({ position: { x: 80, y: 60 } });
+  await page.getByRole("button", { name: "检查" }).click();
+  await expect(page.getByRole("button", { name: "图片验证已完成" })).toBeVisible();
+  await page.getByRole("button", { name: "登录" }).click();
+
+  await expect(page).toHaveURL(/\/admin$/);
+  await expect(page.getByRole("link", { name: "管理" })).toBeVisible();
+  await expect(page.getByRole("link", { name: "创作" })).toHaveCount(0);
+
+  await page.goto("/login");
+  await expect(page).toHaveURL(/\/admin$/);
+});
+
+test("管理员可配置持久生图线路，编辑保留 Key，试连、启停和删除可完成", async ({ page }) => {
+  await setupApiMocks(page);
+  const apiKey = "persistent-ui-key-never-store";
+  const now = new Date().toISOString();
+  type PersistentChannel = {
+    name: string;
+    baseUrl: string;
+    priority: number;
+    enabled: boolean;
+    apiKeyConfigured: boolean;
+    manualModel: string | null;
+    lastVerifiedAt: string | null;
+    models: [];
+    discovery: { name: string; updatedAt: string | null; error: string | null };
+  };
+  let channels: PersistentChannel[] = [];
+  let createBody: Record<string, unknown> | null = null;
+  let editBody: Record<string, unknown> | null = null;
+
+  await page.route("**/api/admin/generation/channels**", async (route) => {
+    const request = route.request();
+    const path = new URL(request.url()).pathname;
+    if (request.method() === "GET" && path === "/api/admin/generation/channels") {
+      return fulfillData(route, { channels });
+    }
+    if (request.method() === "POST" && path === "/api/admin/generation/channels") {
+      createBody = request.postDataJSON() as Record<string, unknown>;
+      channels = [
+        {
+          name: String(createBody.name),
+          baseUrl: String(createBody.baseUrl),
+          priority: Number(createBody.priority),
+          enabled: Boolean(createBody.enabled),
+          apiKeyConfigured: Boolean(createBody.apiKey),
+          manualModel: String(createBody.model || "") || null,
+          lastVerifiedAt: now,
+          models: [],
+          discovery: { name: String(createBody.name), updatedAt: null, error: null }
+        }
+      ];
+      return fulfillData(route, { channels });
+    }
+    const channel = channels[0];
+    if (request.method() === "PATCH" && channel && path.endsWith("/" + channel.name)) {
+      editBody = request.postDataJSON() as Record<string, unknown>;
+      channels = [
+        {
+          ...channel,
+          baseUrl: String(editBody.baseUrl ?? channel.baseUrl),
+          priority: Number(editBody.priority ?? channel.priority),
+          enabled: Boolean(editBody.enabled ?? channel.enabled),
+          manualModel: String(editBody.model ?? channel.manualModel ?? "") || null,
+          lastVerifiedAt: editBody.baseUrl || editBody.apiKey || editBody.model ? now : channel.lastVerifiedAt
+        }
+      ];
+      return fulfillData(route, { channels });
+    }
+    if (request.method() === "POST" && channel && path.endsWith("/" + channel.name + "/test")) {
+      channels = [{ ...channel, lastVerifiedAt: now }];
+      return fulfillData(route, { channels });
+    }
+    if (request.method() === "DELETE" && channel && path.endsWith("/" + channel.name)) {
+      channels = [];
+      return fulfillData(route, { channels });
+    }
+    return fulfillError(route, "未处理的持久线路请求");
+  });
+
+  await page.goto("/admin");
+  await page.getByRole("button", { name: "模型与线路", exact: true }).click();
+  const panel = page.locator('section[aria-labelledby="persistent-image-channels-title"]');
+  await expect(panel.getByText("还没有持久线路。")).toBeVisible();
+  await panel.getByRole("button", { name: "添加持久线路" }).click();
+  const form = panel.locator("form");
+  const channelName = form.getByLabel("线路名称");
+  await channelName.fill("gpt组");
+  await form.getByLabel("OpenAI 兼容 Base URL").fill("https://images.example.com/v1");
+  await form.getByLabel("API Key").fill(apiKey);
+  await form.getByLabel("手动模型 ID（可选）").fill("gpt-image-2");
+  await form.getByLabel("优先级（数字越小越优先）").fill("1");
+  const save = form.getByRole("button", { name: "验证并保存" });
+  await save.click();
+  await expect(channelName).toBeFocused();
+  expect(await channelName.evaluate((input: HTMLInputElement) => input.validity.patternMismatch)).toBe(true);
+  expect(createBody).toBeNull();
+  await channelName.fill("primary-channel");
+  await save.click();
+  await expect(panel.getByRole("status")).toContainText("持久线路已保存");
+  expect(createBody?.apiKey).toBe(apiKey);
+  await expect(panel.getByText("API Key 已配置")).toBeVisible();
+  const browserStorage = await page.evaluate(() =>
+    JSON.stringify({ local: Object.values(localStorage), session: Object.values(sessionStorage) })
+  );
+  expect(browserStorage).not.toContain(apiKey);
+
+  await panel.getByRole("button", { name: "编辑" }).click();
+  const editForm = panel.locator("form");
+  await expect(editForm.getByLabel("API Key")).toHaveValue("");
+  await editForm.getByLabel("OpenAI 兼容 Base URL").fill("https://images.example.com/v2");
+  await editForm.getByRole("button", { name: "验证并保存" }).click();
+  await expect(panel.getByRole("status")).toContainText("持久线路已保存");
+  expect(editBody?.apiKey).toBeUndefined();
+  await expect(panel.getByText("https://images.example.com/v2")).toBeVisible();
+
+  await panel.getByRole("button", { name: "试连" }).click();
+  await expect(panel.getByRole("status")).toContainText("验证通过");
+  await panel.getByRole("button", { name: "停用" }).click();
+  await expect(panel.getByText("已停用", { exact: true })).toBeVisible();
+  await panel.getByRole("button", { name: "启用" }).click();
+  await expect(panel.getByText("已启用", { exact: true })).toBeVisible();
+  page.once("dialog", (dialog) => void dialog.accept());
+  await panel.getByRole("button", { name: "删除" }).click();
+  await expect(panel.getByText("还没有持久线路。")).toBeVisible();
+});
+
 test("模型选择同步报价、能力限制和实际任务模型", async ({ page }) => {
   await setupApiMocks(page);
   const quotes: Array<{ model?: string; quality?: string; quantity?: number }> = [];
@@ -279,6 +442,7 @@ test("模型选择同步报价、能力限制和实际任务模型", async ({ pa
     if (path === "/api/generation/tasks") tasks.push(request.postDataJSON());
   });
   await page.goto("/generate?quality=high&quantity=4");
+  await page.getByRole("textbox", { name: "图片描述" }).fill("电影感茶杯广告图，薄荷色轮廓光");
   const selector = page.getByRole("combobox", { name: "模型", exact: true });
   await expect(selector).toHaveValue("openai:gpt-image-2");
   await selector.selectOption("xai:grok-imagine-image");
@@ -286,7 +450,7 @@ test("模型选择同步报价、能力限制和实际任务模型", async ({ pa
   const quote = quotes.findLast((entry) => entry.model === "xai:grok-imagine-image");
   expect(quote?.quality).toBe("standard");
   expect(quote?.quantity).toBe(2);
-  await page.getByRole("button", { name: "提交生成" }).first().click();
+  await page.getByRole("button", { name: "发送生成" }).first().click();
   await expect.poll(() => tasks.length).toBe(1);
   expect(tasks[0].model).toBe("xai:grok-imagine-image");
   expect(tasks[0].quality).toBe("standard");
@@ -336,9 +500,8 @@ test("所有模型与 API 线路开放全部比例，切换模型保留选择", 
     await page.goto(pathname);
     const selector = page.getByRole("combobox", { name: pathname === "/" ? "选择模型" : "模型", exact: true });
     const ratio = page.getByRole("combobox", { name: pathname === "/" ? "选择比例" : "画面比例", exact: true });
-    const api = page.getByRole("group", { name: "API 线路", exact: true });
-    for (const channel of ["主线路", "备用线路1"]) {
-      await api.getByRole("button", { name: channel, exact: true }).click();
+    for (const channel of ["main", "backup"]) {
+      await selectChannel(page, channel);
       await expect(ratio).toBeEnabled();
       await ratio.selectOption("4:5");
       for (const model of definitions) {
@@ -360,7 +523,8 @@ test("所有模型与 API 线路开放全部比例，切换模型保留选择", 
       }
     }
   }
-  await page.getByRole("button", { name: "提交生成", exact: true }).first().click();
+  await page.getByRole("textbox", { name: "图片描述" }).fill("窗边白色桌面上的蓝色茶杯");
+  await page.getByRole("button", { name: "发送生成", exact: true }).first().click();
   await expect.poll(() => submissions.length).toBe(1);
   expect(submissions[0]).toMatchObject({ model: "image:future-image-model", aspectRatio: "4:5", channel: "backup" });
 });
@@ -374,6 +538,19 @@ for (const pathname of ["/", "/generate"]) {
       const ratio = page.getByRole("combobox", { name: pathname === "/" ? "选择比例" : "画面比例", exact: true });
       await expect(ratio).toBeEnabled();
       await ratio.selectOption("1:1");
+      if (pathname !== "/") {
+        await ratio.selectOption("3:4");
+        await expect(ratio).toHaveValue("3:4");
+        await ratio.focus();
+        await page.keyboard.press("ArrowDown");
+        await page.keyboard.press("Enter");
+        await expect(ratio).toHaveValue("4:3");
+        const bounds = await ratio.boundingBox();
+        expect(bounds!.x).toBeGreaterThanOrEqual(0);
+        expect(bounds!.x + bounds!.width).toBeLessThanOrEqual(width);
+        await page.screenshot({ path: testInfo.outputPath("chat-ratio-picker.png") });
+        return;
+      }
       await ratio.click();
       await expect.poll(() => ratio.evaluate((element) => element.matches(":open"))).toBe(true);
       const picker = await ratio.evaluate((element) => {
@@ -472,13 +649,13 @@ test("API 切换保留首页跳转、刷新、报价与任务线路", async ({ p
   await expect(workspaceModel).toHaveValue("xai:grok-imagine-image");
   await expect.poll(() => quotes.at(-1)?.channel).toBe("backup");
   await page.reload();
-  await expect(api.getByRole("button", { name: "备用线路1", exact: true })).toHaveAttribute("aria-pressed", "true");
+  await expect(await channelSelector(page)).toHaveValue("backup");
   await expect(workspaceModel).toHaveValue("xai:grok-imagine-image");
-  await page.getByRole("button", { name: "提交生成" }).first().click();
+  await page.getByRole("button", { name: "发送生成" }).first().click();
   await expect.poll(() => tasks.length).toBe(1);
   expect(tasks[0]).toMatchObject({ channel: "backup", model: "xai:grok-imagine-image" });
   await expect.poll(() => state.generationTaskPolls).toBeGreaterThan(1);
-  await expect(api.getByRole("button", { name: "备用线路1", exact: true })).toHaveAttribute("aria-pressed", "true");
+  await expect(await channelSelector(page)).toHaveValue("backup");
   await expect(workspaceModel).toHaveValue("xai:grok-imagine-image");
   await expect(workspaceModel).toBeEnabled();
 });
@@ -511,26 +688,26 @@ test("API 快速切换隔离迟到目录，维护与失效线路可恢复", asyn
     await fulfillData(route, selectedChannelCatalog(channel));
   });
   await page.goto("/generate");
-  const api = page.getByRole("group", { name: "API 线路", exact: true });
   const model = page.getByRole("combobox", { name: "模型", exact: true });
   await expect(model).toHaveValue("openai:gpt-image-2");
-  await api.getByRole("button", { name: "备用线路1", exact: true }).click();
+  await selectChannel(page, "backup");
   await expect.poll(() => backupCalls).toBe(1);
   await expect(model).toBeDisabled();
-  await expect(page.getByRole("button", { name: "提交生成" }).first()).toBeDisabled();
-  await api.getByRole("button", { name: "主线路", exact: true }).click();
+  await expect(page.getByRole("button", { name: "发送生成" }).first()).toBeDisabled();
+  await selectChannel(page, "main");
   await expect(model).toHaveValue("openai:gpt-image-2");
   releaseBackup();
   await expect.poll(() => backupFinished).toBe(true);
-  await expect(api.getByRole("button", { name: "主线路", exact: true })).toHaveAttribute("aria-pressed", "true");
+  await expect(await channelSelector(page)).toHaveValue("main");
   await expect(model.locator("option")).toHaveText(["GPT Image 2", "gpt-image-2-4k"]);
-  await api.getByRole("button", { name: "备用线路1", exact: true }).click();
+  await selectChannel(page, "backup");
   await expect(page.getByText("备用目录正在维护，请稍后重试。", { exact: true }).first()).toBeVisible();
   await expect(model).toBeDisabled();
-  await expect(model.locator("option")).toHaveText(["该线路暂无可用模型"]);
+  await expect(model.locator("option")).toHaveText(["请选择模型"]);
   await page.goto("/generate?channel=removed");
-  await page.getByRole("button", { name: "主线路", exact: true }).click();
-  await expect(api.getByRole("button", { name: "主线路", exact: true })).toHaveAttribute("aria-pressed", "true");
+  // 无法读取已失效线路的目录时，仍可选择默认线路来恢复。
+  await selectChannel(page, "");
+  await expect(await channelSelector(page)).toHaveValue("main");
   await expect(model).toHaveValue("openai:gpt-image-2");
 });
 
@@ -544,8 +721,8 @@ test("不可用模型不会被静默切回 GPT 或产生报价请求", async ({ 
   });
   await page.goto("/generate?model=xai%3Aremoved-model");
   await expect(page.getByRole("combobox", { name: "模型", exact: true })).toHaveValue("xai:removed-model");
-  await expect(page.getByRole("alert").filter({ hasText: "所选模型未配置或已停用" })).toBeVisible();
-  await expect(page.getByRole("button", { name: "提交生成" }).first()).toBeDisabled();
+  await expect(page.locator(".chat-composer-hint").filter({ hasText: "所选模型未配置或已停用" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "发送生成" }).first()).toBeDisabled();
   expect(generationRequests).toHaveLength(0);
 });
 
@@ -575,22 +752,22 @@ test("生成表单拦截超长提示词并保留完整输入", async ({ page }) 
   });
 
   await page.goto("/generate");
-  const promptInput = page.getByRole("textbox", { name: "提示词", exact: true });
-  const submitButton = page.getByRole("button", { name: "提交生成" }).first();
+  const promptInput = page.getByRole("textbox", { name: "图片描述", exact: true });
+  const submitButton = page.getByRole("button", { name: "发送生成" }).first();
   const oversizedPrompt = "图".repeat(7001);
   await expect(page.getByRole("combobox", { name: "模型", exact: true })).toHaveValue("openai:gpt-image-2");
   await promptInput.fill(oversizedPrompt);
   await expect(promptInput).toHaveValue(oversizedPrompt);
   await expect(promptInput).toHaveAttribute("aria-invalid", "true");
   await expect(submitButton).toBeDisabled();
-  await expect(page.getByRole("alert").filter({ hasText: "提示词最多支持 7000 个字符" })).toBeVisible();
+  await expect(page.locator(".chat-composer-hint").filter({ hasText: "描述不能超过 7000 个字符" })).toBeVisible();
   await page.waitForTimeout(650);
   expect(invalidRequests).toBe(0);
 
   await promptInput.fill("图".repeat(7000));
   await expect(submitButton).toBeEnabled();
   await expect(promptInput).toHaveAttribute("aria-invalid", "false");
-  await expect(page.getByText("7000 / 7000 个字符", { exact: true })).toBeVisible();
+  await expect(promptInput).toHaveValue("图".repeat(7000));
   await expect.poll(() => quotedPromptLengths.includes(7000)).toBe(true);
   await submitButton.click();
   await expect.poll(() => submittedPromptLength).toBe(7000);
@@ -632,8 +809,8 @@ test("精简表单只保留比例高级选项，新比例报价与任务一致�
   await expect.poll(() => quotes.at(-1)?.aspectRatio).toBe("21:9");
   expect(quotes.at(-1)).toMatchObject({ style: "none", quality: "standard", quantity: 1 });
   expect(quotes.at(-1)?.negativePrompt).toBeUndefined();
-  await expect(page.getByRole("spinbutton", { name: "生成数量" })).toBeVisible();
-  await page.getByRole("button", { name: "提交生成" }).first().click();
+  await expect(page.getByRole("combobox", { name: "生成数量" })).toBeVisible();
+  await page.getByRole("button", { name: "发送生成" }).first().click();
   await expect.poll(() => tasks.length).toBe(1);
   expect(tasks[0]).toMatchObject({ style: "none", quality: "standard", aspectRatio: "21:9", quantity: 1 });
   expect(tasks[0].negativePrompt).toBeUndefined();
@@ -659,8 +836,8 @@ test("生成接口校验失败展示具体长度限制", async ({ page }) => {
     });
   });
   await page.goto("/generate");
-  await page.getByRole("textbox", { name: "提示词", exact: true }).fill("电影感茶杯广告图，薄荷色轮廓光");
-  await page.getByRole("button", { name: "提交生成" }).first().click();
+  await page.getByRole("textbox", { name: "图片描述", exact: true }).fill("电影感茶杯广告图，薄荷色轮廓光");
+  await page.getByRole("button", { name: "发送生成" }).first().click();
   await expect(page.getByRole("alert").filter({ hasText: "提示词最多支持 7000 个字符，请精简后重试。" })).toBeVisible();
 });
 
@@ -781,13 +958,13 @@ test("生成进度显示真实阶段和耗时，不推算百分比，断线与�
   await page.emulateMedia({ reducedMotion: "reduce" });
   await expect(card.locator(".generation-processing-scan")).toHaveCSS("animation-name", "none");
   await page.emulateMedia({ reducedMotion: "no-preference" });
-  await expect(page.getByAltText("生成图片结果")).toHaveCount(0);
+  await expect(page.locator(".chat-image-card img")).toHaveCount(0);
   // 不再推送，超出心跳期限后只读轮询接回失败结果。
   snapshot = { ...snapshot, status: "FAILED", failureMessage: "测试保存失败", updatedAt: "2026-09-24T12:00:04.000Z" };
   await page.clock.runFor(22_100);
-  await expect(page.getByRole("alert").filter({ hasText: "测试保存失败" })).toBeVisible();
+  await expect(page.locator(".chat-task-error").filter({ hasText: "测试保存失败" })).toBeVisible();
   await expect(page.getByRole("list", { name: "图片处理阶段" })).toHaveCount(0);
-  await expect(page.getByAltText("生成图片结果")).toHaveCount(0);
+  await expect(page.locator(".chat-image-card img")).toHaveCount(0);
 
   // 重新进入进行中的任务，验证成功交接和刷新已完成结果。
   snapshot = { ...snapshot, status: "RUNNING", failureMessage: null, updatedAt: "2026-09-24T12:00:05.000Z" };
@@ -811,13 +988,13 @@ test("生成进度显示真实阶段和耗时，不推算百分比，断线与�
   );
   // 时钟保持暂停，结果仍立即出现，不补播百分比或延迟交付。
   await expect(page.getByRole("list", { name: "图片处理阶段" })).toHaveCount(0);
-  await expect(page.getByAltText("生成图片结果")).toHaveCount(1);
+  await expect(page.locator(".chat-image-card img")).toHaveCount(1);
   await expect(activity).toContainText("已交付 1 / 4 张图片");
   await expect(elapsed).toContainText("00:50");
   await page.clock.fastForward(30_000);
   await expect(elapsed).toContainText("00:50");
   await page.reload();
-  await expect(page.getByAltText("生成图片结果")).toHaveCount(1);
+  await expect(page.locator(".chat-image-card img")).toHaveCount(1);
   await expect(page.getByRole("progressbar")).toHaveCount(0);
 });
 
@@ -932,40 +1109,47 @@ test("生成任务覆盖创建、轮询、成功和失败状态", async ({ page 
   const successState = await setupApiMocks(page, { generationOutcome: "success" });
 
   await page.goto("/generate");
-  await page.getByRole("textbox", { name: "提示词", exact: true }).fill("电影感茶杯广告图，薄荷色轮廓光");
-  await page.getByRole("button", { name: "提交生成" }).first().click();
-  await expect(page.getByText("生成完成，可进入详情继续下载、收藏或再次生成。")).toBeVisible({
+  await page.getByRole("textbox", { name: "图片描述", exact: true }).fill("电影感茶杯广告图，薄荷色轮廓光");
+  await page.getByRole("button", { name: "发送生成" }).first().click();
+  await expect(page.locator(".chat-image-card img").first()).toBeVisible({
     timeout: 8_000
   });
-  await expect(page).toHaveURL((url) => url.pathname === "/generate" && url.searchParams.get("taskId") === "task-e2e");
-  await expect(page.getByAltText("生成图片结果")).toHaveCount(1);
+  await expect(page).toHaveURL((url) => url.pathname === "/chat/conversation-task-e2e");
+  await expect(page.locator(".chat-image-card img")).toHaveCount(1);
   await page.reload();
-  await expect(page.getByAltText("生成图片结果")).toHaveCount(1);
-  await expect(page.getByText("已恢复上一次生成结果。")).toBeVisible();
+  await expect(page.locator(".chat-image-card img")).toHaveCount(1);
+  await expect(page.locator(".chat-user-message")).toContainText("电影感茶杯广告图，薄荷色轮廓光");
   expect(successState.generationTaskPolls).toBeGreaterThanOrEqual(2);
 
   const failedPage = await page.context().newPage();
   await setupApiMocks(failedPage, { generationOutcome: "failed" });
   await failedPage.goto("/generate");
-  await failedPage.getByRole("textbox", { name: "提示词", exact: true }).fill("触发失败场景的广告图");
-  await failedPage.getByRole("button", { name: "提交生成" }).first().click();
-  await expect(failedPage.getByRole("alert").filter({ hasText: "模型服务暂时不可用，请稍后重试。" })).toBeVisible({
+  await failedPage.getByRole("textbox", { name: "图片描述", exact: true }).fill("触发失败场景的广告图");
+  await failedPage.getByRole("button", { name: "发送生成" }).first().click();
+  await expect(
+    failedPage.locator(".chat-task-error").filter({ hasText: "模型服务暂时不可用，请稍后重试。" })
+  ).toBeVisible({
     timeout: 8_000
   });
   await failedPage.close();
 });
 
 test("生成任务轮询短暂失败后无需刷新也会继续显示结果", async ({ page }) => {
-  const state = await setupApiMocks(page, { generationOutcome: "recoverAfterPollingError" });
+  const completion = deferred();
+  const state = await setupApiMocks(page, {
+    generationOutcome: "recoverAfterPollingError",
+    completionGate: completion.promise
+  });
 
   await page.goto("/generate");
-  await page.getByRole("textbox", { name: "提示词", exact: true }).fill("电影感茶杯广告图，薄荷色轮廓光");
-  await page.getByRole("button", { name: "提交生成" }).first().click();
+  await page.getByRole("textbox", { name: "图片描述", exact: true }).fill("电影感茶杯广告图，薄荷色轮廓光");
+  await page.getByRole("button", { name: "发送生成" }).first().click();
   await expect(page.getByRole("status", { name: "第 1 张图片正在生成" })).toBeVisible();
 
   await expect.poll(() => state.generationTaskPolls).toBeGreaterThanOrEqual(2);
-  await expect(page.getByAltText("生成图片结果")).toHaveCount(1, { timeout: 10_000 });
-  await expect(page.getByText("生成完成，可进入详情继续下载、收藏或再次生成。")).toBeVisible();
+  completion.resolve();
+  await expect(page.locator(".chat-image-card img")).toHaveCount(1, { timeout: 10_000 });
+  await expect(page.locator(".chat-image-card img").first()).toBeVisible();
   await expect(page.getByRole("status", { name: "第 1 张图片正在生成" })).toBeHidden();
 });
 
@@ -973,8 +1157,8 @@ test("生成中切到历史页后会继续同步任务直到显示结果", async
   const state = await setupApiMocks(page, { generationOutcome: "historyCompletesAfterNavigation" });
 
   await page.goto("/generate");
-  await page.getByRole("textbox", { name: "提示词", exact: true }).fill("电影感茶杯广告图，薄荷色轮廓光");
-  await page.getByRole("button", { name: "提交生成" }).first().click();
+  await page.getByRole("textbox", { name: "图片描述", exact: true }).fill("电影感茶杯广告图，薄荷色轮廓光");
+  await page.getByRole("button", { name: "发送生成" }).first().click();
   await expect(page.getByRole("status", { name: "第 1 张图片正在生成" })).toBeVisible();
 
   await page.goto("/history");
@@ -991,22 +1175,27 @@ test("历史、收藏、下载、删除和再次生成链路可回归", async ({
 
   await page.goto("/history");
   await page.getByRole("button", { name: "再次生成" }).click();
-  await expect(page).toHaveURL((url) => url.pathname === "/generate" && !url.searchParams.has("prompt"));
-  await expect(page.getByRole("textbox", { name: "提示词", exact: true })).toHaveValue(/半透明智能相机/);
+  await expect(page).toHaveURL((url) => url.pathname === "/chat" && !url.searchParams.has("prompt"));
+  await expect(page.getByRole("textbox", { name: "图片描述", exact: true })).toHaveValue(/半透明智能相机/);
 
   await page.goto("/history");
   await page.getByRole("button", { name: "切换收藏" }).click();
   await page.goto("/favorites");
-  await expect(page.getByText("已收藏")).toBeVisible();
-  await page.getByRole("button", { name: "取消收藏" }).click();
-  await page.getByRole("dialog").getByRole("button", { name: "取消收藏" }).click();
+  await page.getByRole("button", { name: "查看收藏第 1 张图片详情" }).click();
+  const favoriteDetails = page.getByRole("dialog", { name: "收藏图片详情" });
+  await expect(favoriteDetails).toBeVisible();
+  await favoriteDetails.getByRole("button", { name: "取消收藏" }).click();
+  await page.getByRole("dialog", { name: "确认取消收藏？" }).getByRole("button", { name: "取消收藏" }).click();
   await expect(page.getByText("已取消收藏。")).toBeVisible();
 
   await page.goto("/history");
   await page.getByRole("button", { name: "下载图片" }).click();
   await expect.poll(() => state.downloadRequests).toBe(1);
   await page.getByRole("button", { name: "删除图片" }).click();
-  await page.getByRole("dialog").getByRole("button", { name: "删除图片" }).click();
+  await page
+    .getByRole("dialog", { name: "确认删除图片？", exact: true })
+    .getByRole("button", { name: "删除图片" })
+    .click();
   await expect(page.getByText("图片已删除。")).toBeVisible();
   expect(state.images.some((image) => image.id === "image-history")).toBe(false);
 });
@@ -1019,9 +1208,9 @@ test("收藏与历史任务可以加载后续页，活动任务轮询不会清�
   }));
 
   await page.goto("/favorites");
-  await expect(page.getByText("已收藏", { exact: true })).toHaveCount(50);
+  await expect(page.getByRole("listitem")).toHaveCount(50);
   await page.getByRole("button", { name: /加载更多/ }).click();
-  await expect(page.getByText("已收藏", { exact: true })).toHaveCount(51);
+  await expect(page.getByRole("listitem")).toHaveCount(51);
 
   state.tasks = Array.from({ length: 52 }, (_, index) =>
     createTask(`history-page-${index + 1}`, `分页历史任务 ${index + 1}`, index === 0 ? "RUNNING" : "SUCCEEDED")
@@ -1035,6 +1224,108 @@ test("收藏与历史任务可以加载后续页，活动任务轮询不会清�
   await expect.poll(() => state.historyBatchRequests.length, { timeout: 5000 }).toBeGreaterThan(1);
   await expect(page.getByText("分页历史任务 52", { exact: true })).toBeVisible();
   expect(state.historyTaskListRequests).toBe(listRequestsAfterLoadingMore);
+});
+
+test("收藏页支持检索、项目筛选、排序、详情操作和移动图片", async ({ page }, testInfo) => {
+  const state = await setupApiMocks(page);
+  state.projects = [
+    {
+      id: "project-lighting",
+      userId: creatorUser.id,
+      name: "灯光试验",
+      description: "产品摄影测试",
+      coverImageId: null,
+      coverThumbnailUrl: null,
+      imageCount: 1,
+      createdAt: now,
+      updatedAt: now,
+      archivedAt: null
+    }
+  ];
+  state.images = [
+    createFavoriteImage("favorite-newest", "蓝调棚拍相机", "2026-07-03T08:00:00.000Z", "project-lighting"),
+    createFavoriteImage("favorite-oldest", "蓝色玻璃杯静物", "2026-07-01T08:00:00.000Z"),
+    createFavoriteImage("favorite-middle", "暖色光线相机", "2026-07-02T08:00:00.000Z")
+  ];
+
+  await page.setViewportSize({ width: 1440, height: 960 });
+  await page.goto("/favorites");
+  await expect(page.getByRole("listitem")).toHaveCount(3);
+  await page.screenshot({ path: testInfo.outputPath("favorites-desktop.png"), fullPage: true });
+
+  const prompts = page.locator(".favorite-card-caption > button");
+  await expect(prompts).toHaveText(["蓝调棚拍相机", "暖色光线相机", "蓝色玻璃杯静物"]);
+  await page.getByRole("combobox", { name: "收藏排序" }).selectOption("oldest");
+  await expect(page).toHaveURL(/sort=oldest/);
+  await expect(prompts).toHaveText(["蓝色玻璃杯静物", "暖色光线相机", "蓝调棚拍相机"]);
+
+  await page.getByRole("textbox", { name: "搜索收藏描述" }).fill("玻璃杯");
+  await page.getByRole("button", { name: "搜索", exact: true }).click();
+  await expect(page).toHaveURL(/q=%E7%8E%BB%E7%92%83%E6%9D%AF/);
+  await expect(page.getByRole("listitem")).toHaveCount(1);
+  await expect(prompts).toHaveText(["蓝色玻璃杯静物"]);
+
+  await page.getByRole("button", { name: "清除搜索" }).click();
+  const categories = page.getByRole("navigation", { name: "收藏分类" });
+  await categories.getByRole("button", { name: "灯光试验" }).click();
+  await expect(page).toHaveURL(/project=project-lighting/);
+  await expect(page.getByRole("listitem")).toHaveCount(1);
+  await expect(prompts).toHaveText(["蓝调棚拍相机"]);
+  await categories.getByRole("button", { name: "未分组" }).click();
+  await expect(page).toHaveURL(/project=ungrouped/);
+  await expect(page.getByRole("listitem")).toHaveCount(2);
+
+  await page.setViewportSize({ width: 375, height: 812 });
+  await page.getByRole("combobox", { name: "筛选收藏项目" }).selectOption("project-lighting");
+  await expect(page.getByRole("listitem")).toHaveCount(1);
+  await page.getByRole("combobox", { name: "筛选收藏项目" }).selectOption("");
+  await expect(page.getByRole("listitem")).toHaveCount(3);
+  await page.screenshot({ path: testInfo.outputPath("favorites-mobile.png"), fullPage: true });
+
+  await page.getByRole("button", { name: "查看收藏第 1 张图片详情" }).click();
+  const details = page.getByRole("dialog", { name: "收藏图片详情" });
+  await expect(details).toBeVisible();
+  await expect(details.getByText("蓝色玻璃杯静物")).toBeVisible();
+  await details.getByRole("combobox", { name: "图片所属项目" }).selectOption("project-lighting");
+  await expect(details.locator(".favorites-toast")).toContainText("图片已移入项目。");
+
+  const previewTrigger = details.getByRole("button", { name: "查看收藏原图" });
+  await previewTrigger.click();
+  const preview = page.getByRole("dialog", { name: "收藏原图预览" });
+  await expect(preview).toBeVisible();
+  await expect(preview.getByAltText("蓝色玻璃杯静物")).toBeVisible();
+  const closePreview = preview.getByRole("button", { name: "关闭大图预览" });
+  await expect(closePreview).toBeFocused();
+  await closePreview.click({ timeout: 4000 });
+  await expect(preview).toBeHidden();
+  await expect(details).toBeVisible();
+  await expect(previewTrigger).toBeFocused();
+  await previewTrigger.click();
+  await page.keyboard.press("Escape");
+  await expect(preview).toBeHidden();
+  await expect(details).toBeVisible();
+  await expect(previewTrigger).toBeFocused();
+
+  await details.getByRole("button", { name: "取消收藏" }).click();
+  await page.getByRole("dialog", { name: "确认取消收藏？" }).getByRole("button", { name: "取消收藏" }).click();
+  await expect(page.getByText("已取消收藏。")).toBeVisible();
+  await expect(page.getByRole("listitem")).toHaveCount(2);
+});
+
+test("收藏页在 320、375、768、1440 视口没有横向溢出", async ({ page }, testInfo) => {
+  const state = await setupApiMocks(page);
+  state.images = [createFavoriteImage("favorite-responsive", "响应式收藏测试", now)];
+
+  for (const width of [320, 375, 768, 1440]) {
+    await page.setViewportSize({ width, height: width < 500 ? 812 : 960 });
+    await page.goto("/favorites");
+    await expect(page.getByRole("listitem")).toHaveCount(1);
+    const horizontalOverflow = await page.evaluate(
+      () => Math.max(document.documentElement.scrollWidth, document.body.scrollWidth) - window.innerWidth
+    );
+    expect(horizontalOverflow, `收藏页在 ${width}px 不应横向溢出`).toBeLessThanOrEqual(2);
+    await page.screenshot({ path: testInfo.outputPath(`favorites-${width}.png`), fullPage: true });
+  }
 });
 
 test("历史页切换项目会取消旧筛选请求并保留最新资产", async ({ page }) => {
@@ -1198,6 +1489,29 @@ test("套餐、订单和支付沙箱链路可回归", async ({ page }) => {
   await expect(page.getByText("订单已支付成功，当前余额已同步到账。")).toBeVisible();
 });
 
+test("账户工作区可切换资料、积分、安全和设备模块", async ({ page }) => {
+  await setupApiMocks(page);
+
+  await page.goto("/account");
+  await expect(page.getByRole("heading", { name: "账户中心" })).toBeVisible();
+  await expect(page.locator(".collection-frame-content").getByText("admin@imagora.test")).toBeVisible();
+  await expect(page.getByText("980 积分", { exact: true })).toBeVisible();
+
+  await page.getByRole("button", { name: "积分流水", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "积分流水", exact: true })).toBeVisible();
+
+  await page.getByRole("button", { name: "账户安全" }).click();
+  await expect(page.getByRole("heading", { name: "账户安全", exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "更新密码" })).toBeVisible();
+  await page.getByRole("button", { name: "注销账户" }).click();
+  await expect(page.getByLabel("确认注销的当前密码")).toBeVisible();
+  await page.getByRole("button", { name: "取消" }).click();
+
+  await page.getByRole("button", { name: "登录设备" }).click();
+  await expect(page.getByRole("heading", { name: "登录设备", exact: true })).toBeVisible();
+  await expect(page.getByText("暂无登录设备记录。")).toBeVisible();
+});
+
 test("管理后台关键操作覆盖详情、对账和安全规则", async ({ page }) => {
   const state = await setupApiMocks(page);
 
@@ -1209,24 +1523,27 @@ test("管理后台关键操作覆盖详情、对账和安全规则", async ({ pa
 
   await expect.poll(() => state.adminDashboardRequests).toBeGreaterThan(0);
   const initialDashboardRequests = state.adminDashboardRequests;
-  await page.getByRole("link", { name: "账户", exact: true }).click();
-  await expect(page.getByRole("heading", { name: "账户中心" })).toBeVisible();
-  await page.getByRole("link", { name: "管理", exact: true }).click();
-  await expect(page.getByRole("heading", { name: "管理控制台" })).toBeVisible();
+  await page.getByRole("button", { name: "用户", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "用户管理", exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "概览", exact: true }).click();
+  await page.getByRole("button", { name: "刷新数据", exact: true }).click();
   await expect(page.getByText("生成失败率", { exact: true })).toBeVisible();
   await expect.poll(() => state.adminDashboardRequests).toBeGreaterThan(initialDashboardRequests);
 
+  await page.getByRole("button", { name: "订单", exact: true }).click();
   await page.getByRole("button", { name: "订单对账" }).click();
   await page.getByRole("dialog").getByLabel("处理原因").fill("E2E 对账演练");
   await page.getByRole("dialog").getByRole("button", { name: "执行对账" }).click();
   await expect(page.getByText(/对账完成：关闭过期订单/)).toBeVisible();
 
+  await page.getByRole("button", { name: "用户", exact: true }).click();
   const userCard = page.locator("article").filter({ hasText: "creator@imagora.test" }).first();
   await userCard.getByRole("button", { name: "详情" }).click();
   await expect(page.getByRole("dialog", { name: "用户详情" })).toBeVisible();
   await expect(page.getByRole("dialog", { name: "用户详情" }).getByText("creator@imagora.test")).toBeVisible();
   await page.keyboard.press("Escape");
 
+  await page.getByRole("button", { name: "安全审核", exact: true }).click();
   const safetyPanel = page.getByRole("heading", { name: "安全规则" }).locator("xpath=ancestor::section[1]");
   await safetyPanel.getByLabel("拦截词").fill("e2e-block");
   await safetyPanel.getByRole("button", { name: "新增" }).click();
@@ -1247,22 +1564,232 @@ test("管理后台关键操作覆盖详情、对账和安全规则", async ({ pa
   await expect(page.getByText("安全申诉已批准。")).toBeVisible();
 });
 
-test("核心页面在 375、768、1440 视口保持可访问且无页面级横向溢出", async ({ page }) => {
+test("临时 API 页面保留去重 URL 历史，SPA 导航保活且刷新和新标签页必须重填 Key", async ({ page, context }) => {
+  const leases = new Map<string, string>();
+  const closed: string[] = [];
+  const heartbeats: string[] = [];
+  const modelRequests: string[] = [];
+  const fakeKey = "test-only-key-never-store";
+  const model = {
+    id: "openai:gpt-image-2",
+    label: "GPT Image 2",
+    qualities: ["standard"],
+    aspectRatios: [...aspectRatios],
+    maxQuantity: 4
+  };
+  function snapshot(leaseId: string) {
+    const baseUrl = leases.get(leaseId) ?? "";
+    return {
+      models: [model],
+      defaultModel: model.id,
+      customChannel: { baseUrl, apiKeyConfigured: Boolean(baseUrl) },
+      customModels: baseUrl ? [model] : [],
+      discovery: { enabled: false, primaryChannel: "primary", updatedAt: null, channels: [] }
+    };
+  }
+  async function mockTemporaryChannel() {
+    await setupApiMocks(context);
+    await context.route("**/api/admin/generation/**", async (route) => {
+      const request = route.request();
+      const path = new URL(request.url()).pathname;
+      if (path !== "/api/admin/generation/models" && !path.startsWith("/api/admin/generation/channel")) {
+        return route.fallback();
+      }
+      const leaseId = request.headers()["x-image-channel-lease"] ?? "";
+      if (request.method() === "GET") return fulfillData(route, snapshot(leaseId));
+      const body = request.postDataJSON() as { leaseId: string; baseUrl?: string; apiKey?: string };
+      expect(body.leaseId).toBe(leaseId);
+      if (path.endsWith("/heartbeat")) {
+        heartbeats.push(leaseId);
+        return fulfillData(route, { active: leases.has(leaseId) });
+      }
+      if (path.endsWith("/close")) {
+        closed.push(leaseId);
+        leases.delete(leaseId);
+        return fulfillData(route, { closed: true });
+      }
+      expect(body.apiKey).toBe(fakeKey);
+      expect(leaseId).toMatch(/^[a-f0-9-]{36}$/);
+      leases.set(leaseId, new URL(body.baseUrl!).toString().replace(/\/+$/, ""));
+      return fulfillData(route, snapshot(leaseId));
+    });
+    await context.route("**/api/generation/models*", async (route) => {
+      const leaseId = route.request().headers()["x-image-channel-lease"] ?? "";
+      modelRequests.push(leaseId);
+      return fulfillData(route, {
+        models: [model],
+        defaultModel: model.id,
+        channel: "primary",
+        defaultChannel: "primary",
+        channels: [{ id: "primary", label: "默认线路" }]
+      });
+    });
+  }
+  await mockTemporaryChannel();
+  await page.goto("/admin");
+  await page.getByRole("button", { name: "模型与线路", exact: true }).click();
+  const baseUrl = page.getByLabel("OpenAI 兼容 Base URL", { exact: true });
+  const key = page.getByLabel("API Key", { exact: true });
+  const enable = page.getByRole("button", { name: "验证并启用", exact: true });
+  await expect(baseUrl).toHaveValue("");
+  await expect(key).toHaveValue("");
+  await baseUrl.fill("https://EXAMPLE.com:443/v1/");
+  await key.fill(fakeKey);
+  await enable.click();
+  await expect(page.getByRole("status")).toContainText("接口验证通过");
+  await expect(key).toHaveValue("");
+  await baseUrl.fill("https://example.com/v1");
+  await key.fill(fakeKey);
+  await enable.click();
+  await expect(enable).toBeEnabled();
+  await expect(page.getByRole("status")).toContainText("接口验证通过");
+  await expect(page.locator('[aria-label="URL 历史记录"] button')).toHaveCount(1);
+  await expect(page.locator('[aria-label="URL 历史记录"] button')).toHaveText("https://example.com/v1");
+  const stored = await page.evaluate(() =>
+    JSON.stringify({ local: { ...localStorage }, session: { ...sessionStorage } })
+  );
+  expect(stored).not.toContain(fakeKey);
+  const activeLease = [...leases.keys()][0];
+  expect(stored).not.toContain(activeLease);
+
+  const closedBeforeNavigation = closed.length;
+  await page.getByRole("link", { name: "进入创作", exact: true }).click();
+  await expect(page).toHaveURL(/\/chat/);
+  await expect.poll(() => modelRequests.at(-1)).toBe(activeLease);
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await expect.poll(() => heartbeats.includes(activeLease)).toBe(true);
+  expect(closed).toHaveLength(closedBeforeNavigation);
+  await page.getByRole("link", { name: "管理", exact: true }).click();
+  await expect(page).toHaveURL(/\/admin$/);
+  await page.getByRole("button", { name: "模型与线路", exact: true }).click();
+  await expect(baseUrl).toHaveValue("https://example.com/v1");
+  await expect(key).toHaveValue("");
+
+  const otherPage = await context.newPage();
+  await otherPage.goto("/admin");
+  await otherPage.getByRole("button", { name: "模型与线路", exact: true }).click();
+  await expect(otherPage.getByLabel("API Key", { exact: true })).toHaveValue("");
+  await expect(otherPage.getByLabel("OpenAI 兼容 Base URL", { exact: true })).toHaveValue("");
+  await expect(otherPage.locator('[aria-label="URL 历史记录"] button')).toHaveCount(1);
+  await otherPage.getByLabel("OpenAI 兼容 Base URL", { exact: true }).fill("https://other.example.com/v1");
+  await otherPage.getByLabel("API Key", { exact: true }).fill(fakeKey);
+  await otherPage.getByRole("button", { name: "验证并启用", exact: true }).click();
+  await expect(otherPage.getByRole("status")).toContainText("接口验证通过");
+  const otherLease = [...leases.keys()].find((leaseId) => leaseId !== activeLease)!;
+  expect(otherLease).toBeTruthy();
+  const closeRequests: Array<{ method: string; leaseId: string; headerLeaseId: string }> = [];
+  const closeServer = createServer((request, response) => {
+    response.setHeader("Access-Control-Allow-Origin", request.headers.origin ?? "");
+    response.setHeader("Access-Control-Allow-Credentials", "true");
+    response.setHeader("Access-Control-Allow-Methods", "POST, OPTIONS");
+    response.setHeader("Access-Control-Allow-Headers", "content-type, x-image-channel-lease");
+    response.setHeader("Access-Control-Max-Age", "600");
+    if (request.method === "OPTIONS") {
+      closeRequests.push({ method: "OPTIONS", leaseId: "", headerLeaseId: "" });
+      response.writeHead(204).end();
+      return;
+    }
+    let body = "";
+    request.setEncoding("utf8");
+    request.on("data", (chunk: string) => (body += chunk));
+    request.on("end", () => {
+      const { leaseId } = JSON.parse(body) as { leaseId: string };
+      closeRequests.push({
+        method: request.method ?? "",
+        leaseId,
+        headerLeaseId: String(request.headers["x-image-channel-lease"] ?? "")
+      });
+      closed.push(leaseId);
+      leases.delete(leaseId);
+      response.setHeader("Content-Type", "application/json");
+      response.end(JSON.stringify({ data: { closed: true } }));
+    });
+  });
+  await new Promise<void>((resolve) => closeServer.listen(0, "127.0.0.1", resolve));
+  try {
+    const address = closeServer.address();
+    if (!address || typeof address === "string") throw new Error("Close test server has no port");
+    await otherPage.evaluate((closeUrl) => {
+      const originalFetch = window.fetch.bind(window);
+      window.fetch = (input, init) =>
+        originalFetch(typeof input === "string" && input.endsWith("/channel/close") ? closeUrl : input, init);
+    }, `http://127.0.0.1:${address.port}/channel-close`);
+    await otherPage.close({ runBeforeUnload: true });
+    await expect
+      .poll(() => closeRequests)
+      .toContainEqual({
+        method: "POST",
+        leaseId: otherLease,
+        headerLeaseId: otherLease
+      });
+    expect(leases.has(activeLease)).toBe(true);
+    await page.bringToFront();
+    const heartbeatCount = heartbeats.length;
+    await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+    await expect.poll(() => heartbeats.length).toBeGreaterThan(heartbeatCount);
+    expect(heartbeats.at(-1)).toBe(activeLease);
+    // 为跨域测试接收器完成预检，卸载时无需新建预检请求。
+    await page.evaluate(async (closeUrl) => {
+      await fetch(closeUrl, {
+        method: "POST",
+        credentials: "include",
+        headers: { "Content-Type": "application/json", "X-Image-Channel-Lease": "preflight-probe" },
+        body: JSON.stringify({ leaseId: "preflight-probe" })
+      });
+    }, `http://127.0.0.1:${address.port}/channel-close`);
+    // page.reload 与 close 一样会卸载旧文档；keepalive 请求使用真实 HTTP 接收器，
+    // 避免依赖 Playwright 已销毁文档上的路由拦截时序。
+    await page.evaluate((closeUrl) => {
+      const originalFetch = window.fetch.bind(window);
+      window.fetch = (input, init) =>
+        originalFetch(typeof input === "string" && input.endsWith("/channel/close") ? closeUrl : input, init);
+    }, `http://127.0.0.1:${address.port}/channel-close`);
+    // 取消 CDP 请求拦截，保证卸载中的 keepalive 不被已销毁文档的暂停请求阻塞。
+    await context.unrouteAll({ behavior: "wait" });
+    await page.reload();
+    await expect
+      .poll(() => closeRequests)
+      .toContainEqual({
+        method: "POST",
+        leaseId: activeLease,
+        headerLeaseId: activeLease
+      });
+    // 新文档的认证/API 使用模拟服务恢复，再检查刷新后必须重新填写密钥。
+    await mockTemporaryChannel();
+    await page.reload();
+  } finally {
+    closeServer.closeAllConnections();
+    await new Promise<void>((resolve, reject) => closeServer.close((error) => (error ? reject(error) : resolve())));
+  }
+  expect(leases.has(activeLease)).toBe(false);
+  await expect(baseUrl).toHaveValue("");
+  await expect(key).toHaveValue("");
+  await expect(key).toHaveAttribute("required", "");
+  await expect(page.locator('[aria-label="URL 历史记录"] button')).toHaveCount(2);
+  await page.getByText("URL 历史（2）", { exact: true }).click();
+  await page.getByRole("button", { name: "https://example.com/v1", exact: true }).click();
+  await expect(baseUrl).toHaveValue("https://example.com/v1");
+});
+
+test("核心页面在 320、375、768、1024、1440 视口保持可访问且无页面级横向溢出", async ({ page }) => {
   await setupApiMocks(page);
 
   const responsivePages = [
     { path: "/", heading: /Imagora 将清晰提示词转化为可交付视觉资产/ },
-    { path: "/generate", heading: "图片生成", exact: true },
-    { path: "/history", heading: "生成历史", exact: true },
+    { path: "/chat", heading: "新建对话", exact: true },
+    { path: "/history", heading: "图片库", exact: true },
     { path: "/favorites", heading: "我的收藏", exact: true },
+    { path: "/account", heading: "账户中心", exact: true },
     { path: "/pricing", heading: "积分套餐", exact: true },
     { path: "/orders", heading: "订单记录", exact: true },
     { path: "/admin", heading: "管理控制台", exact: true }
   ];
 
   for (const viewport of [
+    { width: 320, height: 760 },
     { width: 375, height: 812 },
     { width: 768, height: 1024 },
+    { width: 1024, height: 900 },
     { width: 1440, height: 900 }
   ]) {
     await page.setViewportSize(viewport);
@@ -1272,12 +1799,41 @@ test("核心页面在 375、768、1440 视口保持可访问且无页面级横�
       await expect(
         page.getByRole("heading", { exact: responsivePage.exact, name: responsivePage.heading })
       ).toBeVisible();
+      if (["/account", "/orders", "/pricing"].includes(responsivePage.path)) {
+        const workspaceSurface = await page
+          .locator("main.collection-frame")
+          .evaluate((element) => getComputedStyle(element).backgroundColor);
+        expect(workspaceSurface, `${responsivePage.path} should load the shared workspace surface`).toBe(
+          "rgb(17, 20, 21)"
+        );
+      }
       const horizontalOverflow = await page.evaluate(
         () => Math.max(document.documentElement.scrollWidth, document.body.scrollWidth) - window.innerWidth
       );
+      const overflowingElements =
+        horizontalOverflow > 2
+          ? await page.evaluate(() =>
+              Array.from(document.body.querySelectorAll("*"))
+                .map((element) => {
+                  const rect = element.getBoundingClientRect();
+                  return {
+                    tag: element.tagName.toLowerCase(),
+                    id: element.id,
+                    className: typeof element.className === "string" ? element.className.slice(0, 100) : "",
+                    left: Math.round(rect.left),
+                    right: Math.round(rect.right),
+                    width: Math.round(rect.width),
+                    scrollWidth: element.scrollWidth,
+                    text: (element.textContent ?? "").trim().slice(0, 50)
+                  };
+                })
+                .filter((element) => element.right > window.innerWidth + 1 || element.left < -1)
+                .slice(0, 12)
+            )
+          : [];
       expect(
         horizontalOverflow,
-        `${responsivePage.path} should not overflow horizontally at ${viewport.width}px`
+        `${responsivePage.path} should not overflow horizontally at ${viewport.width}px: ${JSON.stringify(overflowingElements)}`
       ).toBeLessThanOrEqual(2);
     }
   }
@@ -1302,8 +1858,9 @@ async function setPageHidden(page: Page, hidden: boolean) {
   }, hidden);
 }
 
-async function setupApiMocks(page: Page, options: MockOptions = {}): Promise<MockState> {
+async function setupApiMocks(page: Pick<Page, "route">, options: MockOptions = {}): Promise<MockState> {
   const state = createMockState();
+  let sessionUser: User | null = options.initialSessionUser === undefined ? adminUser : options.initialSessionUser;
   const generationOutcome = options.generationOutcome ?? "success";
   if (generationOutcome === "historyCompletesAfterNavigation") {
     state.images = state.images.filter((image) => image.taskId !== "task-e2e");
@@ -1315,8 +1872,48 @@ async function setupApiMocks(page: Page, options: MockOptions = {}): Promise<Moc
     const path = url.pathname;
     const method = request.method();
 
+    if (path.endsWith("/events")) return route.abort();
+    if (method === "GET" && path === "/api/conversations") {
+      const conversations = state.conversations.filter(
+        (item) => !item.archivedAt && item.title.includes(url.searchParams.get("search") ?? "")
+      );
+      await fulfillData(route, {
+        conversations,
+        pageInfo: { offset: 0, limit: 30, total: conversations.length, hasMore: false }
+      });
+      return;
+    }
+    if (path.startsWith("/api/conversations/")) {
+      const conversation = state.conversations.find((item) => item.id === path.split("/").at(-1));
+      if (!conversation) return fulfillError(route, "会话不存在");
+      if (method === "PATCH") {
+        const body = request.postDataJSON() as { title?: string; archived?: boolean };
+        if (body.title) conversation.title = body.title;
+        if (body.archived !== undefined) conversation.archivedAt = body.archived ? now : null;
+        return fulfillData(route, { conversation });
+      }
+      const tasks = state.tasks.filter((item) => item.conversationId === conversation.id);
+      await fulfillData(route, {
+        conversation,
+        tasks,
+        images: state.images.filter((image) =>
+          tasks.some((task) => task.id === image.taskId && task.status === "SUCCEEDED")
+        ),
+        pageInfo: { offset: 0, limit: 30, total: tasks.length, hasMore: false }
+      });
+      return;
+    }
+
     if (method === "GET" && path === "/api/auth/me") {
-      await fulfillData(route, { user: adminUser });
+      if (!sessionUser) {
+        await route.fulfill({
+          status: 401,
+          contentType: "application/json",
+          body: JSON.stringify({ error: { code: "UNAUTHORIZED", message: "Not authenticated" } })
+        });
+        return;
+      }
+      await fulfillData(route, { user: sessionUser });
       return;
     }
     if (method === "GET" && path === "/api/auth/captcha") {
@@ -1336,14 +1933,17 @@ async function setupApiMocks(page: Page, options: MockOptions = {}): Promise<Moc
       return;
     }
     if (method === "POST" && path === "/api/auth/login") {
-      await fulfillData(route, { user: creatorUser });
+      sessionUser = route.request().postDataJSON().email === adminUser.email ? adminUser : creatorUser;
+      await fulfillData(route, { user: sessionUser });
       return;
     }
     if (method === "POST" && path === "/api/auth/register") {
+      sessionUser = creatorUser;
       await fulfillData(route, { user: creatorUser, emailDelivered: true });
       return;
     }
     if (method === "POST" && path === "/api/auth/logout") {
+      sessionUser = null;
       await fulfillData(route, { ok: true });
       return;
     }
@@ -1359,6 +1959,18 @@ async function setupApiMocks(page: Page, options: MockOptions = {}): Promise<Moc
       await fulfillData(route, {
         account: { userId: creatorUser.id, balance: 980, totalEarned: 1200, totalSpent: 220 }
       });
+      return;
+    }
+    if (method === "GET" && path === "/api/users/me") {
+      await fulfillData(route, { user: sessionUser ?? creatorUser });
+      return;
+    }
+    if (method === "GET" && path === "/api/users/me/credit-ledger") {
+      await fulfillData(route, { entries: [] });
+      return;
+    }
+    if (method === "GET" && path === "/api/auth/sessions") {
+      await fulfillData(route, { sessions: [] });
       return;
     }
     if (method === "GET" && path === "/api/generation/models") {
@@ -1393,10 +2005,38 @@ async function setupApiMocks(page: Page, options: MockOptions = {}): Promise<Moc
         generationOutcome === "failed"
           ? createTask("task-failed", "触发失败场景的广告图", "RUNNING")
           : createTask("task-e2e", "电影感茶杯广告图，薄荷色轮廓光", "RUNNING");
-      const body = request.postDataJSON() as { model?: string; quality?: string; channel?: string };
+      const body = request.postDataJSON() as {
+        model?: string;
+        quality?: string;
+        channel?: string;
+        prompt?: string;
+        userPrompt?: string;
+        quantity?: number;
+        aspectRatio?: string;
+        conversationId?: string;
+        parentTaskId?: string;
+        clientRequestId?: string;
+      };
       task.modelName = body.model ?? task.modelName;
       task.quality = body.quality ?? task.quality;
       task.channel = body.channel;
+      task.prompt = body.prompt ?? task.prompt;
+      task.userPrompt = body.userPrompt ?? task.prompt;
+      task.quantity = body.quantity ?? task.quantity;
+      task.aspectRatio = body.aspectRatio ?? task.aspectRatio;
+      task.conversationId = body.conversationId ?? `conversation-${task.id}`;
+      task.parentTaskId = body.parentTaskId ?? null;
+      task.clientRequestId = body.clientRequestId ?? task.clientRequestId;
+      if (!state.conversations.some((item) => item.id === task.conversationId)) {
+        state.conversations.unshift({
+          id: task.conversationId,
+          userId: task.userId,
+          title: task.userPrompt.slice(0, 30),
+          createdAt: now,
+          updatedAt: now,
+          archivedAt: null
+        });
+      }
       state.tasks = [task, ...state.tasks.filter((item) => item.id !== task.id)];
       await fulfillData(route, { task, balanceAfter: 956 });
       return;
@@ -1453,9 +2093,11 @@ async function setupApiMocks(page: Page, options: MockOptions = {}): Promise<Moc
       if (taskId === "task-failed" || generationOutcome === "failed") {
         const failed = {
           ...createTask(taskId, "触发失败场景的广告图", state.generationTaskPolls > 1 ? "FAILED" : "RUNNING"),
+          conversationId: state.tasks.find((item) => item.id === taskId)?.conversationId,
           failureCode: state.generationTaskPolls > 1 ? "PROVIDER_UNAVAILABLE" : null,
           failureMessage: state.generationTaskPolls > 1 ? "模型服务暂时不可用，请稍后重试。" : null
         };
+        state.tasks = state.tasks.map((item) => (item.id === taskId ? failed : item));
         await fulfillData(route, { task: failed, images: [] });
         return;
       }
@@ -1490,21 +2132,37 @@ async function setupApiMocks(page: Page, options: MockOptions = {}): Promise<Moc
       task.modelName = existing?.modelName ?? task.modelName;
       task.channel = existing?.channel;
       task.quality = existing?.quality ?? task.quality;
+      task.conversationId = existing?.conversationId;
+      task.userPrompt = existing?.userPrompt;
+      task.prompt = existing?.prompt ?? task.prompt;
+      task.quantity = existing?.quantity ?? task.quantity;
+      task.aspectRatio = existing?.aspectRatio ?? task.aspectRatio;
+      state.tasks = state.tasks.map((item) => (item.id === task.id ? task : item));
       if (task.status === "SUCCEEDED" && !state.images.some((image) => image.taskId === taskId)) {
         state.images = [createGeneratedImage("image-e2e", taskId), ...state.images];
       }
       const images = task.status === "SUCCEEDED" ? state.images.filter((image) => image.taskId === taskId) : [];
+      if (task.status === "SUCCEEDED") await options.completionGate;
       await fulfillData(route, { task, images });
       return;
     }
     if (method === "GET" && path === "/api/images") {
       const projectId = url.searchParams.get("projectId");
       const favorite = url.searchParams.get("favorite");
+      const ungrouped = url.searchParams.get("ungrouped") === "true";
+      const search = url.searchParams.get("search")?.toLocaleLowerCase("zh-CN");
+      const sort = url.searchParams.get("sort");
       const offset = parsePaginationNumber(url.searchParams.get("offset"), 0);
       const limit = parsePaginationNumber(url.searchParams.get("limit"), 30);
       const filteredImages = state.images
         .filter((image) => (projectId ? image.projectId === projectId : true))
-        .filter((image) => (favorite === null ? true : image.favorite === (favorite === "true")));
+        .filter((image) => (ungrouped ? image.projectId === null : true))
+        .filter((image) => (favorite === null ? true : image.favorite === (favorite === "true")))
+        .filter((image) => !search || image.generationMetadata.prompt.toLocaleLowerCase("zh-CN").includes(search))
+        .sort((left, right) => {
+          const direction = sort === "oldest" ? 1 : -1;
+          return direction * (Date.parse(left.createdAt) - Date.parse(right.createdAt));
+        });
       const images = filteredImages.slice(offset, offset + limit);
       await fulfillData(route, {
         images,
@@ -1815,6 +2473,7 @@ async function handleAdminRoute(route: Route, state: MockState, path: string, me
 
 function createMockState(): MockState {
   return {
+    conversations: [],
     adminDashboardRequests: 0,
     downloadRequests: 0,
     generationTaskPolls: 0,
@@ -1901,6 +2560,17 @@ function createGeneratedImage(id: string, taskId: string): GeneratedImage {
   };
 }
 
+function createFavoriteImage(id: string, prompt: string, createdAt: string, projectId: string | null = null) {
+  const image = createGeneratedImage(id, "task-history");
+  return {
+    ...image,
+    createdAt,
+    projectId,
+    favorite: true,
+    generationMetadata: { ...image.generationMetadata, prompt, createdAt }
+  };
+}
+
 function createTask(id: string, prompt: string, status: Task["status"]): Task {
   const failed = status === "FAILED";
   return {
@@ -1971,7 +2641,7 @@ async function fulfillError(route: Route, message: string, status = 404): Promis
   await route.fulfill({
     status,
     contentType: "application/json",
-    body: JSON.stringify({ error: { code: "NOT_FOUND", message } })
+    body: JSON.stringify({ error: { code: status >= 500 ? "INTERNAL_ERROR" : "NOT_FOUND", message } })
   });
 }
 
@@ -2007,24 +2677,24 @@ test("未确认比例显示禁用原因，刷新能力后恢复报价与提交",
       submissions.push(request.postDataJSON());
   });
   await page.goto("/generate?model=openai%3Agpt-image-2.5&aspectRatio=3%3A4");
-  await page.getByRole("textbox", { name: "提示词", exact: true }).fill("窗边白色桌面上的蓝色茶杯");
-  const submit = page.getByRole("button", { name: "提交生成", exact: true }).first();
+  await page.getByRole("textbox", { name: "图片描述", exact: true }).fill("窗边白色桌面上的蓝色茶杯");
+  const submit = page.getByRole("button", { name: "发送生成", exact: true }).first();
   await expect(submit).toBeDisabled();
-  await expect(submit).toHaveAccessibleDescription("该型号的可用画面比例尚未确认，请选择其他模型。");
-  await expect(page.getByText("预计消耗：请先选择可用模型和画面比例")).toBeVisible();
+  await expect(page.locator(".chat-composer-hint")).toContainText("该型号的可用画面比例尚未确认");
   await expect(page.getByRole("button", { name: "重试提交", exact: true })).toHaveCount(0);
   expect(submissions).toHaveLength(0);
   await page.setViewportSize({ width: 375, height: 900 });
   await page.screenshot({ path: testInfo.outputPath("blocked-model-375.png"), fullPage: true });
   holdRefresh = true;
-  await page.getByRole("button", { name: "刷新模型列表", exact: true }).click();
-  await expect(page.getByRole("button", { name: "正在刷新模型列表…" })).toBeDisabled();
+  await channelSelector(page);
+  await page.getByRole("button", { name: "刷新模型", exact: true }).click();
+  await expect(page.getByRole("combobox", { name: "模型", exact: true })).toBeDisabled();
   await expect(submit).toBeDisabled();
   supported = true;
   releaseRefresh();
   await expect(submit).toBeEnabled();
   await expect(page.getByRole("combobox", { name: "画面比例", exact: true })).toHaveValue("3:4");
-  await expect(page.getByText(/预计消耗：\d+ 积分/)).toBeVisible();
+  await expect(page.locator(".chat-composer-hint")).toContainText(/本次预计 \d+ 积分/);
   await page.screenshot({ path: testInfo.outputPath("supported-model-375.png"), fullPage: true });
   await submit.click();
   await expect.poll(() => submissions.length).toBe(1);
@@ -2058,28 +2728,42 @@ test("重试提交会重新发送请求，模型能力失效时改为更新模�
     await fulfillError(route, "生成请求暂时失败，请重试。", 503);
   });
   await page.goto("/generate?model=openai%3Agpt-image-2.5&aspectRatio=3%3A4");
-  await page.getByRole("textbox", { name: "提示词", exact: true }).fill("窗边白色桌面上的蓝色茶杯");
-  const submit = page.getByRole("button", { name: "提交生成", exact: true }).first();
+  await page.getByRole("textbox", { name: "图片描述", exact: true }).fill("窗边白色桌面上的蓝色茶杯");
+  const submit = page.getByRole("button", { name: "发送生成", exact: true }).first();
   await submit.click();
-  const retry = page.getByRole("button", { name: "重试提交", exact: true });
-  await expect(retry).toBeVisible();
-  await retry.evaluate((button: HTMLButtonElement) => {
+  await expect(page.locator(".chat-error")).toContainText("服务暂时异常，请稍后重试。");
+  await expect(submit).toBeEnabled();
+  await submit.evaluate((button: HTMLButtonElement) => {
     button.click();
     button.click();
   });
   await expect.poll(() => submissions).toBe(2);
-  await expect(retry).toBeVisible();
   supported = false;
-  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await channelSelector(page);
+  await page.getByRole("button", { name: "刷新模型", exact: true }).click();
   await expect(submit).toBeDisabled();
-  await expect(retry).toHaveCount(0);
-  const update = page.getByRole("button", { name: "更新模型信息", exact: true });
-  await expect(update).toBeVisible();
-  supported = true;
-  await update.click();
-  await expect(submit).toBeEnabled();
-  await expect(page.getByText("生成请求暂时失败，请重试。", { exact: false })).toHaveCount(0);
+  await expect(page.locator(".chat-composer-hint")).toContainText("该型号的可用画面比例尚未确认");
   expect(submissions).toBe(2);
+  supported = true;
+  await page.getByRole("button", { name: "刷新模型", exact: true }).click();
+  await expect(submit).toBeEnabled();
   await submit.click();
   await expect.poll(() => submissions).toBe(3);
 });
+
+async function channelSelector(page: Page) {
+  const settings = page.getByRole("button", { name: "生成设置", exact: true });
+  if ((await settings.getAttribute("aria-expanded")) !== "true") await settings.click();
+  return page.getByRole("combobox", { name: "API 线路", exact: true });
+}
+
+async function selectChannel(page: Page, channel: string) {
+  if (new URL(page.url()).pathname === "/") {
+    await page
+      .getByRole("group", { name: "API 线路", exact: true })
+      .getByRole("button", { name: channel === "main" ? "主线路" : "备用线路1", exact: true })
+      .click();
+    return;
+  }
+  await (await channelSelector(page)).selectOption(channel);
+}

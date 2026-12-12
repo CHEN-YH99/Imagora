@@ -1,9 +1,10 @@
 "use client";
 
-import { usePathname, useRouter } from "next/navigation";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { usePathname, useRouter, useSearchParams } from "next/navigation";
+import { Suspense, useEffect, useMemo, useRef, useState } from "react";
 import { RefreshCw } from "lucide-react";
 import { AppFrame, ConfirmDialog, InlineNotice, Panel, ToastContainer } from "../../components/AppFrame";
+import { workspaceButton } from "../../components/WorkspacePage";
 import { toast } from "sonner";
 import {
   apiFetch,
@@ -60,10 +61,30 @@ import { AdminPlansPanel } from "./components/AdminPlansPanel";
 import { AdminUsersPanel } from "./components/AdminUsersPanel";
 import { useAdminAccess } from "./hooks/useAdminAccess";
 import { useAdminFilters } from "./hooks/useAdminFilters";
+import { AdminNavigation, adminSections, type AdminSection } from "./components/AdminNavigation";
+import "./admin.css";
 
 export default function AdminPage() {
+  return (
+    <Suspense
+      fallback={
+        <AppFrame compact title="管理控制台" subtitle="正在加载管理工作区">
+          <p className="p-6">正在加载管理工作区…</p>
+        </AppFrame>
+      }
+    >
+      <AdminWorkspace />
+    </Suspense>
+  );
+}
+
+function AdminWorkspace() {
   const router = useRouter();
   const pathname = usePathname();
+  const searchParams = useSearchParams();
+  const activeSectionMeta =
+    adminSections.find((section) => section.id === searchParams.get("section")) ?? adminSections[0];
+  const activeSection = activeSectionMeta.id;
   const [metrics, setMetrics] = useState<AdminMetrics | null>(null);
   const [operationalMetrics, setOperationalMetrics] = useState<AdminOperationalMetrics | null>(null);
   const [users, setUsers] = useState<User[]>([]);
@@ -122,6 +143,9 @@ export default function AdminPage() {
   const [confirmReason, setConfirmReason] = useState("");
   const [confirmLoading, setConfirmLoading] = useState(false);
   const accessState = useAdminAccess(router, setNotice);
+  const [modelsVisited, setModelsVisited] = useState(false);
+  const [pageLoading, setPageLoading] = useState(true);
+  const [dataLoaded, setDataLoaded] = useState(false);
   const [highlightedOrderId, setHighlightedOrderId] = useState<string | null>(null);
   const [settledOrderQueryKey, setSettledOrderQueryKey] = useState<string | null>(null);
   const [orderQueryLoading, setOrderQueryLoading] = useState(false);
@@ -131,6 +155,17 @@ export default function AdminPage() {
   const refreshSeqRef = useRef(0);
   const imageFilterEffectReadyRef = useRef(false);
   const orderFilterEffectReadyRef = useRef(false);
+
+  useEffect(() => {
+    if (activeSection === "models") setModelsVisited(true);
+  }, [activeSection]);
+
+  function selectSection(section: AdminSection) {
+    if (section === activeSection) return;
+    const params = new URLSearchParams(window.location.search);
+    params.set("section", section);
+    window.history.pushState(null, "", `${pathname}?${params.toString()}`);
+  }
 
   // 详情抽屉支持 Escape 关闭：aria-modal 对话框的通用无障碍预期，也避免遮挡后续操作
   useEffect(() => {
@@ -294,6 +329,7 @@ export default function AdminPage() {
 
   async function load(preserveNotice = false) {
     const pageLoadSeq = ++pageLoadSeqRef.current;
+    setPageLoading(true);
     const imageLoadSeq = ++imageLoadSeqRef.current;
     const orderLoadSeq = ++orderLoadSeqRef.current;
     const refreshSeq = ++refreshSeqRef.current;
@@ -417,18 +453,6 @@ export default function AdminPage() {
       }
       if (planResult) {
         setPlans(planResult.plans);
-        setPlanEdits(
-          Object.fromEntries(
-            planResult.plans.map((plan) => [
-              plan.id,
-              {
-                priceCents: String(plan.priceCents),
-                credits: String(plan.credits),
-                sortOrder: String(plan.sortOrder)
-              }
-            ])
-          )
-        );
       }
       if (ruleResult) {
         setRules(ruleResult.rules.slice(0, 12));
@@ -458,6 +482,11 @@ export default function AdminPage() {
       }
       if (pageLoadSeq === pageLoadSeqRef.current && refreshSeq === refreshSeqRef.current) {
         setNotice({ tone: "danger", text: error instanceof Error ? error.message : "后台数据加载失败，请稍后重试。" });
+      }
+    } finally {
+      if (pageLoadSeq === pageLoadSeqRef.current) {
+        setPageLoading(false);
+        setDataLoaded(true);
       }
     }
   }
@@ -545,12 +574,14 @@ export default function AdminPage() {
   }
 
   function updatePlanEdit(planId: string, patch: Partial<Pick<PlanFormState, "priceCents" | "credits" | "sortOrder">>) {
+    const plan = plans.find((entry) => entry.id === planId);
+    if (!plan) return;
     setPlanEdits((current) => ({
       ...current,
       [planId]: {
-        priceCents: current[planId]?.priceCents ?? "0",
-        credits: current[planId]?.credits ?? "1",
-        sortOrder: current[planId]?.sortOrder ?? "0",
+        priceCents: current[planId]?.priceCents ?? String(plan.priceCents),
+        credits: current[planId]?.credits ?? String(plan.credits),
+        sortOrder: current[planId]?.sortOrder ?? String(plan.sortOrder),
         ...patch
       }
     }));
@@ -810,6 +841,11 @@ export default function AdminPage() {
             method: "PATCH",
             body: { ...confirmState.patch, reason }
           });
+          setPlanEdits((current) => {
+            const next = { ...current };
+            delete next[confirmState.planId];
+            return next;
+          });
           await load(true);
           setNotice({ tone: "success", text: `${confirmState.planName} 的价格、积分和排序已保存。` });
           break;
@@ -1020,6 +1056,7 @@ export default function AdminPage() {
   if (accessState !== "granted") {
     return (
       <AppFrame
+        compact
         title="管理控制台"
         subtitle="集中管理用户、生成任务、图片资产、订单、套餐、安全规则和审计记录，重点防止误操作并保留可追踪上下文。"
       >
@@ -1036,132 +1073,193 @@ export default function AdminPage() {
   }
 
   return (
-    <AppFrame
-      title="管理控制台"
-      subtitle="集中管理用户、生成任务、图片资产、订单、套餐、安全规则和审计记录，重点防止误操作并保留可追踪上下文。"
-    >
-      <div className="mb-5 flex flex-wrap items-center gap-3">
-        <button
-          className="focus-ring inline-flex items-center gap-2 rounded-full border border-white/12 bg-white/8 px-5 py-3 font-semibold text-white transition-colors hover:border-mint/70 hover:bg-mint/12 disabled:opacity-60"
-          disabled={maintenanceRunning}
-          onClick={requestReconcile}
-          type="button"
-        >
-          <RefreshCw className="size-4" aria-hidden="true" />
-          {maintenanceRunning ? "对账中..." : "订单对账"}
-        </button>
-      </div>
-
-      {notice ? (
-        <div className="mb-5">
-          <InlineNotice tone={notice.tone}>
-            {notice.text}
-            {notice.tone === "danger" ? (
-              <>
-                {" "}
-                <button className="underline underline-offset-4" onClick={() => void load()} type="button">
-                  重新加载后台
+    <AppFrame compact title="管理控制台" subtitle="Imagora 管理系统">
+      <div className="admin-page">
+        <header className="admin-header">
+          <div>
+            <h1>管理控制台</h1>
+            <p>Imagora / {activeSectionMeta.label}</p>
+          </div>
+          {activeSection !== "models" ? (
+            <button
+              className={workspaceButton}
+              disabled={pageLoading || (activeSection === "orders" && orderQueryLoading)}
+              onClick={() => void (activeSection === "orders" ? loadOrders() : load())}
+              type="button"
+            >
+              <RefreshCw
+                className={`size-4 ${pageLoading || (activeSection === "orders" && orderQueryLoading) ? "animate-spin" : ""}`}
+                aria-hidden="true"
+              />
+              {pageLoading || (activeSection === "orders" && orderQueryLoading)
+                ? "刷新中…"
+                : activeSection === "orders"
+                  ? "刷新订单"
+                  : "刷新数据"}
+            </button>
+          ) : null}
+        </header>
+        <div className="admin-layout">
+          <AdminNavigation active={activeSection} onSelect={selectSection} />
+          <div id="admin-workspace-content" className="admin-content">
+            <div className="admin-section-heading">
+              <div>
+                <p>{activeSectionMeta.description}</p>
+              </div>
+              {activeSection === "orders" ? (
+                <button
+                  className={workspaceButton}
+                  disabled={maintenanceRunning || pageLoading}
+                  onClick={requestReconcile}
+                  type="button"
+                >
+                  <RefreshCw className="size-4" aria-hidden="true" />
+                  {maintenanceRunning ? "对账中…" : "订单对账"}
                 </button>
-              </>
+              ) : null}
+            </div>
+            {notice ? (
+              <div className="mb-4">
+                <InlineNotice tone={notice.tone}>
+                  {notice.text}
+                  {notice.tone === "danger" ? (
+                    <button
+                      disabled={pageLoading}
+                      className="focus-ring ml-2 underline underline-offset-4"
+                      onClick={() => void load()}
+                      type="button"
+                    >
+                      重新加载后台
+                    </button>
+                  ) : null}
+                </InlineNotice>
+              </div>
             ) : null}
-          </InlineNotice>
+            {!dataLoaded && activeSection !== "models" ? (
+              <div className="admin-loading" role="status" aria-busy="true">
+                正在加载管理数据…
+                <div className="admin-loading-bars" aria-hidden="true">
+                  <span />
+                  <span />
+                  <span />
+                </div>
+              </div>
+            ) : null}
+            <div hidden={!dataLoaded && activeSection !== "models"}>
+              {activeSection === "orders" || activeSection === "generation" ? (
+                <AdminFiltersPanel
+                  users={users}
+                  createdFrom={createdFrom}
+                  setCreatedFrom={setCreatedFrom}
+                  createdTo={createdTo}
+                  setCreatedTo={setCreatedTo}
+                  userIdFilter={userIdFilter}
+                  setUserIdFilter={setUserIdFilter}
+                  onReset={resetEnterpriseFilters}
+                />
+              ) : null}
+              <section hidden={activeSection !== "overview"} className="admin-section" aria-label="运营概览">
+                <AdminObservability
+                  onNavigate={selectSection}
+                  metrics={metrics}
+                  operationalMetrics={operationalMetrics}
+                  onRefresh={() => void load()}
+                />
+              </section>
+              <section hidden={activeSection !== "models"} className="admin-section" aria-label="模型与线路">
+                {modelsVisited || activeSection === "models" ? <AdminImageModelsPanel /> : null}
+              </section>
+              <section hidden={activeSection !== "users"} className="admin-section" aria-label="用户管理">
+                <AdminUsersPanel
+                  users={visibleUsers}
+                  userSearch={userSearch}
+                  setUserSearch={setUserSearch}
+                  userStatusFilter={userStatusFilter}
+                  setUserStatusFilter={setUserStatusFilter}
+                  creditAdjustments={creditAdjustments}
+                  onUpdateCreditDraft={updateCreditDraft}
+                  onOpenDetail={(userId) => void openUserDetail(userId)}
+                  onRequestStatusChange={requestUserStatusChange}
+                  onRequestCreditAdjustment={requestCreditAdjustment}
+                  onRefresh={() => void load()}
+                />
+              </section>
+              <section hidden={activeSection !== "generation"} className="admin-section" aria-label="生成与图片">
+                <AdminGenerationPanels
+                  tasks={visibleTasks}
+                  taskStatusFilter={taskStatusFilter}
+                  setTaskStatusFilter={setTaskStatusFilter}
+                  images={visibleImages}
+                  imageVisibilityFilter={imageVisibilityFilter}
+                  setImageVisibilityFilter={setImageVisibilityFilter}
+                  onOpenTaskDetail={(taskId) => void openTaskDetail(taskId)}
+                  onOpenImageDetail={(imageId) => void openImageDetail(imageId)}
+                  onRequestImageVisibilityChange={requestImageVisibilityChange}
+                  onRefresh={() => void load()}
+                  onRefreshImages={() => void loadImages()}
+                />
+              </section>
+              <section hidden={activeSection !== "orders"} className="admin-section" aria-label="订单管理">
+                <AdminOrdersPanel
+                  orders={visibleOrders}
+                  orderNoFilter={orderNoFilter}
+                  setOrderNoFilter={setOrderNoFilter}
+                  orderStatusFilter={orderStatusFilter}
+                  setOrderStatusFilter={setOrderStatusFilter}
+                  orderQueryPending={orderQueryPending}
+                  hasActiveOrderFilter={hasActiveOrderFilter}
+                  highlightedOrderId={highlightedOrderId}
+                  onOpenDetail={(orderId) => void openOrderDetail(orderId)}
+                  onRefresh={() => void loadOrders()}
+                />
+              </section>
+              <section hidden={activeSection !== "plans"} className="admin-section" aria-label="套餐管理">
+                <AdminPlansPanel
+                  plans={plans}
+                  planDraft={planDraft}
+                  planEdits={planEdits}
+                  onUpdatePlanDraft={updatePlanDraft}
+                  onUpdatePlanEdit={updatePlanEdit}
+                  onRequestCreate={requestPlanCreate}
+                  onRequestSave={requestPlanSave}
+                  onRequestStatusChange={requestPlanStatusChange}
+                  onRefresh={() => void load()}
+                />
+              </section>
+              <section hidden={activeSection !== "moderation"} className="admin-section" aria-label="安全审核">
+                <AdminModerationPanel
+                  rules={rules}
+                  newRule={newRule}
+                  setNewRule={setNewRule}
+                  newRuleAction={newRuleAction}
+                  setNewRuleAction={setNewRuleAction}
+                  safetyEvents={visibleSafetyEvents}
+                  safetyAppeals={visibleSafetyAppeals}
+                  safetyAppealStatusFilter={safetyAppealStatusFilter}
+                  setSafetyAppealStatusFilter={setSafetyAppealStatusFilter}
+                  onAddRule={() => void addRule()}
+                  onRequestSafetyEventReview={requestSafetyEventReview}
+                  onRequestSafetyAppealReview={requestSafetyAppealReview}
+                  onRefresh={() => void load()}
+                />
+              </section>
+              <section hidden={activeSection !== "audit"} className="admin-section" aria-label="审计日志">
+                <AdminAuditPanel
+                  logs={logs}
+                  adminUserIdFilter={adminUserIdFilter}
+                  setAdminUserIdFilter={setAdminUserIdFilter}
+                  auditActionFilter={auditActionFilter}
+                  setAuditActionFilter={setAuditActionFilter}
+                  auditTargetTypeFilter={auditTargetTypeFilter}
+                  setAuditTargetTypeFilter={setAuditTargetTypeFilter}
+                  auditTargetIdFilter={auditTargetIdFilter}
+                  setAuditTargetIdFilter={setAuditTargetIdFilter}
+                  onRefresh={() => void load()}
+                />
+              </section>
+            </div>
+          </div>
         </div>
-      ) : null}
-
-      <AdminImageModelsPanel />
-
-      <AdminObservability metrics={metrics} operationalMetrics={operationalMetrics} onRefresh={() => void load()} />
-
-      <AdminFiltersPanel
-        users={users}
-        createdFrom={createdFrom}
-        setCreatedFrom={setCreatedFrom}
-        createdTo={createdTo}
-        setCreatedTo={setCreatedTo}
-        userIdFilter={userIdFilter}
-        setUserIdFilter={setUserIdFilter}
-        orderNoFilter={orderNoFilter}
-        setOrderNoFilter={setOrderNoFilter}
-        onReset={resetEnterpriseFilters}
-      />
-
-      <div className="mt-5 grid gap-5 xl:grid-cols-2">
-        <AdminUsersPanel
-          users={visibleUsers}
-          userSearch={userSearch}
-          setUserSearch={setUserSearch}
-          userStatusFilter={userStatusFilter}
-          setUserStatusFilter={setUserStatusFilter}
-          creditAdjustments={creditAdjustments}
-          onUpdateCreditDraft={updateCreditDraft}
-          onOpenDetail={(userId) => void openUserDetail(userId)}
-          onRequestStatusChange={requestUserStatusChange}
-          onRequestCreditAdjustment={requestCreditAdjustment}
-          onRefresh={() => void load()}
-        />
-        <AdminGenerationPanels
-          tasks={visibleTasks}
-          taskStatusFilter={taskStatusFilter}
-          setTaskStatusFilter={setTaskStatusFilter}
-          images={visibleImages}
-          imageVisibilityFilter={imageVisibilityFilter}
-          setImageVisibilityFilter={setImageVisibilityFilter}
-          onOpenTaskDetail={(taskId) => void openTaskDetail(taskId)}
-          onOpenImageDetail={(imageId) => void openImageDetail(imageId)}
-          onRequestImageVisibilityChange={requestImageVisibilityChange}
-          onRefresh={() => void load()}
-          onRefreshImages={() => void loadImages()}
-        />
-        <AdminOrdersPanel
-          orders={visibleOrders}
-          orderNoFilter={orderNoFilter}
-          setOrderNoFilter={setOrderNoFilter}
-          orderStatusFilter={orderStatusFilter}
-          setOrderStatusFilter={setOrderStatusFilter}
-          orderQueryPending={orderQueryPending}
-          hasActiveOrderFilter={hasActiveOrderFilter}
-          highlightedOrderId={highlightedOrderId}
-          onOpenDetail={(orderId) => void openOrderDetail(orderId)}
-          onRefresh={() => void loadOrders()}
-        />
-        <AdminPlansPanel
-          plans={plans}
-          planDraft={planDraft}
-          planEdits={planEdits}
-          onUpdatePlanDraft={updatePlanDraft}
-          onUpdatePlanEdit={updatePlanEdit}
-          onRequestCreate={requestPlanCreate}
-          onRequestSave={requestPlanSave}
-          onRequestStatusChange={requestPlanStatusChange}
-          onRefresh={() => void load()}
-        />
-        <AdminModerationPanel
-          rules={rules}
-          newRule={newRule}
-          setNewRule={setNewRule}
-          newRuleAction={newRuleAction}
-          setNewRuleAction={setNewRuleAction}
-          safetyEvents={visibleSafetyEvents}
-          safetyAppeals={visibleSafetyAppeals}
-          safetyAppealStatusFilter={safetyAppealStatusFilter}
-          setSafetyAppealStatusFilter={setSafetyAppealStatusFilter}
-          onAddRule={() => void addRule()}
-          onRequestSafetyEventReview={requestSafetyEventReview}
-          onRequestSafetyAppealReview={requestSafetyAppealReview}
-          onRefresh={() => void load()}
-        />
-        <AdminAuditPanel
-          logs={logs}
-          adminUserIdFilter={adminUserIdFilter}
-          setAdminUserIdFilter={setAdminUserIdFilter}
-          auditActionFilter={auditActionFilter}
-          setAuditActionFilter={setAuditActionFilter}
-          auditTargetTypeFilter={auditTargetTypeFilter}
-          setAuditTargetTypeFilter={setAuditTargetTypeFilter}
-          auditTargetIdFilter={auditTargetIdFilter}
-          setAuditTargetIdFilter={setAuditTargetIdFilter}
-          onRefresh={() => void load()}
-        />
       </div>
 
       {confirmMeta ? (
@@ -1185,9 +1283,7 @@ export default function AdminPage() {
               onChange={(event) => setConfirmReason(event.target.value)}
             />
           </label>
-          <p className="mt-2 text-xs text-white/42">
-            必填，至少 3 个字符。这个理由是拿来约束操作，不是拿来写“test”的。
-          </p>
+          <p className="mt-2 text-xs text-white/42">必填，至少 3 个字符。请说明处理依据，便于后续核查。</p>
         </ConfirmDialog>
       ) : null}
 
