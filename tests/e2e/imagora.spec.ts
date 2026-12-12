@@ -240,6 +240,170 @@ const plans: Plan[] = [
   }
 ];
 
+for (const width of [1440, 375]) {
+  test(`会话三点菜单支持重命名、取消和删除，宽度 ${width}`, async ({ page }, testInfo) => {
+    const state = await setupApiMocks(page, { initialSessionUser: creatorUser });
+    state.conversations.push(
+      {
+        id: "active-conversation",
+        userId: creatorUser.id,
+        title: "产品摄影",
+        createdAt: now,
+        updatedAt: now,
+        archivedAt: null
+      },
+      {
+        id: "other-conversation",
+        userId: creatorUser.id,
+        title: "空间设计",
+        createdAt: now,
+        updatedAt: now,
+        archivedAt: null
+      }
+    );
+    const images = structuredClone(state.images);
+    await page.setViewportSize({ width, height: 900 });
+    await page.goto("/chat/active-conversation");
+    await expect(page.locator(".chat-title h1")).toHaveText("产品摄影");
+    const openSidebar = async () => {
+      if (width < 768) await page.getByRole("button", { name: "打开会话列表" }).click();
+    };
+    await openSidebar();
+    const trigger = page.getByRole("button", { name: "空间设计的会话操作", exact: true });
+    await trigger.focus();
+    await page.keyboard.press("ArrowDown");
+    const menu = page.getByRole("menu", { name: "空间设计的会话操作", exact: true });
+    await expect(menu.getByRole("menuitem", { name: "重命名" })).toBeFocused();
+    await page.keyboard.press("ArrowDown");
+    await expect(menu.getByRole("menuitem", { name: "从列表删除" })).toBeFocused();
+    await page.keyboard.press("Escape");
+    await expect(menu).toBeHidden();
+    await expect(trigger).toBeFocused();
+    await trigger.click();
+    await page.getByRole("textbox", { name: "搜索会话" }).click();
+    await expect(menu).toBeHidden();
+    await trigger.click();
+    const bounds = await menu.boundingBox();
+    expect(bounds).not.toBeNull();
+    expect(bounds!.x).toBeGreaterThanOrEqual(0);
+    expect(bounds!.x + bounds!.width).toBeLessThanOrEqual(width);
+    await page.screenshot({ path: testInfo.outputPath(`conversation-menu-${width}.png`) });
+    await menu.getByRole("menuitem", { name: "重命名" }).click();
+    const rename = page.getByRole("dialog", { name: "重命名会话", exact: true });
+    await expect(rename.getByRole("textbox", { name: "会话名称" })).toHaveValue("空间设计");
+    await rename.getByRole("textbox", { name: "会话名称" }).fill("   ");
+    await expect(rename.getByRole("button", { name: "保存", exact: true })).toBeDisabled();
+    await rename.getByRole("textbox", { name: "会话名称" }).fill("  空间设计稿  ");
+    await rename.getByRole("button", { name: "保存", exact: true }).click();
+    await expect(rename).toBeHidden();
+    await expect(page.getByRole("link", { name: "空间设计稿", exact: true })).toBeVisible();
+    await expect(page).toHaveURL(/\/chat\/active-conversation$/);
+    await page.reload();
+    await openSidebar();
+    await expect(page.getByRole("link", { name: "空间设计稿", exact: true })).toBeVisible();
+    await page.getByRole("button", { name: "产品摄影的会话操作", exact: true }).click();
+    await page.getByRole("menuitem", { name: "重命名" }).click();
+    await rename.getByRole("textbox", { name: "会话名称" }).fill("产品摄影稿");
+    await rename.getByRole("button", { name: "保存", exact: true }).click();
+    await expect(rename).toBeHidden();
+    await expect(page.locator(".chat-title h1")).toHaveText("产品摄影稿");
+    await page.getByRole("button", { name: "空间设计稿的会话操作", exact: true }).click();
+    await page.getByRole("menuitem", { name: "从列表删除" }).click();
+    const confirmation = page.getByRole("dialog", { name: "从列表删除会话", exact: true });
+    await expect(confirmation).toContainText("已生成的图片会保留");
+    await confirmation.getByRole("button", { name: "取消", exact: true }).click();
+    expect(state.conversations[1].archivedAt).toBeNull();
+    await page.getByRole("button", { name: "空间设计稿的会话操作", exact: true }).click();
+    await page.getByRole("menuitem", { name: "从列表删除" }).click();
+    await confirmation.getByRole("button", { name: "确认删除", exact: true }).click();
+    await expect(confirmation).toBeHidden();
+    await expect(page.getByRole("link", { name: "空间设计稿", exact: true })).toHaveCount(0);
+    await expect(page).toHaveURL(/\/chat\/active-conversation$/);
+    await expect(page.locator(".chat-title h1")).toHaveText("产品摄影稿");
+    await page.reload();
+    await openSidebar();
+    await expect(page.getByRole("link", { name: "空间设计稿", exact: true })).toHaveCount(0);
+    await page.getByRole("button", { name: "产品摄影稿的会话操作", exact: true }).click();
+    await page.getByRole("menuitem", { name: "从列表删除" }).click();
+    await page.screenshot({ path: testInfo.outputPath(`conversation-delete-${width}.png`) });
+    await confirmation.getByRole("button", { name: "确认删除", exact: true }).click();
+    await expect(page).toHaveURL(/\/chat$/);
+    await expect(page.locator(".chat-title h1")).toHaveText("新建对话");
+    await openSidebar();
+    await expect(page.locator(".chat-list-empty:visible")).toHaveText("第一段创作，从这里开始。");
+    expect(state.images).toEqual(images);
+  });
+}
+
+test("会话三点菜单在长列表底部和窄屏仍完整可见", async ({ page }, testInfo) => {
+  const state = await setupApiMocks(page, { initialSessionUser: creatorUser });
+  state.conversations = Array.from({ length: 36 }, (_, index) => ({
+    id: `conversation-${index}`,
+    userId: creatorUser.id,
+    title: index === 35 ? "这是一条很长的会话标题，用来检查省略和菜单是否相互遮挡" : `创作记录 ${index + 1}`,
+    createdAt: now,
+    updatedAt: now,
+    archivedAt: null
+  }));
+  await page.goto("/chat");
+  for (const width of [320, 768, 1024]) {
+    await page.setViewportSize({ width, height: 768 });
+    const mobile = page.getByRole("button", { name: "打开会话列表" });
+    if (await mobile.isVisible()) await mobile.click();
+    const trigger = page.getByRole("button", { name: `${state.conversations[35].title}的会话操作`, exact: true });
+    await trigger.scrollIntoViewIfNeeded();
+    await trigger.click();
+    const menu = page.getByRole("menu");
+    await expect(menu.getByRole("menuitem", { name: "从列表删除" })).toBeVisible();
+    const bounds = await menu.boundingBox();
+    expect(bounds).not.toBeNull();
+    expect(bounds!.x).toBeGreaterThanOrEqual(0);
+    expect(bounds!.y).toBeGreaterThanOrEqual(0);
+    expect(bounds!.x + bounds!.width).toBeLessThanOrEqual(width);
+    expect(bounds!.y + bounds!.height).toBeLessThanOrEqual(768);
+    await page.screenshot({ path: testInfo.outputPath(`conversation-long-list-${width}.png`) });
+    await page.keyboard.press("Escape");
+    await expect(menu).toBeHidden();
+    if (await mobile.isVisible()) await page.getByRole("button", { name: "关闭会话列表", exact: true }).click();
+  }
+});
+
+test("会话三点菜单操作失败保留原会话并支持重试", async ({ page }) => {
+  const state = await setupApiMocks(page, { initialSessionUser: creatorUser });
+  state.conversations.push({
+    id: "failed-conversation",
+    userId: creatorUser.id,
+    title: "原始会话",
+    createdAt: now,
+    updatedAt: now,
+    archivedAt: null
+  });
+  let fail = true;
+  await page.route("**/api/conversations/failed-conversation", async (route) => {
+    if (route.request().method() !== "PATCH" || !fail) return route.fallback();
+    return fulfillError(route, "服务暂时异常，请稍后重试。", 503);
+  });
+  await page.goto("/chat");
+  await page.getByRole("button", { name: "原始会话的会话操作", exact: true }).click();
+  await page.getByRole("menuitem", { name: "重命名" }).click();
+  const rename = page.getByRole("dialog", { name: "重命名会话", exact: true });
+  await rename.getByRole("textbox", { name: "会话名称" }).fill("新的会话名称");
+  await rename.getByRole("button", { name: "保存", exact: true }).click();
+  await expect(rename.getByRole("alert")).toContainText("服务暂时异常");
+  expect(state.conversations[0].title).toBe("原始会话");
+  await rename.getByRole("button", { name: "取消", exact: true }).click();
+  await page.getByRole("button", { name: "原始会话的会话操作", exact: true }).click();
+  await page.getByRole("menuitem", { name: "从列表删除" }).click();
+  const confirmation = page.getByRole("dialog", { name: "从列表删除会话", exact: true });
+  await confirmation.getByRole("button", { name: "确认删除", exact: true }).click();
+  await expect(confirmation.getByRole("alert")).toContainText("服务暂时异常");
+  expect(state.conversations[0].archivedAt).toBeNull();
+  fail = false;
+  await confirmation.getByRole("button", { name: "确认删除", exact: true }).click();
+  await expect(confirmation).toBeHidden();
+  await expect(page.getByRole("link", { name: "原始会话", exact: true })).toHaveCount(0);
+});
+
 test("认证流程覆盖注册、双轮图片验证登录、退出、找回和重置", async ({ page }) => {
   await setupApiMocks(page);
 
@@ -327,6 +491,7 @@ test("管理员可配置持久生图线路，编辑保留 Key，试连、启停�
     enabled: boolean;
     apiKeyConfigured: boolean;
     manualModel: string | null;
+    protocol?: Record<string, unknown> | null;
     lastVerifiedAt: string | null;
     models: [];
     discovery: { name: string; updatedAt: string | null; error: string | null };
@@ -351,6 +516,7 @@ test("管理员可配置持久生图线路，编辑保留 Key，试连、启停�
           enabled: Boolean(createBody.enabled),
           apiKeyConfigured: Boolean(createBody.apiKey),
           manualModel: String(createBody.model || "") || null,
+          protocol: createBody.protocol as Record<string, unknown> | null,
           lastVerifiedAt: now,
           models: [],
           discovery: { name: String(createBody.name), updatedAt: null, error: null }
@@ -368,6 +534,10 @@ test("管理员可配置持久生图线路，编辑保留 Key，试连、启停�
           priority: Number(editBody.priority ?? channel.priority),
           enabled: Boolean(editBody.enabled ?? channel.enabled),
           manualModel: String(editBody.model ?? channel.manualModel ?? "") || null,
+          protocol: (editBody.protocol === undefined ? channel.protocol : editBody.protocol) as Record<
+            string,
+            unknown
+          > | null,
           lastVerifiedAt: editBody.baseUrl || editBody.apiKey || editBody.model ? now : channel.lastVerifiedAt
         }
       ];
@@ -402,9 +572,12 @@ test("管理员可配置持久生图线路，编辑保留 Key，试连、启停�
   expect(await channelName.evaluate((input: HTMLInputElement) => input.validity.patternMismatch)).toBe(true);
   expect(createBody).toBeNull();
   await channelName.fill("primary-channel");
+  await form.getByLabel("持久线路协议模板").selectOption("custom");
+  await form.getByLabel("持久线路生成接口路径").fill("/custom/render");
   await save.click();
   await expect(panel.getByRole("status")).toContainText("持久线路已保存");
   expect(createBody?.apiKey).toBe(apiKey);
+  expect(createBody?.protocol).toMatchObject({ version: 1, responseFormat: "url", generationPath: "/custom/render" });
   await expect(panel.getByText("API Key 已配置")).toBeVisible();
   const browserStorage = await page.evaluate(() =>
     JSON.stringify({ local: Object.values(localStorage), session: Object.values(sessionStorage) })
@@ -414,6 +587,8 @@ test("管理员可配置持久生图线路，编辑保留 Key，试连、启停�
   await panel.getByRole("button", { name: "编辑" }).click();
   const editForm = panel.locator("form");
   await expect(editForm.getByLabel("API Key")).toHaveValue("");
+  await expect(editForm.getByLabel("持久线路生成接口路径")).toHaveValue("/custom/render");
+  await expect(editForm.getByLabel("持久线路图片返回格式")).toHaveValue("url");
   await editForm.getByLabel("OpenAI 兼容 Base URL").fill("https://images.example.com/v2");
   await editForm.getByRole("button", { name: "验证并保存" }).click();
   await expect(panel.getByRole("status")).toContainText("持久线路已保存");

@@ -7,7 +7,9 @@ import {
 } from "@imagora/shared";
 
 export type ReportGenerationProgress = (
-  update: Partial<Pick<GenerationProgress, "stage" | "generatedImages" | "reviewedImages" | "savedImages">>,
+  update: Partial<
+    Pick<GenerationProgress, "stage" | "generatedImages" | "reviewedImages" | "savedImages" | "upstreamTasks">
+  >,
   imageStep?: { index: number; step: number }
 ) => void;
 
@@ -24,6 +26,8 @@ export function createGenerationProgressReporter(
   let inFlight: Promise<void> | undefined;
   let lastWriteAt = 0;
   let closed = false;
+  let persistedSequence = progress.sequence ?? 0;
+  let persistenceError: unknown;
 
   function schedule() {
     if (closed || timer || inFlight || !pending) return;
@@ -49,7 +53,14 @@ export function createGenerationProgressReporter(
           progress: next
         })
       )
-      .catch(onError)
+      .then(() => {
+        persistedSequence = next.sequence ?? 0;
+        persistenceError = undefined;
+      })
+      .catch((error) => {
+        persistenceError = error;
+        onError(error);
+      })
       .finally(() => {
         lastWriteAt = Date.now();
         inFlight = undefined;
@@ -69,6 +80,16 @@ export function createGenerationProgressReporter(
 
   return {
     report,
+    async recordUpstreamTask(task: { imageIndex: number; channelName: string; taskId: string }) {
+      report({
+        upstreamTasks: [...(progress.upstreamTasks ?? []).filter((item) => item.imageIndex !== task.imageIndex), task]
+      });
+      const requiredSequence = progress.sequence ?? 0;
+      await inFlight;
+      await persist();
+      if (persistedSequence < requiredSequence)
+        throw persistenceError ?? new Error("Upstream task handle was not persisted");
+    },
     async close() {
       closed = true;
       if (timer) clearTimeout(timer);

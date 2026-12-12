@@ -718,6 +718,97 @@ test("concurrent generation retains successful images when one request fails", a
   }
 });
 
+test("generic Images gateway requests URLs and delivers four images concurrently", { timeout: 10_000 }, async () => {
+  const assetRequests = [];
+  const assetServer = createServer((request, response) => {
+    assetRequests.push({ url: request.url, authorization: request.headers.authorization });
+    response.writeHead(200, { "content-type": "image/png" });
+    response.end(Buffer.from(onePixelPngBase64, "base64"));
+  });
+  await new Promise((resolve) => assetServer.listen(0, "127.0.0.1", resolve));
+  const imageUrl = `http://127.0.0.1:${assetServer.address().port}/image.png`;
+  const waitingResponses = [];
+  const gateway = await startImageGateway(
+    (requestIndex) =>
+      new Promise((resolve) => {
+        const body = gateway.requests[requestIndex - 1].body;
+        if (body.response_format !== "url") {
+          resolve({ status: 400, body: { error: { message: "站点用户 API 目前仅支持 response_format=url" } } });
+          return;
+        }
+        waitingResponses.push(resolve);
+        if (waitingResponses.length === 4) {
+          waitingResponses.forEach((complete) => complete({ status: 200, body: { data: [{ url: imageUrl }] } }));
+        }
+      })
+  );
+  const channel = {
+    name: "gpt-group1",
+    baseUrl: gateway.baseUrl,
+    apiKey: "synthetic-url-gateway-key",
+    enabled: true,
+    priority: 0,
+    protocol: { version: 1, responseFormat: "url" }
+  };
+  const model = {
+    ...getImageModelConfig("openai:gpt-image-2"),
+    modelId: "custom:url-image",
+    upstreamModel: "image-2.6",
+    apiFormat: "openai-images"
+  };
+  const provider = new OpenAiImageGenerationProvider({
+    channels: [channel],
+    healthStore: createChannelHealthStore({ provider: "memory" })
+  });
+  try {
+    const delivered = [];
+    const result = await provider.generateImage({
+      ...baseInput,
+      quantity: 4,
+      model: model.modelId,
+      modelSnapshot: {
+        version: 1,
+        model,
+        channels: [
+          {
+            name: channel.name,
+            baseUrl: channel.baseUrl,
+            priority: 0,
+            upstreamModel: model.upstreamModel,
+            protocol: channel.protocol
+          }
+        ]
+      },
+      onImage(image) {
+        delivered.push(image.index);
+      }
+    });
+    assert.equal(gateway.requests.length, 4);
+    for (const request of gateway.requests) {
+      assert.equal(request.body.model, "image-2.6");
+      assert.equal(request.body.n, 1);
+      assert.equal(request.body.response_format, "url");
+      assert.equal(request.body.async, undefined);
+      assert.equal(request.body.quality, undefined);
+      assert.equal(request.body.output_format, undefined);
+    }
+    assert.deepEqual(delivered.sort(), [0, 1, 2, 3]);
+    assert.equal(result.images.length, 4);
+    assert.ok(result.images.every((image) => image.bytes === onePixelPngBase64 && image.mimeType === "image/png"));
+    assert.equal(assetRequests.length, 4);
+    assert.ok(
+      assetRequests.every((request) => request.authorization === undefined),
+      "Provider credentials must not be sent to image download URLs"
+    );
+  } finally {
+    waitingResponses.forEach((complete) => complete({ status: 500, body: {} }));
+    await provider.close();
+    await gateway.close();
+    assetServer.closeAllConnections();
+    await new Promise((resolve) => assetServer.close(resolve));
+  }
+});
+
 function snapshotEnv(names) {
   return names.map((name) => [name, process.env[name]]);
 }

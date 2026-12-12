@@ -13,9 +13,11 @@ import {
 } from "../../../lib/imageChannelSession";
 import { readImageChannelUrlHistory, rememberImageChannelUrl } from "../../../lib/imageChannelHistory";
 import { Panel } from "../../../components/AppFrame";
+import type { ImageChannelProtocol } from "@imagora/shared";
+import { ImageProtocolEditor, parseImageProtocolEditor } from "./ImageProtocolEditor";
 
 type CatalogStatus = ImageModelCatalog & {
-  customChannel: { baseUrl: string; apiKeyConfigured: boolean };
+  customChannel: { baseUrl: string; apiKeyConfigured: boolean; protocol?: ImageChannelProtocol };
   customModels: ImageModelCatalog["models"];
   manualModel?: string | null;
   discovery: {
@@ -33,6 +35,7 @@ type PersistentImageChannel = {
   enabled: boolean;
   apiKeyConfigured: boolean;
   manualModel: string | null;
+  protocol?: ImageChannelProtocol | null;
   lastVerifiedAt: string | null;
   models: ImageModelCatalog["models"];
   discovery: { name: string; updatedAt: string | null; error: string | null };
@@ -47,6 +50,7 @@ type PersistentChannelDraft = {
   model: string;
   priority: string;
   enabled: boolean;
+  protocol: string;
 };
 
 const emptyPersistentChannelDraft: PersistentChannelDraft = {
@@ -55,7 +59,8 @@ const emptyPersistentChannelDraft: PersistentChannelDraft = {
   apiKey: "",
   model: "",
   priority: "50",
-  enabled: true
+  enabled: true,
+  protocol: ""
 };
 
 export function AdminImageModelsPanel() {
@@ -65,6 +70,7 @@ export function AdminImageModelsPanel() {
   const [baseUrl, setBaseUrl] = useState("");
   const [apiKey, setApiKey] = useState("");
   const [model, setModel] = useState("gpt-image-2.6");
+  const [protocol, setProtocol] = useState("");
   const [urlHistory, setUrlHistory] = useState<string[]>([]);
   const [persistentChannels, setPersistentChannels] = useState<PersistentImageChannel[]>([]);
   const [persistentChannelsLoading, setPersistentChannelsLoading] = useState(true);
@@ -120,6 +126,7 @@ export function AdminImageModelsPanel() {
         if (active && sequence === requestSequence.current) {
           setData(result);
           setBaseUrl(result.customChannel.baseUrl);
+          setProtocol(result.customChannel.protocol ? JSON.stringify(result.customChannel.protocol, null, 2) : "");
           if (result.manualModel) setModel(result.manualModel);
         }
       })
@@ -164,6 +171,13 @@ export function AdminImageModelsPanel() {
     const submittedBaseUrl = baseUrl;
     const submittedApiKey = apiKey.trim();
     const submittedModel = model.trim();
+    let selectedProtocol: ImageChannelProtocol | null;
+    try {
+      selectedProtocol = parseImageProtocolEditor(protocol);
+    } catch (error) {
+      setError(error instanceof Error ? error.message : "接口协议配置无效。");
+      return;
+    }
     if (!submittedApiKey) {
       setError("每次启用线路都需要填写 API Key。");
       return;
@@ -179,7 +193,13 @@ export function AdminImageModelsPanel() {
     try {
       const result = await apiFetch<CatalogStatus>("/api/admin/generation/channel", {
         method: "POST",
-        body: { baseUrl: submittedBaseUrl, apiKey: submittedApiKey, leaseId, model: submittedModel || undefined },
+        body: {
+          baseUrl: submittedBaseUrl,
+          apiKey: submittedApiKey,
+          leaseId,
+          model: submittedModel || undefined,
+          protocol: selectedProtocol
+        },
         signal: controller.signal,
         timeoutMs: 60_000
       });
@@ -221,7 +241,8 @@ export function AdminImageModelsPanel() {
       apiKey: "",
       model: channel.manualModel ?? "",
       priority: String(channel.priority),
-      enabled: channel.enabled
+      enabled: channel.enabled,
+      protocol: channel.protocol ? JSON.stringify(channel.protocol, null, 2) : ""
     });
     setPersistentFormOpen(true);
     setPersistentError(null);
@@ -236,6 +257,13 @@ export function AdminImageModelsPanel() {
 
   async function savePersistentChannel(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    let selectedProtocol: ImageChannelProtocol | null;
+    try {
+      selectedProtocol = parseImageProtocolEditor(persistentDraft.protocol);
+    } catch (error) {
+      setPersistentError(error instanceof Error ? error.message : "接口协议配置无效。");
+      return;
+    }
     if (persistentBusy) return;
     const apiKeyValue = persistentDraft.apiKey.trim();
     const body = {
@@ -243,6 +271,7 @@ export function AdminImageModelsPanel() {
       model: persistentDraft.model.trim(),
       priority: Number(persistentDraft.priority),
       enabled: persistentDraft.enabled,
+      protocol: selectedProtocol,
       ...(apiKeyValue ? { apiKey: apiKeyValue } : {})
     };
     if (!editingPersistentChannel && !apiKeyValue) {
@@ -430,6 +459,11 @@ export function AdminImageModelsPanel() {
                     </div>
                     <p className="mt-1 break-all text-xs text-white/55">{channel.baseUrl}</p>
                     <p className="mt-1 text-xs text-white/45">
+                      {channel.protocol?.polling ? "异步任务" : "同步返回"} ·{" "}
+                      {channel.protocol?.responseFormat ?? "b64_json"} ·{" "}
+                      {channel.protocol?.generationPath ?? "/images/generations"}
+                    </p>
+                    <p className="mt-1 text-xs text-white/45">
                       优先级 {channel.priority} ·{" "}
                       {channel.manualModel ? `手动型号 ${channel.manualModel}` : `${channel.models.length} 个发现型号`}
                       {channel.lastVerifiedAt
@@ -562,6 +596,14 @@ export function AdminImageModelsPanel() {
               />
               保存后启用
             </label>
+            <div className="min-w-0 sm:col-span-2">
+              <ImageProtocolEditor
+                label="持久线路"
+                value={persistentDraft.protocol}
+                onChange={(value) => setPersistentDraft((draft) => ({ ...draft, protocol: value }))}
+                disabled={persistentBusy}
+              />
+            </div>
             <div className="flex flex-wrap justify-end gap-2 sm:col-span-2">
               <button
                 type="button"
@@ -650,6 +692,9 @@ export function AdminImageModelsPanel() {
           >
             {saving ? "验证并启用中…" : "验证并启用"}
           </button>
+          <div className="min-w-0 md:col-span-2">
+            <ImageProtocolEditor label="临时线路" value={protocol} onChange={setProtocol} disabled={saving || busy} />
+          </div>
           {urlHistory.length ? (
             <details className="min-w-0 text-xs text-white/65 md:col-span-2">
               <summary className="focus-ring w-fit cursor-pointer rounded-md py-1">

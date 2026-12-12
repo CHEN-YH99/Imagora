@@ -2,13 +2,15 @@ import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:
 import { mkdir, open, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { PrismaClient } from "../generated/client/index.js";
+import { Prisma, PrismaClient } from "../generated/client/index.js";
+import { parseImageChannelProtocol, type ImageChannelProtocol } from "@imagora/shared";
 
 export interface StoredImageChannelConfig {
   name: string;
   baseUrl: string;
   apiKey: string;
   manualModel?: string;
+  protocol?: ImageChannelProtocol;
   priority: number;
   enabled: boolean;
   leaseId?: string;
@@ -25,6 +27,7 @@ export interface ImageChannelMetadata {
   name: string;
   baseUrl: string;
   manualModel?: string;
+  protocol?: ImageChannelProtocol;
   priority: number;
   enabled: boolean;
   apiKeyConfigured: boolean;
@@ -37,6 +40,7 @@ export interface PersistentImageChannelPatch {
   baseUrl?: string;
   apiKey?: string;
   manualModel?: string;
+  protocol?: ImageChannelProtocol | null;
   priority?: number;
   enabled?: boolean;
   lastVerifiedAt?: number | null;
@@ -46,6 +50,7 @@ export interface PersistentImageChannelRevision {
   baseUrl: string;
   apiKey: string;
   manualModel?: string;
+  protocol?: ImageChannelProtocol;
   priority: number;
   enabled: boolean;
 }
@@ -117,6 +122,7 @@ export function createImageChannelConfigStore(options: { jsonPath?: string } = {
           encryptedApiKey,
           credentialKeyVersion,
           manualModel,
+          protocol,
           priority,
           enabled,
           leaseId,
@@ -128,6 +134,7 @@ export function createImageChannelConfigStore(options: { jsonPath?: string } = {
           encryptedApiKey,
           ...(credentialKeyVersion ? { credentialKeyVersion } : {}),
           ...(manualModel ? { manualModel } : {}),
+          ...(protocol == null ? {} : { protocol: parseImageChannelProtocol(protocol) }),
           priority,
           enabled,
           ...(leaseId ? { leaseId } : {}),
@@ -145,6 +152,7 @@ export function createImageChannelConfigStore(options: { jsonPath?: string } = {
         const values = {
           ...record,
           manualModel: record.manualModel ?? null,
+          protocol: record.protocol ? (record.protocol as unknown as Prisma.InputJsonValue) : Prisma.DbNull,
           leaseId: record.leaseId ?? null,
           expiresAt: record.expiresAt === undefined ? null : new Date(record.expiresAt),
           credentialKeyVersion: record.credentialKeyVersion ?? null,
@@ -171,6 +179,7 @@ function createConfigStore(
     const encryption = await getKey();
     return {
       ...record,
+      ...(record.protocol ? { protocol: parseImageChannelProtocol(record.protocol) } : {}),
       encryptedApiKey: encryptApiKey(apiKey, encryption[0].key),
       credentialKeyVersion: encryption[0].version
     };
@@ -323,6 +332,7 @@ function createConfigStore(
     }
     if (patch.baseUrl !== undefined) current.baseUrl = patch.baseUrl;
     if (patch.manualModel !== undefined) current.manualModel = patch.manualModel || undefined;
+    if (patch.protocol !== undefined) current.protocol = parseImageChannelProtocol(patch.protocol);
     if (patch.priority !== undefined) current.priority = patch.priority;
     if (patch.enabled !== undefined) current.enabled = patch.enabled;
     if (patch.lastVerifiedAt !== undefined) current.lastVerifiedAt = patch.lastVerifiedAt ?? undefined;
@@ -337,6 +347,7 @@ async function matchesPersistentRevision(
   if (
     record.baseUrl !== expected.baseUrl ||
     (record.manualModel || undefined) !== (expected.manualModel || undefined) ||
+    JSON.stringify(record.protocol ?? null) !== JSON.stringify(expected.protocol ?? null) ||
     record.priority !== expected.priority ||
     record.enabled !== expected.enabled
   ) {

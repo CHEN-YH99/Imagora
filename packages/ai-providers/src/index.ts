@@ -1,5 +1,9 @@
 import {
   aspectRatioDimensions,
+  buildImageProtocolBody,
+  readImageProtocolValues,
+  resolveImageProtocolUrl,
+  type ImageChannelProtocol,
   type AspectRatio,
   type ModelId,
   type Quality,
@@ -98,6 +102,8 @@ export interface GenerateImageInput {
   onProgress?: (progress: { completedImages: number; totalImages: number }) => void | Promise<void>;
   /** 每张完整图片收到后立即交付；等待该张处理完成，不阻塞其他图片请求。 */
   onImage?: (image: ProviderImage) => void | Promise<void>;
+  /** 上游接纳异步任务后先持久化句柄，再开始查询；失败不得重新提交。 */
+  onUpstreamTask?: (task: { imageIndex: number; channelName: string; taskId: string }) => void | Promise<void>;
 }
 
 export interface ProviderImage {
@@ -176,16 +182,7 @@ interface ChannelAttemptOutcome {
   requestId?: string;
 }
 
-interface OpenAiGenerationRequestBody {
-  model: string;
-  prompt: string;
-  size?: OpenAiImageSize;
-  aspect_ratio?: AspectRatio;
-  quality?: OpenAiImageQuality;
-  n: number;
-  response_format: "b64_json";
-  output_format?: "png";
-}
+type OpenAiGenerationRequestBody = Record<string, unknown>;
 
 export interface ImageGenerationProvider {
   name: SupportedProviderName;
@@ -572,6 +569,12 @@ export class OpenAiImageGenerationProvider implements ImageGenerationProvider {
       } catch (error) {
         const providerError = normalizeProviderError(error, this.name);
 
+        if (
+          channel.protocol?.polling ||
+          (isRecord(providerError.details) && providerError.details.acceptedTask === true)
+        )
+          throw providerError;
+
         // 内容拦截换渠道也一样被拦，直接失败，别浪费额度和时间
         if (!isChannelFailureSignal(providerError)) {
           throw providerError;
@@ -625,7 +628,7 @@ export class OpenAiImageGenerationProvider implements ImageGenerationProvider {
           const current = channels.find(
             (channel) => channel.name === saved.name && channel.baseUrl === saved.baseUrl && channel.enabled
           );
-          return current ? [{ ...current, ...saved }] : [];
+          return current ? [{ ...current, ...saved, protocol: saved.protocol }] : [];
         })
       : resolveModelChannels(modelConfig, channels);
     for (const channel of candidates) {
@@ -646,50 +649,138 @@ export class OpenAiImageGenerationProvider implements ImageGenerationProvider {
     quality: OpenAiImageQuality,
     imageIndex: number
   ): Promise<ChannelAttemptOutcome> {
-    const payload = await this.requestGeneration(
-      channel,
+    const protocol = channel.protocol;
+    const signal = protocol?.polling
+      ? AbortSignal.timeout(protocol.polling.timeoutMs ?? this.resolveRequestTimeoutMs(1))
+      : undefined;
+    const body = buildImageProtocolBody(
       {
         model: channel.upstreamModel ?? modelConfig.upstreamModel,
         prompt: buildPrompt(input),
         n: 1,
-        response_format: "b64_json",
+        response_format: protocol?.responseFormat ?? "b64_json",
         ...(modelConfig.apiFormat === "grok-image" ? { aspect_ratio: input.aspectRatio } : { size }),
         ...(modelConfig.apiFormat === "gpt-image" ? { quality, output_format: "png" } : {})
       },
-      1,
-      (stage) => input.onStage?.({ stage, imageIndex })
+      protocol
     );
-    const image = await extractOpenAiImage(payload.data[0], payload, {
-      timeoutMs: Math.min(this.resolveRequestTimeoutMs(1), DEFAULT_OPENAI_REMOTE_IMAGE_TIMEOUT_MS),
-      allowInsecureLocalhost: isLocalHttpUrl(channel.baseUrl)
-    });
-    if (!image.bytes) {
-      throw new ProviderError("PROVIDER_EMPTY_RESULT", "OpenAI 未返回图片数据。", {
+    let payload = await this.requestGeneration(
+      channel,
+      body,
+      1,
+      (stage) => input.onStage?.({ stage, imageIndex }),
+      signal
+    );
+    const requestId = payload.id;
+    try {
+      if (protocol?.polling && signal) {
+        const upstreamTaskId = readImageProtocolValues(payload, protocol.polling.taskIdPath)[0];
+        if (
+          (typeof upstreamTaskId !== "string" && typeof upstreamTaskId !== "number") ||
+          !String(upstreamTaskId).trim() ||
+          String(upstreamTaskId).length > 200
+        ) {
+          throw new ProviderError("PROVIDER_BAD_RESPONSE", "异步接口未返回有效任务 ID，请检查任务 ID 字段配置。", {
+            retryable: false,
+            provider: this.name
+          });
+        }
+        await input.onUpstreamTask?.({ imageIndex, channelName: channel.name, taskId: String(upstreamTaskId) });
+        payload = await this.pollImageTask(channel, payload, protocol, signal);
+        notifyGenerationProgress(() => input.onStage?.({ stage: "RECEIVING", imageIndex }));
+      }
+      const normalized = protocol?.result
+        ? normalizeConfiguredImageResult(payload, protocol)
+        : normalizeOpenAiSuccessPayload(payload, 200);
+      const image = await extractOpenAiImage(normalized.data[0], normalized, {
+        timeoutMs: Math.min(this.resolveRequestTimeoutMs(1), DEFAULT_OPENAI_REMOTE_IMAGE_TIMEOUT_MS),
+        allowInsecureLocalhost: isLocalHttpUrl(channel.baseUrl)
+      });
+      if (!image.bytes) {
+        throw new ProviderError("PROVIDER_EMPTY_RESULT", "OpenAI 未返回图片数据。", {
+          retryable: false,
+          provider: this.name
+        });
+      }
+      return { channel, image, ...(requestId ? { requestId } : {}) };
+    } catch (error) {
+      if (!protocol?.polling) throw error;
+      const failure = normalizeProviderError(error, this.name);
+      throw new ProviderError(failure.code, failure.message, {
         retryable: false,
         provider: this.name,
-        details: payload
+        statusCode: failure.statusCode,
+        details: { acceptedTask: true }
       });
     }
-    return {
-      channel,
-      image,
-      ...(payload.id ? { requestId: payload.id } : {})
-    };
   }
 
+  private async pollImageTask(
+    channel: ImageChannelConfig,
+    initial: OpenAiImageResponse,
+    protocol: ImageChannelProtocol,
+    signal: AbortSignal
+  ): Promise<OpenAiImageResponse> {
+    const poll = protocol.polling!;
+    const taskId = readImageProtocolValues(initial, poll.taskIdPath)[0];
+    if (
+      (typeof taskId !== "string" && typeof taskId !== "number") ||
+      !String(taskId).trim() ||
+      String(taskId).length > 200
+    ) {
+      throw new ProviderError("PROVIDER_BAD_RESPONSE", "异步接口未返回有效任务 ID，请检查任务 ID 字段配置。", {
+        retryable: false,
+        provider: this.name
+      });
+    }
+    // 上游已经接纳，查询失败只能停止查询，不能重新提交或换渠道重复生成。
+    try {
+      for (;;) {
+        signal.throwIfAborted();
+        await abortableImageDelay(poll.intervalMs ?? 2_000, signal);
+        const payload = await this.performRequest(channel, undefined, 1, undefined, signal, poll.path, String(taskId));
+        const status = readImageProtocolValues(payload, poll.statusPath)[0];
+        if (typeof status !== "string") throw new Error("异步接口未返回任务状态，请检查状态字段配置。");
+        if (poll.successStatuses.includes(status)) return payload;
+        if (poll.failureStatuses.includes(status)) {
+          throw new Error("上游异步生图任务失败。");
+        }
+        if (!poll.pendingStatuses.includes(status)) throw new Error("上游返回了未配置的任务状态。");
+      }
+    } catch (error) {
+      if (signal.aborted) {
+        throw new ProviderError("PROVIDER_TIMEOUT", "上游异步任务查询超时，未重新提交生成请求。", {
+          retryable: false,
+          provider: this.name,
+          details: { acceptedTask: true }
+        });
+      }
+      const message = isProviderError(error)
+        ? "上游任务查询失败，请稍后查看服务商任务记录。"
+        : error instanceof Error
+          ? error.message
+          : "上游任务查询失败。";
+      throw new ProviderError("PROVIDER_BAD_RESPONSE", message, {
+        retryable: false,
+        provider: this.name,
+        details: { acceptedTask: true }
+      });
+    }
+  }
   private async requestGeneration(
     channel: ImageChannelConfig,
     body: OpenAiGenerationRequestBody,
     quantity: number,
-    onStage?: (stage: "GENERATING" | "RECEIVING") => void | Promise<void>
-  ): Promise<NormalizedOpenAiImageResponse> {
+    onStage?: (stage: "GENERATING" | "RECEIVING") => void | Promise<void>,
+    signal?: AbortSignal
+  ): Promise<OpenAiImageResponse> {
     let attempt = 0;
     while (true) {
       try {
-        return await this.performRequest(channel, body, quantity, onStage);
+        return await this.performRequest(channel, body, quantity, onStage, signal);
       } catch (error) {
         const providerError = normalizeProviderError(error, this.name);
-        if (!shouldRetryOpenAiRequest(providerError) || attempt >= this.maxRetries) {
+        if (channel.protocol?.polling || !shouldRetryOpenAiRequest(providerError) || attempt >= this.maxRetries) {
           throw providerError;
         }
         attempt += 1;
@@ -700,10 +791,13 @@ export class OpenAiImageGenerationProvider implements ImageGenerationProvider {
 
   private async performRequest(
     channel: ImageChannelConfig,
-    body: OpenAiGenerationRequestBody,
+    body: OpenAiGenerationRequestBody | undefined,
     quantity: number,
-    onStage?: (stage: "GENERATING" | "RECEIVING") => void | Promise<void>
-  ): Promise<NormalizedOpenAiImageResponse> {
+    onStage?: (stage: "GENERATING" | "RECEIVING") => void | Promise<void>,
+    requestSignal?: AbortSignal,
+    queryPath?: string,
+    taskId?: string
+  ): Promise<OpenAiImageResponse> {
     // 每张图片以及重试真正发出前检查租约，关闭页面不取消已发送请求，但禁止后续新请求。
     const activeChannel = this.resolveChannels
       ? (await this.resolveChannels()).find(
@@ -717,18 +811,31 @@ export class OpenAiImageGenerationProvider implements ImageGenerationProvider {
       });
     }
     notifyGenerationProgress(() => onStage?.("GENERATING"));
-    const signal = AbortSignal.timeout(this.resolveRequestTimeoutMs(quantity));
+    const signal = requestSignal ?? AbortSignal.timeout(this.resolveRequestTimeoutMs(quantity));
     let response: Response;
     try {
-      response = await fetch(`${activeChannel.baseUrl}/images/generations`, {
-        method: "POST",
+      const path = queryPath ?? channel.protocol?.generationPath ?? "/images/generations";
+      const form = channel.protocol?.requestEncoding === "form";
+      const encodedBody =
+        body === undefined
+          ? undefined
+          : form
+            ? new URLSearchParams(
+                Object.entries(body).map(([name, value]) => [
+                  name,
+                  typeof value === "object" ? JSON.stringify(value) : String(value)
+                ])
+              )
+            : JSON.stringify(body);
+      response = await fetch(resolveImageProtocolUrl(activeChannel.baseUrl, path, taskId), {
+        method: queryPath ? "GET" : "POST",
         signal,
         redirect: "error",
         headers: {
           Authorization: `Bearer ${activeChannel.apiKey}`,
-          "Content-Type": "application/json"
+          "Content-Type": form ? "application/x-www-form-urlencoded" : "application/json"
         },
-        body: JSON.stringify(body)
+        body: encodedBody
       });
     } catch (error) {
       if (signal.aborted || isAbortError(error)) {
@@ -743,7 +850,7 @@ export class OpenAiImageGenerationProvider implements ImageGenerationProvider {
 
     // 先启动正文读取。进度持久化不能占用图片接收的剩余超时预算。
     const payloadPromise = response.json();
-    if (response.ok) notifyGenerationProgress(() => onStage?.("RECEIVING"));
+    if (response.ok && !channel.protocol?.polling) notifyGenerationProgress(() => onStage?.("RECEIVING"));
     let payload: OpenAiImageResponse;
     try {
       const parsed: unknown = await payloadPromise;
@@ -767,7 +874,7 @@ export class OpenAiImageGenerationProvider implements ImageGenerationProvider {
       throw mapOpenAiError(response.status, payload, this.name);
     }
 
-    return normalizeOpenAiSuccessPayload(payload, response.status);
+    return payload;
   }
 
   private resolveRequestTimeoutMs(quantity: number): number {
@@ -1088,6 +1195,45 @@ function normalizeProviderError(error: unknown, provider: SupportedProviderName)
 function shouldRetryOpenAiRequest(error: ProviderError): boolean {
   // 图片生成超时后上游任务可能仍在执行，自动重试会放大重复计费/重复扣模型额度风险。
   return error.retryable && error.code !== "PROVIDER_TIMEOUT";
+}
+
+function normalizeConfiguredImageResult(
+  payload: OpenAiImageResponse,
+  protocol: ImageChannelProtocol
+): NormalizedOpenAiImageResponse {
+  const mapping = protocol.result!;
+  const values = readImageProtocolValues(payload, mapping.path).flatMap((value) =>
+    Array.isArray(value) ? value : [value]
+  );
+  const mimeType = mapping.mimeTypePath ? readImageProtocolValues(payload, mapping.mimeTypePath)[0] : undefined;
+  if (!values.length || values.some((value) => typeof value !== "string" || !value.trim())) {
+    throw new ProviderError("PROVIDER_EMPTY_RESULT", "接口未返回配置字段中的图片，请检查结果字段路径。", {
+      retryable: false,
+      provider: "openai"
+    });
+  }
+  return {
+    ...payload,
+    data: values.map((value) => ({
+      ...(mapping.format === "url" ? { url: value as string } : { b64_json: value as string }),
+      ...(typeof mimeType === "string" ? { mimeType: normalizeGeneratedImageMimeType(mimeType) } : {})
+    }))
+  };
+}
+
+function abortableImageDelay(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    signal.throwIfAborted();
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal.reason);
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
 }
 
 function normalizeOpenAiSuccessPayload(
@@ -1666,13 +1812,14 @@ export function createImageGenerationSnapshot(modelId?: ModelId): ImageGeneratio
     version: 1,
     model: structuredClone(model),
     channels: resolveModelChannels(model, resolveImageChannels()).map(
-      ({ name, baseUrl, priority, upstreamModel, costCentsPerImage, aspectRatios }) => ({
+      ({ name, baseUrl, priority, upstreamModel, costCentsPerImage, aspectRatios, protocol }) => ({
         name,
         baseUrl,
         priority,
         upstreamModel,
         costCentsPerImage,
-        aspectRatios
+        aspectRatios,
+        ...(protocol ? { protocol: structuredClone(protocol) } : {})
       })
     )
   };

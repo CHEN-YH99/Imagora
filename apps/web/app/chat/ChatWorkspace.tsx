@@ -6,7 +6,7 @@ import { useParams, useRouter, useSearchParams } from "next/navigation";
 import { Archive, ArrowDown, Images, Menu, MessageSquare, Pencil, Sparkles, X } from "lucide-react";
 import { AppFrame } from "../../components/AppFrame";
 import { GeneratedImageLightbox } from "../../components/GeneratedImagePreview";
-import { apiFetch, formatCredits, type GeneratedImage } from "../../lib/api";
+import { apiFetch, formatCredits, type Conversation, type GeneratedImage } from "../../lib/api";
 import { ChatComposer } from "./ChatComposer";
 import { ConversationSidebar } from "./ConversationSidebar";
 import { GenerationTurn } from "./GenerationTurn";
@@ -42,9 +42,12 @@ function Workspace({ conversationId, legacyTaskId }: { conversationId: string | 
   const [mobileSidebar, setMobileSidebar] = useState(false);
   const [library, setLibrary] = useState(search.get("view") === "history");
   const [preview, setPreview] = useState<GeneratedImage | null>(null);
-  const [editingTitle, setEditingTitle] = useState(false);
+  const [editingTitle, setEditingTitle] = useState<{ id: string; title: string } | null>(null);
+  const [deletingConversation, setDeletingConversation] = useState<{ id: string; title: string } | null>(null);
   const [newTitle, setNewTitle] = useState("");
   const [saving, setSaving] = useState(false);
+  const savingRef = useRef(false);
+  const [operationError, setOperationError] = useState("");
   const [showLatest, setShowLatest] = useState(false);
   const viewport = useRef<HTMLDivElement>(null);
   const follow = useRef(true);
@@ -71,19 +74,38 @@ function Workspace({ conversationId, legacyTaskId }: { conversationId: string | 
     return () => observer.disconnect();
   }, [session.loading]);
 
-  async function updateConversation(body: { title?: string; archived?: boolean }) {
-    if (!conversationId || saving) return;
+  function renameConversation(id: string, currentTitle: string) {
+    setOperationError("");
+    setNewTitle(currentTitle);
+    setEditingTitle({ id, title: currentTitle });
+  }
+
+  function deleteConversation(id: string, currentTitle: string) {
+    setOperationError("");
+    setDeletingConversation({ id, title: currentTitle });
+  }
+
+  async function updateConversation(id: string, body: { title?: string; archived?: boolean }) {
+    if (savingRef.current) return;
+    savingRef.current = true;
     setSaving(true);
+    setOperationError("");
     try {
-      await apiFetch(`/api/conversations/${encodeURIComponent(conversationId)}`, { method: "PATCH", body });
-      if (body.archived) router.push("/chat");
-      else {
-        setEditingTitle(false);
-        session.refresh();
-      }
+      const result = await apiFetch<{ conversation: Conversation }>(`/api/conversations/${encodeURIComponent(id)}`, {
+        method: "PATCH",
+        body
+      });
+      setEditingTitle(null);
+      setDeletingConversation(null);
+      if (body.archived && id === conversationId) router.replace("/chat");
+      else if (id === conversationId) session.setThread((old) => ({ ...old, conversation: result.conversation }));
+      void session.loadList();
     } catch (cause) {
-      session.setError(cause instanceof Error ? cause.message : "更新会话失败。");
+      const message = cause instanceof Error ? cause.message : "更新会话失败，请重试。";
+      if (editingTitle || deletingConversation) setOperationError(message);
+      else session.setError(message);
     } finally {
+      savingRef.current = false;
       setSaving(false);
     }
   }
@@ -92,7 +114,14 @@ function Workspace({ conversationId, legacyTaskId }: { conversationId: string | 
     <AppFrame title="图片创作" subtitle="用对话记录每一次灵感" workspace>
       <div className="chat-shell">
         <aside className="chat-sidebar">
-          <ConversationSidebar session={session} selectedId={conversationId} legacyTaskId={legacyTaskId} />
+          <ConversationSidebar
+            session={session}
+            selectedId={conversationId}
+            legacyTaskId={legacyTaskId}
+            onRename={renameConversation}
+            onDelete={deleteConversation}
+            busy={saving}
+          />
         </aside>
         <section className="chat-main" aria-label="图片创作对话">
           <header className="chat-toolbar">
@@ -119,8 +148,7 @@ function Workspace({ conversationId, legacyTaskId }: { conversationId: string | 
                   <button
                     onClick={(event) => {
                       event.currentTarget.closest("details")?.removeAttribute("open");
-                      setNewTitle(title);
-                      setEditingTitle(true);
+                      renameConversation(conversationId, title);
                     }}
                   >
                     <Pencil size={14} />
@@ -128,7 +156,9 @@ function Workspace({ conversationId, legacyTaskId }: { conversationId: string | 
                   </button>
                   <button
                     disabled={saving || composer.active}
-                    onClick={() => void updateConversation({ archived: !thread.conversation?.archivedAt })}
+                    onClick={() =>
+                      void updateConversation(conversationId, { archived: !thread.conversation?.archivedAt })
+                    }
                   >
                     <Archive size={14} />
                     {thread.conversation?.archivedAt ? "恢复会话" : "归档会话"}
@@ -268,6 +298,9 @@ function Workspace({ conversationId, legacyTaskId }: { conversationId: string | 
             session={session}
             selectedId={conversationId}
             legacyTaskId={legacyTaskId}
+            onRename={renameConversation}
+            onDelete={deleteConversation}
+            busy={saving}
             onNavigate={() => setMobileSidebar(false)}
           />
         </ChatDialog>
@@ -285,22 +318,81 @@ function Workspace({ conversationId, legacyTaskId }: { conversationId: string | 
         </ChatDialog>
       )}
       {editingTitle && (
-        <ChatDialog title="重命名会话" onClose={() => setEditingTitle(false)}>
+        <ChatDialog
+          title="重命名会话"
+          onClose={() => {
+            if (!saving) setEditingTitle(null);
+          }}
+        >
           <form
             className="chat-rename"
             onSubmit={(event) => {
               event.preventDefault();
-              void updateConversation({ title: newTitle.trim() });
+              void updateConversation(editingTitle.id, { title: newTitle.trim() });
             }}
           >
             <label>
               会话名称
-              <input autoFocus value={newTitle} maxLength={80} onChange={(event) => setNewTitle(event.target.value)} />
+              <input
+                autoFocus
+                value={newTitle}
+                maxLength={80}
+                disabled={saving}
+                onChange={(event) => setNewTitle(event.target.value)}
+              />
             </label>
-            <button disabled={saving || !newTitle.trim()} className="chat-new">
-              {saving ? "保存中…" : "保存"}
-            </button>
+            {operationError && (
+              <p className="chat-operation-error" role="alert">
+                {operationError}
+              </p>
+            )}
+            <div className="chat-dialog-actions">
+              <button type="button" className="chat-new" disabled={saving} onClick={() => setEditingTitle(null)}>
+                取消
+              </button>
+              <button disabled={saving || !newTitle.trim()} className="chat-new">
+                {saving ? "保存中…" : "保存"}
+              </button>
+            </div>
           </form>
+        </ChatDialog>
+      )}
+      {deletingConversation && (
+        <ChatDialog
+          title="从列表删除会话"
+          onClose={() => {
+            if (!saving) setDeletingConversation(null);
+          }}
+        >
+          <div className="chat-rename">
+            <p className="chat-delete-description">
+              将“{deletingConversation.title}”从会话列表移除？已生成的图片会保留在图片库和收藏中。
+            </p>
+            {operationError && (
+              <p className="chat-operation-error" role="alert">
+                {operationError}
+              </p>
+            )}
+            <div className="chat-dialog-actions">
+              <button
+                type="button"
+                autoFocus
+                className="chat-new"
+                disabled={saving}
+                onClick={() => setDeletingConversation(null)}
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                className="chat-new chat-delete-confirm"
+                disabled={saving}
+                onClick={() => void updateConversation(deletingConversation.id, { archived: true })}
+              >
+                {saving ? "删除中…" : "确认删除"}
+              </button>
+            </div>
+          </div>
         </ChatDialog>
       )}
       <GeneratedImageLightbox image={preview} onClose={() => setPreview(null)} />

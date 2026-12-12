@@ -144,6 +144,41 @@ test("temporary image channel API lifecycle", async (t) => {
   const channelName = (leaseId, userId = "admin-a") =>
     temporaryImageChannelName(imageChannelLeaseOwner(userId, leaseId));
 
+  await t.test(
+    "persistent protocol configuration validates paths, persists and freezes the selected task protocol",
+    async () => {
+      const path = "/api/admin/generation/channels";
+      const protocol = {
+        version: 1,
+        generationPath: "/render",
+        responseFormat: "url",
+        result: { path: "data.*.url", format: "url" }
+      };
+      const input = { name: "configured", baseUrl, apiKey: "test-configured-secret", protocol };
+      const invalid = await request("POST", path, undefined, {
+        ...input,
+        protocol: { version: 1, generationPath: "//bad.example/render" }
+      });
+      assert.equal(invalid.statusCode, 400);
+      const created = await request("POST", path, undefined, input);
+      assert.equal(created.statusCode, 200, created.body);
+      assert.deepEqual(created.json().data.channels[0].protocol, protocol);
+      const savedSnapshot = imageModelDiscovery.snapshot("configured", "openai:gpt-image-2");
+      assert.deepEqual(savedSnapshot.channels[0].protocol, protocol);
+      assert.doesNotMatch(JSON.stringify(savedSnapshot), /test-configured-secret/);
+      const edited = await request("PATCH", path + "/configured", undefined, {
+        protocol: { ...protocol, generationPath: "/new-render" }
+      });
+      assert.equal(edited.statusCode, 200, edited.body);
+      assert.equal(edited.json().data.channels[0].protocol.generationPath, "/new-render");
+      assert.equal(savedSnapshot.channels[0].protocol.generationPath, "/render");
+      const reset = await request("PATCH", path + "/configured", undefined, { protocol: null });
+      assert.equal(reset.statusCode, 200, reset.body);
+      assert.equal(reset.json().data.channels[0].protocol, null);
+      assert.equal((await request("DELETE", path + "/configured")).statusCode, 200);
+    }
+  );
+
   await t.test("page activation needs no local env key and never returns or audits provider credentials", async () => {
     const leaseId = randomUUID();
     const result = await activate(leaseId);

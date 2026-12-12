@@ -312,6 +312,7 @@ model ImageProviderChannel {
   encryptedApiKey String   @map("encrypted_api_key")
   credentialKeyVersion String? @map("credential_key_version")
   manualModel     String?  @map("manual_model")
+  protocol        Json?
   priority        Int      @default(50)
   enabled         Boolean  @default(true)
   leaseId         String?  @map("lease_id")
