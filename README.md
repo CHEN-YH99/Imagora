@@ -6,13 +6,24 @@ AI 图片生成平台。基于多 Provider 架构，支持图片生成、积分�
 
 Imagora 是一个**面向 C 端付费用户的 AI 出图 SaaS**，完整实现了"注册 → 充值 → 消耗积分出图 → 管理"的商业闭环：
 
-- **用户侧**：邮箱注册并验证 → 购买套餐充值积分 → 用积分提交出图任务（文生图 / 图生图）→ 查看历史、收藏、下载。
+- **用户侧**：邮箱注册并验证 → 购买套餐充值积分 → 在聊天页描述图片并连续创作 → 回看会话、收藏、下载。
 - **运营侧**：管理后台管理套餐定价、审核内容、处理申诉、订单对账与退款、查看运营指标与告警。
 - **平台方（部署者）**：持有全局密钥（OpenAI / 存储 / 支付 / 邮件 / 安全审核），承担出图成本，靠用户充值覆盖。
 
 整个系统围绕**积分（credits）**运转：出图前先扣积分，任务失败自动退还，充值通过套餐订单 + 支付回调发放。所有积分变动走一张带幂等键的流水账（ledger），可追溯、防重复发放。
 
 > 面向普通用户的部署里，**用户不接触任何 API 密钥**——密钥是平台方的，藏在服务端。只有 clone 本仓库自建部署的人，才需要配置自己的密钥（见「环境变量」与「生产部署」）。
+
+## 图片创作聊天页
+
+创作入口为 `/chat`，会话地址为 `/chat/[conversationId]`。左侧查找会话，正文保留每轮描述、图片和真实任务进度，底部输入框提供模型、比例、数量和报价。图片库承接原历史页的项目归类、下载、收藏与删除功能。
+
+- `/generate` 的旧参数和 `taskId` 链接会重定向到聊天页；`/history` 打开图片库。旧任务首次续作时才归入会话，不批量合并或删除历史数据。
+- 会话保存在服务端；浏览器按账号和会话缓存输入草稿、参数及尚未确认的请求 ID。断线重发复用请求 ID，明确重试生成才创建新任务。
+- 同一会话同时只执行一轮。后续文本在服务端结合父轮描述，保存用户原话和最终提示词；清除引用后可独立创作。
+- 连续描述生成仍是文生图；当前 OpenAI provider 未接入真实原图编辑，不提供“修改指定图片”或未经实现的取消任务按钮。
+- PostgreSQL 部署须先应用仓库中所有待执行的 Prisma migration，再启动新版 API/Worker。使用目标部署环境执行 `npm --workspace packages/database run prisma:migrate-deploy`；JSON Store 自动兼容旧数据。不要用 `prisma migrate reset` 升级已有数据。
+- 验证入口：`npm test`、`npm run typecheck`、`npm run build`，以及 `npx playwright test tests/e2e/chat.spec.ts`。浏览器测试使用隔离接口数据，不产生真实生图费用。
 
 ## 技术栈
 
@@ -98,13 +109,13 @@ npm run dev:worker    # Worker 任务消费（出图靠它）
 | 数据存储 | JSON 文件（`data/imagora-store.json`），不需要 Postgres。即便 `DATA_STORE=prisma`，开发环境下 Prisma 连不上也会自动回退 JSON store |
 | 任务队列 | 内存内联（`QUEUE_PROVIDER=inline`），不需要 Redis |
 | 图片存储 | base64 内联（`STORAGE_PROVIDER=inline`），不落磁盘 |
-| 出图 | 不填 `OPENAI_API_KEY` 时自动走 `mock`，返回占位图；填了真 key 才出真图 |
+| 出图 | 没有任何启用线路时走 `mock` 并返回占位图；可使用环境线路、旧版 OpenAI Key，或在后台配置持久线路 |
 | 支付 | `mock`，模拟下单，不真实收费 |
 | 邮件 | 验证码/邮件直接打印到控制台，不真发信 |
 | 安全审核 | `local`，本地关键词 + 图片格式校验 |
 | 验证码 | `builtin`，内置 SVG 点选 |
 
-也就是说：**只想在本地把整套流程点一遍（注册、出图、积分、订单、后台）——什么密钥都不用配。** 只有想出真图，才需要在 `.env` 填 `OPENAI_API_KEY`。
+也就是说：**只想在本地把整套流程点一遍（注册、出图、积分、订单、后台）——什么密钥都不用配。** 本地没有配置任何生图线路时会返回占位图；要出真图，可以在 `.env` 配 `IMAGE_CHANNELS` 或 `OPENAI_API_KEY`，也可以在后台添加持久线路。
 
 ### 用 Postgres + Redis 跑（可选，贴近生产形态）
 
@@ -158,7 +169,10 @@ docker compose -f infra/docker-compose.yml up -d
 | `REDIS_URL` | Redis 连接串 | - |
 | `IMAGE_PROVIDER_DEFAULT` | 默认图片 Provider（`mock` / `openai`） | 自动：有可用 `IMAGE_CHANNELS` 或 `OPENAI_API_KEY` 则 `openai`，否则 `mock` |
 | `IMAGE_MODEL_DEFAULT` | 默认图片模型（如 `openai:gpt-image-2`） | Provider 内置默认 |
-| `IMAGE_CHANNELS` | 生图 API 通道池：地址、密钥或 `apiKeyEnv`、优先级、启用状态 | 回退到旧 OpenAI 配置 |
+| `IMAGE_CHANNELS` | 部署级生图 API 通道池：地址、密钥或 `apiKeyEnv`、优先级、启用状态 | 未配置时读取后台持久线路，再兼容旧 OpenAI 配置 |
+| `IMAGE_CHANNEL_CONFIG_KEY` | 后台持久线路与临时线路凭据的服务端加密密钥；生产环境至少 32 个字符，API 与 Worker 必须相同 | 本地开发自动生成共享加密密钥，无需手工填写 |
+| `IMAGE_CHANNEL_CONFIG_KEY_VERSION` | 当前加密密钥版本；轮换时用于标记新密文 | `v1` |
+| `IMAGE_CHANNEL_CONFIG_KEY_PREVIOUS` / `_VERSION` | 轮换期间用于解密旧密文，完成重新加密后移除 | - |
 | `IMAGE_MODELS` | 模型目录：展示名、上游模型、请求格式、绑定通道、价格及能力 | 兼容旧的 GPT Image 2 / Mock 模式 |
 | `OPENAI_API_KEY` | OpenAI API Key | - |
 | `STORAGE_PROVIDER` | 存储 Provider（`inline` / `filesystem` / `s3` / `r2`） | `inline` |
@@ -168,9 +182,11 @@ docker compose -f infra/docker-compose.yml up -d
 | `SAFETY_PROVIDER` | 安全审核 Provider（`local` / `http`） | `local` |
 | `CAPTCHA_PROVIDER` | 验证码 Provider（`builtin` / `turnstile`） | `builtin` |
 
-兼容说明：旧字段 `AI_PROVIDER`、`OPENAI_IMAGE_MODEL` 仍可识别，但新配置统一建议使用 `IMAGE_PROVIDER_DEFAULT`、`IMAGE_MODEL_DEFAULT`。配置了有效通道池或 `OPENAI_API_KEY` 时，系统默认使用 `openai` 兼容接口适配器；否则默认走 `mock`。
+兼容说明：旧字段 `AI_PROVIDER`、`OPENAI_IMAGE_MODEL` 仍可识别，但新配置统一建议使用 `IMAGE_PROVIDER_DEFAULT`、`IMAGE_MODEL_DEFAULT`。存在启用的后台持久线路、有效环境通道池或 `OPENAI_API_KEY` 时，系统默认使用 `openai` 兼容接口适配器；否则默认走 `mock`。
 
-多 API、多模型的完整配置示例见 [多模型生图配置](docs/多模型生图配置.md)。首页和生成工作台通过 `GET /api/generation/models` 获取同一份可用模型目录，浏览器不接收上游地址或密钥；后台只在所选模型绑定的通道内做故障切换，不会把 GPT 请求改成 Grok。修改服务端环境配置后必须重启 API 和 Worker。
+多 API、多模型的完整配置示例见 [多模型生图配置](docs/多模型生图配置.md)。后台“生图模型”面板分为数据库持久线路与标签页临时试连。持久线路适合正式运营，由管理员创建、编辑、启停、试连或删除，凭据只在服务端加密保存；临时线路用于个人试用，仍按当前用户和标签页租约隔离，关闭标签页或刷新后需要重新填写 Key。临时凭据在最后一次续期 120 秒后失效，由每 15 秒运行的清理任务移除；已经发送给上游的请求不会因此自动撤销。
+
+URL 历史仅在本浏览器保存，规范化后去重。API Key 不写入浏览器存储，验证后输入框会清空。生产环境必须为 API 和 Worker 配置相同的 `IMAGE_CHANNEL_CONFIG_KEY`（至少 32 个字符）、密钥版本和 `DATABASE_URL`；`OPENAI_API_KEY` 与 `IMAGE_CHANNELS` 可留空，前提是数据库里有启用的持久线路。迁移到 PostgreSQL 前要先执行增量 Prisma migration，API 与 Worker 启动时会从共享数据库加载持久线路并校验渠道。首页和生成工作台通过 `GET /api/generation/models` 获取可用目录。更换环境线路或加密密钥后要同时重启 API 和 Worker。
 
 ## 架构设计
 
@@ -279,7 +295,8 @@ docker compose -f infra/docker-compose.prod.yml build
 - 从 `.env.production.example` 复制到部署平台的环境变量/Secret 管理处，并替换所有示例值；不要把真实密钥写回仓库。
 - `DATABASE_URL`：指向生产 PostgreSQL
 - `REDIS_URL`：指向生产 Redis
-- `IMAGE_PROVIDER_DEFAULT=openai` + `OPENAI_API_KEY`
+- `IMAGE_PROVIDER_DEFAULT=openai`，并至少配置一条可用生图线路：后台持久线路、`IMAGE_CHANNELS` 环境线路，或旧版 `OPENAI_API_KEY`
+- 新 PostgreSQL 库首次启动时还没有后台持久线路，先临时保留一条环境线路（`IMAGE_CHANNELS` 或 `OPENAI_API_KEY`）让 API 与 Worker 启动；登录后台添加并试连持久线路后，再移除环境线路并同时重启 API 与 Worker。已有持久线路的数据库可跳过这一步。
 - 可选：`IMAGE_MODEL_DEFAULT=openai:gpt-image-2`
 - `STORAGE_PROVIDER=s3` 或 `STORAGE_PROVIDER=r2` + S3 兼容存储配置
 - `PAYMENT_PROVIDER=stripe` + Stripe 相关配置

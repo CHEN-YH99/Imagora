@@ -190,7 +190,8 @@ test("release drill treats replacement placeholders as missing production secret
     ...productionReadyEnv(),
     RELEASE_DRILL_ARTIFACT_ROOT: tempRoot,
     RELEASE_DRILL_STRICT: "1",
-    OPENAI_API_KEY: "sk-live-replace-this",
+    OPENAI_API_KEY: "",
+    IMAGE_CHANNEL_CONFIG_KEY: "replace-image-channel-key",
     S3_ACCESS_KEY_ID: "replace-r2-access-key",
     STRIPE_WEBHOOK_SECRET: "whsec_replace_this"
   });
@@ -199,9 +200,25 @@ test("release drill treats replacement placeholders as missing production secret
   const summary = JSON.parse(result.stdout);
   const productionConfig = summary.checks.find((check) => check.name === "production-config");
   assert.equal(productionConfig.status, "fail");
-  assert.match(productionConfig.details.join("\n"), /OPENAI_API_KEY is missing or placeholder/);
+  assert.match(productionConfig.details.join("\n"), /IMAGE_CHANNEL_CONFIG_KEY is missing or placeholder/);
   assert.match(productionConfig.details.join("\n"), /S3_ACCESS_KEY_ID is missing or placeholder/);
   assert.match(productionConfig.details.join("\n"), /STRIPE_WEBHOOK_SECRET is missing or placeholder/);
+});
+
+test("release drill allows database-persisted image channels without OPENAI_API_KEY", async () => {
+  const tempRoot = await createFakeBuildArtifacts();
+  const result = await runNodeScript("infra/scripts/release-drill.mjs", [], {
+    ...productionReadyEnv(),
+    RELEASE_DRILL_ARTIFACT_ROOT: tempRoot,
+    RELEASE_DRILL_STRICT: "1",
+    OPENAI_API_KEY: "",
+    IMAGE_CHANNELS: ""
+  });
+
+  assert.equal(result.code, 0, result.stderr);
+  const summary = JSON.parse(result.stdout);
+  const productionConfig = summary.checks.find((check) => check.name === "production-config");
+  assert.equal(productionConfig.status, "pass");
 });
 
 test("p0 readiness command fails safely on missing production providers without leaking secret values", async () => {
@@ -440,6 +457,7 @@ function productionReadyEnv() {
     DATABASE_URL: "postgresql://imagora:secret@db.imagora.example:5432/imagora",
     REDIS_URL: "redis://redis.imagora.example:6379",
     OPENAI_API_KEY: "sk-live-production-shaped",
+    IMAGE_CHANNEL_CONFIG_KEY: "production-image-channel-key-with-32-chars",
     OPENAI_TIMEOUT_MS: "300000",
     OPENAI_MAX_RETRIES: "1",
     S3_ENDPOINT: "https://r2.imagora.example",
@@ -479,6 +497,11 @@ function productionEnvNames() {
     "DATABASE_URL",
     "REDIS_URL",
     "OPENAI_API_KEY",
+    "IMAGE_CHANNELS",
+    "IMAGE_CHANNEL_CONFIG_KEY",
+    "IMAGE_CHANNEL_CONFIG_KEY_VERSION",
+    "IMAGE_CHANNEL_CONFIG_KEY_PREVIOUS",
+    "IMAGE_CHANNEL_CONFIG_KEY_PREVIOUS_VERSION",
     "OPENAI_TIMEOUT_MS",
     "OPENAI_MAX_RETRIES",
     "S3_ENDPOINT",

@@ -37,6 +37,7 @@
     "p0:check:strict": "node infra/scripts/p0-readiness.mjs",
     "p0:check:external": "node infra/scripts/p0-readiness.mjs --require-external-smoke",
     "reconcile:credits": "node infra/scripts/reconcile-credits.mjs",
+    "image-channels:rotate-credentials": "node --env-file=.env infra/scripts/rotate-image-channel-credentials.mjs",
     "start": "npm --workspace apps/web run start",
     "start:api": "npm --workspace apps/api run start",
     "start:worker": "npm --workspace apps/worker run start"

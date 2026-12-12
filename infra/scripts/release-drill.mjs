@@ -61,7 +61,7 @@ async function checkProductionConfig() {
   const secrets = [
     "DATABASE_URL",
     "REDIS_URL",
-    "OPENAI_API_KEY",
+    "IMAGE_CHANNEL_CONFIG_KEY",
     "S3_ENDPOINT",
     "S3_BUCKET",
     "S3_ACCESS_KEY_ID",
