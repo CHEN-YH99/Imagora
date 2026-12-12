@@ -37,15 +37,17 @@
     "p0:check:strict": "node infra/scripts/p0-readiness.mjs",
     "p0:check:external": "node infra/scripts/p0-readiness.mjs --require-external-smoke",
     "reconcile:credits": "node infra/scripts/reconcile-credits.mjs",
+    "image-channels:rotate-credentials": "node --env-file=.env infra/scripts/rotate-image-channel-credentials.mjs",
     "start": "npm --workspace apps/web run start",
     "start:api": "npm --workspace apps/api run start",
     "start:worker": "npm --workspace apps/worker run start"
   },
   "overrides": {
     "esbuild": "0.28.1",
-    "postcss": "8.5.15",
-    "next": {
-      "postcss": "8.5.15"
+    "postcss": "8.5.28",
+    "deepmerge-ts": "8.0.2",
+    "@prisma/config": {
+      "effect": "3.22.1"
     },
     "tsx": {
       "esbuild": "0.28.1"
@@ -57,8 +59,10 @@
     "esbuild": "0.28.1",
     "eslint": "^9.39.4",
     "eslint-config-prettier": "^9.1.2",
+    "next": "16.5.1",
     "prettier": "^3.8.4",
-    "typescript-eslint": "^8.61.0"
+    "prisma": "6.19.3",
+    "typescript-eslint": "^8.75.0"
   },
   "dependencies": {
     "sonner": "^2.0.7"

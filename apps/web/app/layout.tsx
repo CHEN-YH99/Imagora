@@ -1,4 +1,5 @@
 import type { Metadata, Viewport } from "next";
+import { ImageChannelLifecycle } from "../components/ImageChannelLifecycle";
 import "./globals.css";
 
 export const metadata: Metadata = {
@@ -19,7 +20,10 @@ export default function RootLayout({
 }>) {
   return (
     <html lang="zh-CN" data-scroll-behavior="smooth">
-      <body>{children}</body>
+      <body>
+        <ImageChannelLifecycle />
+        {children}
+      </body>
     </html>
   );
 }

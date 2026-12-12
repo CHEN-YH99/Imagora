@@ -1,3 +1,4 @@
+import { imageChannelConfigStore, imageModelDiscovery, refreshManagedImageChannels } from "./image-model-discovery.js";
 import { createHash, randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import cors from "@fastify/cors";
@@ -24,6 +25,8 @@ import {
   type GenerationTask,
   type Order,
   type PaymentEvent,
+  type PublicGenerationTask,
+  publicGenerationTask,
   publicUser,
   type ReferenceImage,
   runGenerationMaintenance,
@@ -59,10 +62,15 @@ import {
 } from "./captcha-runtime.js";
 import { createGenerationEnqueueRuntime } from "./generation-enqueue-runtime.js";
 import { createGenerationRuntime } from "./generation-runtime.js";
-import { contentTypeForStorageKey, extensionForMime, extensionForMimeType, inspectReferenceUpload } from "./image-upload.js";
+import {
+  contentTypeForStorageKey,
+  extensionForMime,
+  extensionForMimeType,
+  inspectReferenceUpload
+} from "./image-upload.js";
 import { createObservabilityRuntime } from "./observability.js";
 import { createOrderMaintenanceRuntime } from "./order-maintenance.js";
-import { validateProductionConfig } from "./production-config.js";
+import { validateProductionConfig, validateProductionImageChannels } from "./production-config.js";
 import { runtimeState, type HttpMetricsSnapshot } from "./runtime-state.js";
 import { captchaMode, turnstileConfigForClient, verifyTurnstileToken } from "./turnstile-runtime.js";
 import { createRateLimitRuntime } from "./rate-limit-runtime.js";
@@ -141,7 +149,8 @@ const isProduction = process.env.NODE_ENV === "production";
 validateProductionConfig({ allowBearerSessionAuth, isProduction, requireEmailVerification });
 
 const store = createStore();
-const { requireAuth, requireAdmin } = createAuthRuntime(store);
+await store.initialize();
+const { requireAuth, requireAdmin, requireSession, readRequestSession } = createAuthRuntime(store);
 const { enforceRateLimit } = createRateLimitRuntime(store);
 const mailer = createMailer();
 const alertNotifier = createAlertNotifier({ mailer });
@@ -193,14 +202,23 @@ const app = Fastify({
   bodyLimit: envNumber("API_BODY_LIMIT_BYTES", 1024 * 100),
   // 反代/负载均衡后面必须信任 X-Forwarded-For，否则 request.ip 全是代理 IP，
   // 限流按 IP 分桶会退化成"全局共享一个桶"，登录爆破防护形同虚设。
-  // 默认关闭（本地直连更安全），生产由 TRUST_PROXY 显式开启；也可传入代理跳数或 CIDR。
+  // 默认关闭，反向代理部署通过 TRUST_PROXY 显式配置可信 IP/CIDR。
   trustProxy: resolveTrustProxy()
 });
 app.addHook("onClose", async () => {
+  clearInterval(imageChannelCleanupTimer);
+  await imageModelDiscovery.close();
+  await imageChannelConfigStore.close();
   await generationEnqueueRuntime.stop();
   await generationQueue.close();
   await runtimeState.close();
 });
+const imageChannelCleanupTimer = setInterval(() => {
+  void refreshManagedImageChannels({ syncDiscovery: false }).catch(() => {
+    logger.warn("temporary image channel cleanup failed");
+  });
+}, 15_000);
+imageChannelCleanupTimer.unref();
 const serviceStartedAt = Date.now();
 app.removeContentTypeParser("application/json");
 app.addContentTypeParser("application/json", { parseAs: "string" }, (request, body, done) => {
@@ -227,15 +245,8 @@ app.addHook("onRequest", async (request, reply) => {
   request.startedAt = Date.now();
 
   // Extract user ID from session if available
-  const token = sessionToken(request, true);
-  let userId: string | undefined;
-  if (token) {
-    const data = await store.read();
-    const session = data.sessions.find((s) => s.token === token);
-    if (session) {
-      userId = session.userId;
-    }
-  }
+  const session = await readRequestSession(request);
+  const userId = session?.user.status === "ACTIVE" ? session.user.id : undefined;
 
   // Add child logger with context
   const childLogger = request.log.child({
@@ -382,19 +393,21 @@ function envelope<T>(request: FastifyRequest, data: T): ApiEnvelope<T> {
 }
 
 // trustProxy 决定 request.ip 取值：反代/网关后面必须开启，否则限流按代理 IP 计数直接失效。
-// 支持三种配置：true/false 布尔；数字（信任的代理跳数）；逗号分隔的可信 IP/CIDR 列表。
-function resolveTrustProxy(): boolean | number | string[] {
+// Fastify 5.12 禁用了仅按跳数信任代理，避免直连客户端伪造转发头绕过限流。
+function resolveTrustProxy(): boolean | string[] {
   const raw = process.env.TRUST_PROXY?.trim();
   if (!raw) {
-    // 生产默认信任一层代理（常见于 Nginx/网关），本地开发关闭。
-    return isProduction ? 1 : false;
+    return false;
   }
   if (raw === "true" || raw === "false") {
     return raw === "true";
   }
   const asNumber = Number(raw);
-  if (Number.isInteger(asNumber) && asNumber >= 0) {
-    return asNumber;
+  if (Number.isFinite(asNumber)) {
+    if (asNumber === 0) return false;
+    throw new Error(
+      "TRUST_PROXY hop counts are no longer supported; configure trusted proxy IP/CIDR addresses or false"
+    );
   }
   return raw
     .split(",")
@@ -415,7 +428,7 @@ function mustFindUser(data: StoreData, userId: string): User {
   return user;
 }
 
-function mustFindCreditAccount(data: StoreData, userId: string) {
+function mustFindCreditAccount(data: Pick<StoreData, "creditAccounts">, userId: string) {
   const account = data.creditAccounts.find((item) => item.userId === userId);
   if (!account) {
     throw new AppError("NOT_FOUND", "Credit account was not found", 404);
@@ -455,7 +468,7 @@ function mustFindOwnReferenceImage(data: StoreData, userId: string, referenceIma
   return image;
 }
 
-function mustFindOwnImage(data: StoreData, userId: string, imageId: string): GeneratedImage {
+function mustFindOwnImage(data: Pick<StoreData, "generatedImages">, userId: string, imageId: string): GeneratedImage {
   const image = data.generatedImages.find((item) => item.id === imageId && item.userId === userId && !item.deletedAt);
   if (!image) {
     throw new AppError("NOT_FOUND", "Image was not found", 404);
@@ -547,9 +560,12 @@ function findOrderByClientRequestId(data: StoreData, userId: string, clientReque
   return null;
 }
 
-function taskWithRefund(data: StoreData, task: GenerationTask): GenerationTask & { refundedCredits: number } {
+function taskWithRefund(
+  data: Pick<StoreData, "creditLedgerEntries">,
+  task: GenerationTask
+): PublicGenerationTask & { refundedCredits: number } {
   return {
-    ...task,
+    ...publicGenerationTask(task),
     refundedCredits: taskRefundedCredits(data, task.id)
   };
 }
@@ -581,7 +597,7 @@ function reconcileSucceededPaymentEvents(data: StoreData, now: string): number {
       continue;
     }
     const order = data.orders.find((item) => item.id === event.orderId);
-    if (!order || order.status === "PAID") {
+    if (!order || !["PENDING", "CLOSED"].includes(order.status)) {
       continue;
     }
     if (
@@ -1147,7 +1163,11 @@ function adjustCredits(
   return true;
 }
 
-function withFavorite(data: StoreData, userId: string, image: GeneratedImage): GeneratedImage & { favorite: boolean } {
+function withFavorite(
+  data: Pick<StoreData, "imageFavorites">,
+  userId: string,
+  image: GeneratedImage
+): GeneratedImage & { favorite: boolean } {
   return {
     ...withoutImagePublicUrl(image),
     favorite: data.imageFavorites.some((favorite) => favorite.userId === userId && favorite.imageId === image.id)
@@ -1868,6 +1888,7 @@ function createRouteContext(): ApiRouteContext {
     requestPasswordResetSchema,
     requireAdmin,
     requireAuth,
+    requireSession,
     resetPasswordSchema,
     resolveGenerationProviderSelection,
     resolveInlineDataUrl,
@@ -1921,6 +1942,9 @@ export { app };
 // API_NO_LISTEN=true 时只构建 app、不监听端口也不起后台定时器，
 // 让测试可以 import 本模块后用 app.inject 而不真正占用端口。
 if (process.env.API_NO_LISTEN !== "true") {
+  await refreshManagedImageChannels({ syncDiscovery: false });
+  validateProductionImageChannels(isProduction);
+  await imageModelDiscovery.start();
   generationEnqueueRuntime.start();
   startBackgroundGenerationMaintenance();
   startBackgroundOrderMaintenance();

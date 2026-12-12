@@ -7,6 +7,8 @@
 | `/` | `apps/web/app/page.tsx` |
 | `/account` | `apps/web/app/account/page.tsx` |
 | `/admin` | `apps/web/app/admin/page.tsx` |
+| `/chat` | `apps/web/app/chat/page.tsx` |
+| `/chat/[conversationId]` | `apps/web/app/chat/[conversationId]/page.tsx` |
 | `/favorites` | `apps/web/app/favorites/page.tsx` |
 | `/forgot-password` | `apps/web/app/forgot-password/page.tsx` |
 | `/generate` | `apps/web/app/generate/page.tsx` |

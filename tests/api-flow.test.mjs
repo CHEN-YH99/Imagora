@@ -5,12 +5,13 @@ import { access, mkdtemp, rm } from "node:fs/promises";
 import { createServer as createHttpServer } from "node:http";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
-import { basename, dirname, join, resolve } from "node:path";
+import { TextDecoder } from "node:util";
+import { basename, dirname, join, resolve, relative } from "node:path";
 import test from "node:test";
 import { JsonStore } from "../packages/database/dist/index.js";
 
 const onePixelPngBase64 =
-  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/p9sAAAAASUVORK5CYII=";
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAACXBIWXMAAAPoAAAD6AG1e1JrAAAADElEQVQImWP4//8/AAX+Av5Y8msOAAAAAElFTkSuQmCC";
 const defaultWriteOrigin = "http://127.0.0.1:3100";
 
 test("api rejects bearer session auth in production config", async () => {
@@ -314,6 +315,398 @@ test("generation creation remains durable and idempotent when redis enqueue is u
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("generation retries are idempotent across API instances and recover from unavailable enqueue", async (t) => {
+  const redisPort = await reserveUnusedPort();
+  const fixture = await createRetryFixture(t, {
+    QUEUE_PROVIDER: "bullmq",
+    REDIS_URL: `redis://127.0.0.1:${redisPort}`,
+    GENERATION_QUEUE_COMMAND_TIMEOUT_MS: "100",
+    GENERATION_ENQUEUE_RECONCILE_INTERVAL_MS: "60000"
+  });
+  const secondBaseUrl = await fixture.startApi();
+  const source = await fixture.seedFailed({ creditCost: 777 });
+  const before = await readStore(fixture.storePath);
+  const startingBalance = before.creditAccounts.find((account) => account.userId === fixture.userId).balance;
+  const request = { clientRequestId: "concurrent-retry-" + "x".repeat(100) };
+  const results = await Promise.all(
+    Array.from({ length: 6 }, (_, index) =>
+      fixture.retry(source.id, request, index % 2 ? secondBaseUrl : fixture.baseUrl)
+    )
+  );
+  assert.deepEqual(results.map((result) => result.status).sort(), [200, 200, 200, 200, 200, 201]);
+  const task = results[0].payload.data.task;
+  assert.ok(results.every((result) => result.payload.data.task.id === task.id));
+  assert.equal(task.status, "PENDING");
+  assertPublicGenerationTask(task);
+  assert.ok(task.clientRequestId.length <= 120);
+  const quoted = await post(
+    fixture.baseUrl,
+    "/api/generation/quote",
+    {
+      prompt: source.prompt,
+      style: source.style,
+      aspectRatio: source.aspectRatio,
+      quantity: source.quantity,
+      quality: source.quality,
+      model: source.modelName
+    },
+    fixture.session
+  );
+  assert.equal(task.creditCost, quoted.data.creditCost);
+  assert.notEqual(task.creditCost, source.creditCost, "Retries must use the current quote");
+  assert.equal(task.progress.stage, "QUEUED");
+  assert.equal(task.refundedCredits, 0);
+
+  const duplicate = await fixture.retry(source.id, request);
+  assert.equal(duplicate.status, 200);
+  assert.equal(duplicate.payload.data.task.id, task.id);
+  let stored = await readStore(fixture.storePath);
+  assert.equal(stored.generationTasks.length, before.generationTasks.length + 1);
+  assert.equal(
+    stored.creditLedgerEntries.filter((entry) => entry.sourceId === task.id && entry.type === "SPEND").length,
+    1
+  );
+  assert.equal(
+    stored.creditAccounts.find((account) => account.userId === fixture.userId).balance,
+    startingBalance - task.creditCost
+  );
+  assert.equal(stored.generationTasks.find((entry) => entry.id === source.id).creditCost, 777);
+
+  const legacySource = await fixture.seedFailed();
+  const legacy = await fixture.retry(legacySource.id, {});
+  const noBody = await fixture.retry(legacySource.id);
+  assert.equal(legacy.status, 201);
+  assert.equal(noBody.status, 200);
+  assert.equal(noBody.payload.data.task.id, legacy.payload.data.task.id);
+  const otherSource = await fixture.retry(legacySource.id, request);
+  assert.equal(otherSource.status, 201);
+  assert.notEqual(
+    otherSource.payload.data.task.id,
+    task.id,
+    "Same request keys on different source tasks must not collide"
+  );
+
+  await updateStoreJson(fixture.storePath, (data) => {
+    data.generationTasks.find((entry) => entry.id === task.id).status = "FAILED";
+  });
+  const nextAttempt = await fixture.retry(task.id, {});
+  assert.equal(nextAttempt.status, 201);
+  assert.notEqual(nextAttempt.payload.data.task.id, task.id);
+  const replay = await fixture.retry(source.id, request);
+  assert.equal(replay.status, 200);
+  assert.equal(replay.payload.data.task.id, task.id);
+  assert.equal(replay.payload.data.task.status, "FAILED");
+  stored = await readStore(fixture.storePath);
+  assert.equal(
+    stored.creditLedgerEntries.filter((entry) => entry.sourceId === task.id && entry.type === "SPEND").length,
+    1
+  );
+});
+
+test("generation retries enforce creation guards without charging rejected requests", async (t) => {
+  const fixture = await createRetryFixture(t, { REQUIRE_EMAIL_VERIFICATION: "true" });
+  await updateStoreJson(fixture.storePath, (data) => {
+    data.users.find((user) => user.id === fixture.userId).emailVerifiedAt = new Date().toISOString();
+  });
+  const source = await fixture.seedFailed();
+  async function rejectRetry(taskId, status, code, body = {}, baseUrl = fixture.baseUrl, session = fixture.session) {
+    const before = await readStore(fixture.storePath);
+    const result = await fixture.retry(taskId, body, baseUrl, session);
+    assert.equal(result.status, status, JSON.stringify(result.payload));
+    assert.equal(result.payload.error.code, code);
+    const after = await readStore(fixture.storePath);
+    assert.deepEqual(after.generationTasks, before.generationTasks);
+    assert.deepEqual(after.creditAccounts, before.creditAccounts);
+    assert.deepEqual(after.creditLedgerEntries, before.creditLedgerEntries);
+    return { before, after };
+  }
+
+  await t.test("feature switch blocks both first and duplicate retries", async () => {
+    const request = { clientRequestId: randomUUID() };
+    assert.equal((await fixture.retry(source.id, request)).status, 201);
+    const disabledUrl = await fixture.startApi({ FEATURE_GENERATION_ENABLED: "false" });
+    await rejectRetry(source.id, 503, "FEATURE_DISABLED", request, disabledUrl);
+    await rejectRetry(source.id, 503, "FEATURE_DISABLED", {}, disabledUrl);
+  });
+  await t.test("email verification cannot be bypassed", async () => {
+    await updateStoreJson(fixture.storePath, (data) => {
+      data.users.find((user) => user.id === fixture.userId).emailVerifiedAt = null;
+    });
+    await rejectRetry(source.id, 403, "EMAIL_NOT_VERIFIED");
+    await updateStoreJson(fixture.storePath, (data) => {
+      data.users.find((user) => user.id === fixture.userId).emailVerifiedAt = new Date().toISOString();
+    });
+  });
+  await t.test("ownership, state and retry payload are validated", async () => {
+    await rejectRetry(source.id, 401, "UNAUTHORIZED", {}, fixture.baseUrl, "");
+    const foreign = await fixture.seedFailed({ userId: randomUUID() });
+    await rejectRetry(foreign.id, 404, "NOT_FOUND");
+    for (const status of ["PENDING", "RUNNING", "SUCCEEDED", "CANCELED"]) {
+      const task = await fixture.seedFailed({ status });
+      await rejectRetry(task.id, 400, "TASK_NOT_RETRYABLE");
+    }
+    await rejectRetry(source.id, 400, "VALIDATION_ERROR", { clientRequestId: "short" });
+    await rejectRetry(source.id, 400, "VALIDATION_ERROR", { clientRequestId: "x".repeat(121) });
+    await rejectRetry(source.id, 400, "VALIDATION_ERROR", { creditCost: 0, prompt: "replacement" });
+  });
+  await t.test("current prompt rules and parameter constraints apply", async () => {
+    for (const action of ["BLOCK", "REVIEW"]) {
+      const term = "retry-policy-" + action.toLowerCase();
+      const task = await fixture.seedFailed({ prompt: term, status: "BLOCKED" });
+      await updateStoreJson(fixture.storePath, (data) => {
+        data.safetyRules.push({
+          id: randomUUID(),
+          term,
+          action,
+          status: "ACTIVE",
+          createdAt: new Date().toISOString()
+        });
+      });
+      const { before, after } = await rejectRetry(
+        task.id,
+        400,
+        action === "BLOCK" ? "CONTENT_BLOCKED" : "CONTENT_REVIEW_REQUIRED"
+      );
+      assert.equal(after.safetyEvents.length, before.safetyEvents.length + 1, "Safety events must survive rejection");
+    }
+    const invalidQuantity = await fixture.seedFailed({ quantity: 99 });
+    await rejectRetry(invalidQuantity.id, 400, "VALIDATION_ERROR");
+    const unavailableModel = await fixture.seedFailed({ modelName: "openai:removed-model" });
+    await rejectRetry(unavailableModel.id, 400, "VALIDATION_ERROR");
+  });
+  await t.test("expired, deleted and blocked reference images cannot be reused", async () => {
+    const upload = await post(
+      fixture.baseUrl,
+      "/api/uploads/reference-images",
+      {
+        fileName: "reference.png",
+        mimeType: "image/png",
+        contentBase64: onePixelPngBase64
+      },
+      fixture.session
+    );
+    const reference = upload.data.referenceImage;
+    const task = await fixture.seedFailed({ referenceImageId: reference.id });
+    for (const scenario of [
+      { changes: { expiresAt: new Date(0).toISOString() }, status: 400, code: "VALIDATION_ERROR" },
+      { changes: { deletedAt: new Date().toISOString() }, status: 404, code: "NOT_FOUND" },
+      { changes: { safetyStatus: "BLOCKED" }, status: 400, code: "CONTENT_BLOCKED" },
+      { changes: { userId: randomUUID() }, status: 404, code: "NOT_FOUND" }
+    ]) {
+      await updateStoreJson(fixture.storePath, (data) => {
+        Object.assign(
+          data.referenceImages.find((image) => image.id === reference.id),
+          reference,
+          scenario.changes
+        );
+      });
+      await rejectRetry(task.id, scenario.status, scenario.code);
+    }
+  });
+  await t.test("insufficient balance does not create a task or ledger entry", async () => {
+    await updateStoreJson(fixture.storePath, (data) => {
+      data.creditAccounts.find((account) => account.userId === fixture.userId).balance = 0;
+    });
+    await rejectRetry(source.id, 402, "INSUFFICIENT_CREDITS");
+  });
+});
+
+test("generation retries share the creation rate limit without charging rejected requests", async (t) => {
+  const fixture = await createRetryFixture(t, {
+    RATE_LIMIT_GENERATION_MAX: "2",
+    RATE_LIMIT_WINDOW_MS: "60000"
+  });
+  const source = await fixture.seedFailed();
+  const input = {
+    clientRequestId: randomUUID(),
+    prompt: source.prompt,
+    style: source.style,
+    aspectRatio: source.aspectRatio,
+    quantity: source.quantity,
+    quality: source.quality,
+    model: source.modelName
+  };
+  await post(fixture.baseUrl, "/api/generation/tasks", input, fixture.session);
+  const request = { clientRequestId: randomUUID() };
+  assert.equal((await fixture.retry(source.id, request)).status, 201);
+  const before = await readStore(fixture.storePath);
+  for (const body of [request, { clientRequestId: randomUUID() }]) {
+    const result = await fixture.retry(source.id, body);
+    assert.equal(result.status, 429, JSON.stringify(result.payload));
+    assert.equal(result.payload.error.code, "RATE_LIMITED");
+  }
+  const create = await fetch(`${fixture.baseUrl}/api/generation/tasks`, {
+    method: "POST",
+    headers: { ...sessionHeaders(fixture.session), "Content-Type": "application/json" },
+    body: JSON.stringify({ ...input, clientRequestId: randomUUID() })
+  });
+  assert.equal(create.status, 429);
+  assert.equal((await create.json()).error.code, "RATE_LIMITED");
+  const after = await readStore(fixture.storePath);
+  assert.deepEqual(after.generationTasks, before.generationTasks);
+  assert.deepEqual(after.creditAccounts, before.creditAccounts);
+  assert.deepEqual(after.creditLedgerEntries, before.creditLedgerEntries);
+});
+
+test("generation retries preserve the selected channel and use current model availability and pricing", async (t) => {
+  const gatewayPort = await reserveUnusedPort();
+  const channels = ["main", "backup"].map((name) => ({
+    name,
+    baseUrl: `http://127.0.0.1:${gatewayPort}/v1`,
+    apiKey: "fake-retry-key"
+  }));
+  const selectedModel = {
+    id: "openai:retry-image",
+    label: "Retry image",
+    upstreamModel: "gpt-image-2",
+    apiFormat: "gpt-image",
+    channels: ["main", "backup"],
+    creditsPerImage: 7,
+    costCentsPerImage: 4
+  };
+  const fallbackModel = { ...selectedModel, id: "openai:fallback-image", channels: ["main"] };
+  const fixture = await createRetryFixture(t, {
+    IMAGE_PROVIDER_DEFAULT: "openai",
+    IMAGE_MODEL_DEFAULT: fallbackModel.id,
+    IMAGE_MODEL_DISCOVERY_CHANNEL: "main",
+    IMAGE_MODELS: JSON.stringify([selectedModel, fallbackModel]),
+    IMAGE_CHANNELS: JSON.stringify(channels)
+  });
+  const input = {
+    clientRequestId: randomUUID(),
+    prompt: "A calm coastal landscape",
+    aspectRatio: "1:1",
+    quality: "standard",
+    quantity: 1,
+    model: selectedModel.id,
+    channel: "backup"
+  };
+  const created = await post(fixture.baseUrl, "/api/generation/tasks", input, fixture.session);
+  const source = created.data.task;
+  await updateStoreJson(fixture.storePath, (data) => {
+    data.generationTasks.find((task) => task.id === source.id).status = "FAILED";
+  });
+  const currentModel = { ...selectedModel, creditsPerImage: 11 };
+  const updatedUrl = await fixture.startApi({ IMAGE_MODELS: JSON.stringify([currentModel, fallbackModel]) });
+  const quote = await post(updatedUrl, "/api/generation/quote", input, fixture.session);
+  const retried = await fixture.retry(source.id, {}, updatedUrl);
+  assert.equal(retried.status, 201, JSON.stringify(retried.payload));
+  const task = retried.payload.data.task;
+  assert.equal(task.channel, "backup", "Retries must preserve the original channel instead of the current default");
+  assert.equal(task.modelName, selectedModel.id);
+  assert.equal(task.creditCost, quote.data.creditCost);
+  assert.notEqual(task.creditCost, source.creditCost);
+  assertPublicGenerationTask(task);
+  const stored = await readStore(fixture.storePath);
+  const persisted = stored.generationTasks.find((entry) => entry.id === task.id);
+  assert.equal(persisted.modelSnapshot.model.primaryChannel, "backup");
+  assert.equal(persisted.modelSnapshot.model.quantityMultiplier, 11);
+  assert.deepEqual(
+    persisted.modelSnapshot.channels.map((channel) => channel.name),
+    ["backup"]
+  );
+
+  for (const extra of [
+    { IMAGE_CHANNELS: JSON.stringify(channels.map((channel) => ({ ...channel, enabled: channel.name !== "backup" }))) },
+    { IMAGE_MODELS: JSON.stringify([{ ...currentModel, enabled: false }, fallbackModel]) }
+  ]) {
+    const unavailableUrl = await fixture.startApi(extra);
+    const before = await readStore(fixture.storePath);
+    const rejected = await fixture.retry(source.id, { clientRequestId: randomUUID() }, unavailableUrl);
+    assert.equal(rejected.status, 400, JSON.stringify(rejected.payload));
+    assert.equal(rejected.payload.error.code, "VALIDATION_ERROR");
+    const after = await readStore(fixture.storePath);
+    assert.deepEqual(after.generationTasks, before.generationTasks);
+    assert.deepEqual(after.creditAccounts, before.creditAccounts);
+    assert.deepEqual(after.creditLedgerEntries, before.creditLedgerEntries);
+  }
+});
+
+async function createRetryFixture(t, overrides = {}) {
+  const dir = await mkdtemp(join(tmpdir(), "imagora-generation-retry-"));
+  const storePath = join(dir, "store.json");
+  const processes = [];
+  const env = {
+    ...process.env,
+    NODE_ENV: "test",
+    API_HOST: "127.0.0.1",
+    DATA_STORE: "json",
+    IMAGORA_STORE_PATH: storePath,
+    IMAGORA_SEED_DEMO_DATA: "true",
+    EXPOSE_CAPTCHA_ANSWER_FOR_TESTS: "true",
+    ALLOW_BEARER_SESSION_AUTH: "false",
+    RUNTIME_STATE_PROVIDER: "memory",
+    RATE_LIMIT_PROVIDER: "memory",
+    RATE_LIMIT_GENERATION_MAX: "1000",
+    STORAGE_PROVIDER: "inline",
+    QUEUE_PROVIDER: "inline",
+    SAFETY_PROVIDER: "local",
+    MAILER_PROVIDER: "console",
+    IMAGE_PROVIDER_DEFAULT: "mock",
+    IMAGE_MODEL_DEFAULT: "mock:default",
+    IMAGE_MODEL_DISCOVERY: "false",
+    IMAGE_MODELS: "",
+    IMAGE_CHANNELS: "",
+    REQUIRE_EMAIL_VERIFICATION: "false",
+    FEATURE_GENERATION_ENABLED: "true",
+    TRUST_PROXY: "false",
+    WEB_ORIGIN: defaultWriteOrigin,
+    CSRF_ALLOWED_ORIGINS: defaultWriteOrigin,
+    ...overrides
+  };
+  t.after(async () => {
+    await Promise.all(
+      processes.map(
+        (child) =>
+          new Promise((done) => {
+            if (child.exitCode !== null || child.signalCode !== null) return done();
+            child.once("exit", done);
+            child.kill();
+          })
+      )
+    );
+    assert.ok(!relative(tmpdir(), dir).startsWith(".."), "Cleanup must stay inside the test temp directory");
+    await rm(dir, { recursive: true, force: true });
+  });
+  async function startApi(extra = {}) {
+    const port = await reserveUnusedPort();
+    const child = spawn(process.execPath, ["apps/api/dist/main.js"], {
+      env: { ...env, ...extra, API_PORT: String(port) },
+      stdio: "ignore",
+      windowsHide: true
+    });
+    processes.push(child);
+    const baseUrl = `http://127.0.0.1:${port}`;
+    await waitForHealth(baseUrl, 12000);
+    return baseUrl;
+  }
+  const baseUrl = await startApi();
+  const demo = await login(baseUrl, "demo@imagora.local", "Demo123!");
+  return {
+    baseUrl,
+    storePath,
+    startApi,
+    session: demo.session,
+    userId: demo.data.user.id,
+    async seedFailed(changes = {}) {
+      const now = new Date().toISOString();
+      const task = { ...createPaginationTask(randomUUID(), demo.data.user.id, now), status: "FAILED", ...changes };
+      await updateStoreJson(storePath, (data) => {
+        data.generationTasks.push(task);
+      });
+      return task;
+    },
+    async retry(taskId, body, url = baseUrl, session = demo.session) {
+      const response = await fetch(`${url}/api/generation/tasks/${taskId}/retry`, {
+        method: "POST",
+        headers: { ...sessionHeaders(session), ...(body === undefined ? {} : { "Content-Type": "application/json" }) },
+        ...(body === undefined ? {} : { body: JSON.stringify(body) })
+      });
+      return { status: response.status, payload: await response.json() };
+    }
+  };
+}
 
 test("auth login requires a valid one-time image captcha", async () => {
   const dir = await mkdtemp(join(tmpdir(), "imagora-auth-captcha-"));
@@ -1267,6 +1660,11 @@ test("api and worker complete generation and enforce admin safety rules", async 
     assert.equal(restoredPaymentCredits.data.account.balance, webhookPaid.data.balanceAfter);
     const storeAfterPaidOrderReconcile = await readStore(storePath);
     assert.equal(
+      storeAfterPaidOrderReconcile.orders.find((order) => order.id === refundOrder.data.order.id).status,
+      "REFUNDED",
+      "Historical payment success events must not reopen a refunded order"
+    );
+    assert.equal(
       storeAfterPaidOrderReconcile.creditLedgerEntries.filter(
         (entry) =>
           entry.sourceId === orderCreated.data.order.id &&
@@ -1750,6 +2148,279 @@ test("api and worker complete generation and enforce admin safety rules", async 
   }
 });
 
+test("动态目录任务跨进程固化计费与路由，4K 扣双倍且错误分辨率全额退款", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "imagora-api-discovery-"));
+  const port = await reserveUnusedPort();
+  const { createRequire } = await import("node:module");
+  const sharp = createRequire(new URL("../apps/worker/package.json", import.meta.url))("sharp");
+  const fourK = (
+    await sharp({ create: { width: 4096, height: 4096, channels: 3, background: "#999999" } })
+      .png()
+      .toBuffer()
+  ).toString("base64");
+  const modelNames = [
+    "Nano Banana 2",
+    "Nano Banana 2 Lite",
+    "Nano Banana Pro",
+    "gpt-image-2",
+    "gpt-image-2-4k",
+    "grok-imagine-image-2.0",
+    "grok-imagine-image-pro"
+  ];
+  const gateway = createFakeOpenAiServer(
+    [
+      ...modelNames.map(() => ({
+        status: 200,
+        body: (request) => ({ data: [{ b64_json: request.model === "gpt-image-2-4k" ? fourK : onePixelPngBase64 }] })
+      })),
+      { status: 200, body: { data: [{ b64_json: onePixelPngBase64 }] } }
+    ],
+    {
+      data: modelNames.map((id) => ({
+        id,
+        supported_endpoint_types: ["image-generation", "openai"],
+        supported_aspect_ratios: ["1:1"]
+      }))
+    }
+  );
+  await gateway.listen();
+  const backupGateway = createFakeOpenAiServer([{ status: 200, body: { data: [{ b64_json: onePixelPngBase64 }] } }], {
+    data: [
+      {
+        id: "Backup Image Model",
+        supported_endpoint_types: ["image-generation"],
+        supported_aspect_ratios: ["1:1", "4:5"]
+      }
+    ]
+  });
+  await backupGateway.listen();
+  const config = [
+    {
+      id: "openai:gpt-image-2",
+      label: "GPT Image 2",
+      upstreamModel: "gpt-image-2",
+      apiFormat: "gpt-image",
+      channels: ["main"],
+      creditsPerImage: 7,
+      costCentsPerImage: 4
+    },
+    {
+      id: "xai:grok-imagine-image",
+      label: "Grok",
+      upstreamModel: "grok-imagine-image",
+      apiFormat: "grok-image",
+      channels: ["main"],
+      creditsPerImage: 3,
+      costCentsPerImage: 2
+    }
+  ];
+  const env = {
+    ...process.env,
+    NODE_ENV: "test",
+    API_HOST: "127.0.0.1",
+    API_PORT: String(port),
+    ALLOW_BEARER_SESSION_AUTH: "false",
+    IMAGORA_STORE_PATH: relative(process.cwd(), join(dir, "store.json")),
+    DATA_STORE: "json",
+    STORAGE_PROVIDER: "inline",
+    MAILER_PROVIDER: "console",
+    RUNTIME_STATE_PROVIDER: "memory",
+    RATE_LIMIT_PROVIDER: "memory",
+    IMAGE_CHANNEL_HEALTH_PROVIDER: "memory",
+    EXPOSE_CAPTCHA_ANSWER_FOR_TESTS: "true",
+    WORKER_POLL_INTERVAL_MS: "100",
+    QUEUE_PROVIDER: "inline",
+    IMAGE_PROVIDER_DEFAULT: "openai",
+    IMAGE_MODEL_DEFAULT: "xai:grok-imagine-image",
+    IMAGE_MODEL_DISCOVERY: "true",
+    IMAGE_MODEL_DISCOVERY_CHANNEL: "main",
+    OPENAI_MAX_RETRIES: "0",
+    OPENAI_TIMEOUT_MS: "3000",
+    IMAGE_CHANNELS: JSON.stringify([
+      { name: "main", baseUrl: "http://127.0.0.1:" + gateway.port + "/v1", apiKey: "fake-dynamic-secret" },
+      { name: "backup", baseUrl: "http://127.0.0.1:" + backupGateway.port + "/v1", apiKey: "fake-backup-secret" }
+    ]),
+    IMAGE_MODELS: JSON.stringify(config)
+  };
+  const api = spawn(process.execPath, ["dist/main.js"], {
+    cwd: join(process.cwd(), "apps/api"),
+    env,
+    stdio: "ignore",
+    windowsHide: true
+  });
+  let worker;
+  try {
+    const baseUrl = "http://127.0.0.1:" + port;
+    await waitForHealth(baseUrl);
+    await access(join(dir, "image-model-catalog.json"));
+    const catalog = await get(baseUrl, "/api/generation/models");
+    assert.equal(catalog.data.models.length, 7);
+    const { session } = await login(baseUrl, "demo@imagora.local", "Demo123!");
+    const before = await get(baseUrl, "/api/users/me/credits", session);
+    const tasks = [];
+    for (const model of catalog.data.models) {
+      const expected = model.id.includes("4k") ? 14 : model.id.startsWith("xai:") ? 3 : 7;
+      const input = {
+        clientRequestId: randomUUID(),
+        prompt: "A quiet coast with warm natural light",
+        style: "realistic",
+        aspectRatio: "1:1",
+        quality: "standard",
+        quantity: 1,
+        model: model.id,
+        channel: "main"
+      };
+      const quote = await post(baseUrl, "/api/generation/quote", input, session);
+      assert.equal(quote.data.creditCost, expected);
+      const created = await post(
+        baseUrl,
+        "/api/generation/tasks",
+        { ...input, modelSnapshot: { version: 1, model: { quantityMultiplier: 0 } } },
+        session
+      );
+      assert.equal(created.data.task.creditCost, expected);
+      assert.equal(created.data.task.modelSnapshot, undefined);
+      assertPublicGenerationTask(created.data.task);
+      tasks.push(created.data.task);
+    }
+    const backupCatalog = await get(baseUrl, "/api/generation/models?channel=backup");
+    assert.deepEqual(
+      backupCatalog.data.models.map((model) => model.label),
+      ["Backup Image Model"]
+    );
+    const defaultAgain = await get(baseUrl, "/api/generation/models");
+    assert.deepEqual(defaultAgain.data, catalog.data);
+    const backupInput = {
+      clientRequestId: randomUUID(),
+      prompt: "A calm coastal landscape",
+      aspectRatio: "4:5",
+      quality: "standard",
+      quantity: 1,
+      channel: "backup",
+      model: backupCatalog.data.models[0].id
+    };
+    for (const invalid of [
+      { ...backupInput, model: "openai:gpt-image-2" },
+      { ...backupInput, channel: "missing" },
+      { ...backupInput, channel: "main" }
+    ]) {
+      for (const path of ["/api/generation/quote", "/api/generation/tasks"]) {
+        const rejected = await fetch(baseUrl + path, {
+          method: "POST",
+          headers: { ...sessionHeaders(session), "Content-Type": "application/json" },
+          body: JSON.stringify(invalid)
+        });
+        assert.equal(rejected.status, 400);
+      }
+    }
+    const backupQuote = await post(baseUrl, "/api/generation/quote", backupInput, session);
+    assert.equal(backupQuote.data.creditCost, 9);
+    const backupCreated = await post(baseUrl, "/api/generation/tasks", backupInput, session);
+    assert.equal(backupCreated.data.task.channel, "backup");
+    assert.equal(backupCreated.data.task.style, "none");
+    assert.equal(backupCreated.data.task.aspectRatio, "4:5");
+    const duplicateBackup = await post(baseUrl, "/api/generation/tasks", backupInput, session);
+    assert.equal(duplicateBackup.data.task.id, backupCreated.data.task.id);
+    assertPublicGenerationTask(duplicateBackup.data.task);
+    tasks.push(backupCreated.data.task);
+    // Worker 启动时目录只含旧配置且价格不同；新型号仍必须使用创建任务时的快照。
+    worker = spawn(process.execPath, ["apps/worker/dist/main.js"], {
+      env: { ...env, IMAGE_MODELS: JSON.stringify(config.map((model) => ({ ...model, creditsPerImage: 99 }))) },
+      stdio: "ignore",
+      windowsHide: true
+    });
+    for (const task of tasks) {
+      const completed = await waitForTask(baseUrl, session, task.id);
+      assert.equal(completed.data.task.status, "SUCCEEDED", completed.data.task.failureMessage);
+      assert.equal(completed.data.task.creditCost, task.creditCost);
+      assert.equal(completed.data.task.modelSnapshot, undefined);
+      assert.equal(completed.data.task.channel, task.channel);
+      assert.equal(completed.data.images[0].generationMetadata.channel, task.channel);
+      assert.equal(completed.data.images[0].width, task.modelName.includes("4k") ? 4096 : 1);
+      const detail = await get(baseUrl, "/api/images/" + completed.data.images[0].id, session);
+      assertPublicGenerationTask(detail.data.task);
+      assert.deepEqual(detail.data.task, completed.data.task);
+      assert.equal(detail.data.image.generationMetadata.channel, task.channel);
+      if (task.channel === "backup") {
+        const metadata = detail.data.image.generationMetadata;
+        const reusedQuote = await post(
+          baseUrl,
+          "/api/generation/quote",
+          {
+            prompt: metadata.prompt,
+            style: metadata.style,
+            aspectRatio: metadata.aspectRatio,
+            quality: metadata.quality,
+            quantity: metadata.quantity,
+            model: metadata.modelName,
+            channel: metadata.channel
+          },
+          session
+        );
+        assert.equal(reusedQuote.data.creditCost, 9, "Backup-only models must remain reusable from image metadata");
+        const stream = await fetch(baseUrl + "/api/generation/tasks/" + task.id + "/events", {
+          headers: sessionHeaders(session),
+          signal: AbortSignal.timeout(2000)
+        });
+        assert.equal(stream.status, 200);
+        const event = (await stream.text()).split("\n").find((line) => line.startsWith("data: "));
+        assert.ok(event);
+        assertPublicGenerationTask(JSON.parse(event.slice(6)).task);
+      }
+    }
+    const listed = await get(baseUrl, "/api/generation/tasks?limit=20", session);
+    for (const task of listed.data.tasks) assertPublicGenerationTask(task);
+    const after = await get(baseUrl, "/api/users/me/credits", session);
+    assert.equal(before.data.account.balance - after.data.account.balance, 57);
+    assert.deepEqual(gateway.requests.map((request) => JSON.parse(request.body).model).sort(), [...modelNames].sort());
+    assert.equal(backupGateway.requests.length, 1);
+    const backupRequest = JSON.parse(backupGateway.requests[0].body);
+    assert.equal(backupRequest.model, "Backup Image Model");
+    assert.equal(backupRequest.size, "1024x1280");
+    assert.doesNotMatch(backupRequest.prompt, /Style:|Avoid:/);
+    const store = await new JsonStore(env.IMAGORA_STORE_PATH).read();
+    for (const task of tasks) {
+      const persisted = store.generationTasks.find((item) => item.id === task.id);
+      assert.equal(persisted.modelSnapshot.version, 1);
+      assert.doesNotMatch(JSON.stringify(persisted.modelSnapshot), /fake-dynamic-secret|apiKey/);
+    }
+    const wrongResolution = await post(
+      baseUrl,
+      "/api/generation/tasks",
+      {
+        clientRequestId: randomUUID(),
+        prompt: "A quiet coast with soft natural light",
+        style: "realistic",
+        aspectRatio: "1:1",
+        quality: "standard",
+        quantity: 1,
+        model: "openai:gpt-image-2-4k"
+      },
+      session
+    );
+    const failed = await waitForTask(baseUrl, session, wrongResolution.data.task.id);
+    assert.equal(failed.data.task.status, "FAILED");
+    assert.equal(failed.data.task.refundedCredits, 14);
+    assert.match(failed.data.task.failureMessage, /4K/);
+    const refunded = await get(baseUrl, "/api/users/me/credits", session);
+    assert.equal(refunded.data.account.balance, after.data.account.balance);
+    const forbidden = await fetch(baseUrl + "/api/admin/generation/models/refresh", {
+      method: "POST",
+      headers: { Origin: defaultWriteOrigin }
+    });
+    assert.equal(forbidden.status, 401);
+  } finally {
+    api.kill();
+    worker?.kill();
+    await gateway.close();
+    await backupGateway.close();
+    const target = resolve(dir);
+    assert.equal(dirname(target), resolve(tmpdir()));
+    assert.match(basename(target), /^imagora-api-discovery-/);
+    await rm(target, { recursive: true, force: true });
+  }
+});
+
 test("api and worker route multiple selected models to their own image gateways", async () => {
   const dir = await mkdtemp(join(tmpdir(), "imagora-api-model-routing-"));
   const port = await reserveUnusedPort();
@@ -1815,14 +2486,20 @@ test("api and worker route multiple selected models to their own image gateways"
     const catalog = await catalogResponse.json();
     assert.deepEqual(
       catalog.data.models.map((model) => model.id),
-      ["openai:gpt-image-2", "xai:grok-imagine-image"]
+      ["openai:gpt-image-2"]
     );
-    assert.doesNotMatch(JSON.stringify(catalog.data), /fake-.*-key|127\.0\.0\.1|apiKey|channels|upstreamModel/);
+    assert.equal(catalog.data.channel, "gpt");
+    const backupCatalog = await get(baseUrl, "/api/generation/models?channel=grok");
+    assert.deepEqual(
+      backupCatalog.data.models.map((model) => model.id),
+      ["xai:grok-imagine-image"]
+    );
+    assert.doesNotMatch(JSON.stringify(catalog.data), /fake-.*-key|127\.0\.0\.1|apiKey|upstreamModel/);
     const { session } = await login(baseUrl, "demo@imagora.local", "Demo123!");
     const before = await get(baseUrl, "/api/users/me/credits", session);
     for (const choice of [
-      { id: "openai:gpt-image-2", credits: 7 },
-      { id: "xai:grok-imagine-image", credits: 3 }
+      { id: "openai:gpt-image-2", credits: 7, channel: "gpt" },
+      { id: "xai:grok-imagine-image", credits: 3, channel: "grok" }
     ]) {
       const input = {
         clientRequestId: randomUUID(),
@@ -1831,7 +2508,8 @@ test("api and worker route multiple selected models to their own image gateways"
         aspectRatio: "1:1",
         quality: "standard",
         quantity: 1,
-        model: choice.id
+        model: choice.id,
+        channel: choice.channel
       };
       const quote = await post(baseUrl, "/api/generation/quote", input, session);
       assert.equal(quote.data.creditCost, choice.credits);
@@ -1843,6 +2521,8 @@ test("api and worker route multiple selected models to their own image gateways"
       assert.equal(completed.data.task.modelName, choice.id);
       assert.equal(completed.data.images.length, 1);
       assert.equal(completed.data.images[0].generationMetadata.modelName, choice.id);
+      assert.equal(completed.data.task.channel, choice.channel);
+      assert.equal(completed.data.images[0].generationMetadata.channel, choice.channel);
     }
     const after = await get(baseUrl, "/api/users/me/credits", session);
     assert.equal(before.data.account.balance - after.data.account.balance, 10);
@@ -1991,97 +2671,231 @@ test("api and worker complete generation with openai provider flow", async () =>
   }
 });
 
-test("generation task status stays responsive while openai generation is still running", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "imagora-api-openai-running-"));
-  const port = await reserveUnusedPort();
-  const storePath = join(dir, "store.json");
-  const openAiServer = createFakeOpenAiServer([
-    {
-      delayMs: 2500,
-      status: 200,
-      body: {
-        id: "openai_req_slow_1",
-        data: [{ b64_json: onePixelPngBase64 }]
+for (const quantity of [2, 4]) {
+  for (const failsSecondImage of [false, true]) {
+    test(`generation task exposes real progress with ${failsSecondImage ? "failure" : "success"} on the last of ${quantity} images`, async () => {
+      const dir = await mkdtemp(join(tmpdir(), "imagora-api-openai-running-"));
+      const port = await reserveUnusedPort();
+      const storePath = join(dir, "store.json");
+      const openAiServer = createFakeOpenAiServer(
+        Array.from({ length: quantity }, (_, index) => ({
+          delayMs: index === quantity - 1 ? 6500 : 2500,
+          status: index === quantity - 1 && failsSecondImage ? 500 : 200,
+          body: { id: `openai_req_slow_${index}`, data: [{ b64_json: onePixelPngBase64 }] }
+        }))
+      );
+      await openAiServer.listen();
+      const env = {
+        ...process.env,
+        NODE_ENV: "test",
+        API_HOST: "127.0.0.1",
+        API_PORT: String(port),
+        ALLOW_BEARER_SESSION_AUTH: "false",
+        IMAGORA_STORE_PATH: storePath,
+        EXPOSE_CAPTCHA_ANSWER_FOR_TESTS: "true",
+        ORDER_PENDING_TTL_MINUTES: "30",
+        WORKER_POLL_INTERVAL_MS: "100",
+        QUEUE_PROVIDER: "inline",
+        IMAGE_PROVIDER_DEFAULT: "openai",
+        IMAGE_MODEL_DEFAULT: "openai:gpt-image-2",
+        OPENAI_API_KEY: "sk-test",
+        OPENAI_BASE_URL: `http://127.0.0.1:${openAiServer.port}`,
+        OPENAI_TIMEOUT_MS: "10000",
+        OPENAI_MAX_RETRIES: "0",
+        OPENAI_RETRY_BASE_MS: "10"
+      };
+      const api = spawn(process.execPath, ["apps/api/dist/main.js"], { env, stdio: "ignore" });
+      const worker = spawn(process.execPath, ["apps/worker/dist/main.js"], { env, stdio: "ignore" });
+
+      try {
+        const baseUrl = `http://127.0.0.1:${port}`;
+        await waitForHealth(baseUrl);
+
+        const demo = await login(baseUrl, "demo@imagora.local", "Demo123!");
+        const created = await post(
+          baseUrl,
+          "/api/generation/tasks",
+          {
+            clientRequestId: randomUUID(),
+            prompt: "A realistic portrait photo with natural daylight",
+            style: "realistic",
+            aspectRatio: "1:1",
+            quantity,
+            quality: "standard"
+          },
+          demo.session
+        );
+
+        await waitForCondition(
+          () => openAiServer.requests.length === quantity,
+          3000,
+          50,
+          "Worker did not issue both image requests concurrently"
+        );
+
+        const detailStartedAt = Date.now();
+        const detailSnapshot = await fetchJsonWithTimeout(
+          `${baseUrl}/api/generation/tasks/${created.data.task.id}`,
+          { headers: sessionHeaders(demo.session) },
+          1500
+        );
+        const detailElapsedMs = Date.now() - detailStartedAt;
+        assert.equal(detailSnapshot.response.status, 200);
+        assert.ok(detailElapsedMs < 1500, `Task detail request took ${detailElapsedMs}ms`);
+        assert.equal(detailSnapshot.payload.data.task.status, "RUNNING");
+        assert.equal(detailSnapshot.payload.data.task.progress.stage, "GENERATING");
+        assert.equal(detailSnapshot.payload.data.task.progress.generatedImages, 0);
+        // 读取路径不再争用写锁；响应可能早于节流进度写入，单独等待首个步骤落库。
+        await waitForCondition(
+          async () => {
+            const snapshot = await get(baseUrl, `/api/generation/tasks/${created.data.task.id}`, demo.session);
+            return snapshot.data.task.progress.imageSteps[0] === 1;
+          },
+          1500,
+          25,
+          "Worker did not persist the first generation step"
+        );
+        const eventsUrl = baseUrl + "/api/generation/tasks/" + created.data.task.id + "/events";
+        const unauthorized = await fetch(eventsUrl);
+        assert.equal(unauthorized.status, 401);
+        const admin = await login(baseUrl, "admin@imagora.local", "Admin123!");
+        const foreign = await fetch(eventsUrl, { headers: sessionHeaders(admin.session) });
+        assert.equal(foreign.status, 404);
+        const liveResponse = await fetch(eventsUrl, {
+          headers: sessionHeaders(demo.session),
+          signal: AbortSignal.timeout(15_000)
+        });
+        assert.equal(liveResponse.status, 200);
+        assert.ok(liveResponse.headers.get("content-type").includes("text/event-stream"));
+        const liveSnapshots = [];
+        const streamFinished = (async () => {
+          let buffer = "";
+          const decoder = new TextDecoder();
+          for await (const chunk of liveResponse.body) {
+            buffer += decoder.decode(chunk, { stream: true });
+            let boundary;
+            while ((boundary = buffer.indexOf("\n\n")) >= 0) {
+              const event = buffer.slice(0, boundary);
+              buffer = buffer.slice(boundary + 2);
+              const data = event.split("\n").find((line) => line.startsWith("data: "));
+              if (data) {
+                const payload = JSON.parse(data.slice(6));
+                if (payload.task) {
+                  assertPublicGenerationTask(payload.task);
+                  liveSnapshots.push(payload);
+                }
+              }
+            }
+          }
+        })();
+
+        // 前序断言失败会关闭 API；先观察流拒绝，避免掩盖原断言，后面仍 await 原 promise。
+        void streamFinished.catch(() => {});
+
+        const listStartedAt = Date.now();
+        const listSnapshot = await fetchJsonWithTimeout(
+          `${baseUrl}/api/generation/tasks?limit=5`,
+          { headers: sessionHeaders(demo.session) },
+          1500
+        );
+        const listElapsedMs = Date.now() - listStartedAt;
+        assert.equal(listSnapshot.response.status, 200);
+        assert.ok(listElapsedMs < 1500, `Task list request took ${listElapsedMs}ms`);
+        assert.equal(listSnapshot.payload.data.tasks[0].id, created.data.task.id);
+        assert.equal(listSnapshot.payload.data.tasks[0].status, "RUNNING");
+
+        await waitForCondition(
+          () => openAiServer.requests.length === quantity,
+          5000,
+          50,
+          "Worker did not request the second image"
+        );
+        // 每次发图前会异步复核临时凭据，步骤写入仍按节流规则落库，不与上游请求同步。
+        await waitForCondition(
+          async () => {
+            const snapshot = await get(baseUrl, `/api/generation/tasks/${created.data.task.id}`, demo.session);
+            return (
+              snapshot.data.images.length === quantity - 1 && snapshot.data.task.progress.savedImages === quantity - 1
+            );
+          },
+          5000,
+          25,
+          "Worker did not deliver the first image while the second request was still running"
+        );
+        const partial = await get(baseUrl, `/api/generation/tasks/${created.data.task.id}`, demo.session);
+        assert.equal(partial.data.task.status, "RUNNING");
+        assert.equal(partial.data.task.progress.generatedImages, quantity - 1);
+        assert.deepEqual([...partial.data.task.progress.imageSteps].sort(), [1, ...Array(quantity - 1).fill(5)]);
+        assert.equal(partial.data.task.progress.savedImages, quantity - 1);
+        assert.equal(partial.data.images.length, quantity - 1);
+        const persisted = await readStore(storePath);
+        assert.equal(
+          persisted.generationTasks.find((task) => task.id === created.data.task.id).progress.generatedImages,
+          quantity - 1
+        );
+        const completed = await waitForTask(baseUrl, demo.session, created.data.task.id);
+        await streamFinished;
+        assert.ok(liveSnapshots.some(({ task }) => task.progress.imageSteps[0] === 1));
+        assert.ok(
+          liveSnapshots.some(({ task }) => task.progress.generatedImages === quantity - 1 && task.status === "RUNNING")
+        );
+        assert.ok(
+          liveSnapshots.some(({ task, images }) => task.status === "RUNNING" && images.length === quantity - 1)
+        );
+        assert.equal(liveSnapshots.at(-1).task.status, completed.data.task.status);
+        const events = liveSnapshots.at(-1).task.progress.events;
+        assert.ok(events.some((event) => event.stage === "RECEIVING"));
+        assert.ok(events.every((event, index) => index === 0 || event.sequence > events[index - 1].sequence));
+        const restoredStream = await fetch(eventsUrl, {
+          headers: sessionHeaders(demo.session),
+          signal: AbortSignal.timeout(2000)
+        });
+        assert.match(await restoredStream.text(), new RegExp(completed.data.task.status));
+        if (failsSecondImage) {
+          assert.equal(completed.data.task.status, "SUCCEEDED");
+          assert.equal(completed.data.task.failureCode, "PARTIAL_IMAGE_FAILURE");
+          assert.match(completed.data.task.failureMessage, new RegExp(`${quantity - 1} / ${quantity}`));
+          assert.equal(completed.data.images.length, quantity - 1);
+          assert.equal(completed.data.images[0].id, partial.data.images[0].id);
+          assert.equal(completed.data.task.progress.generatedImages, quantity - 1);
+          assert.equal(completed.data.task.progress.savedImages, quantity - 1);
+          assert.ok(completed.data.task.refundedCredits > 0);
+          assert.ok(completed.data.task.refundedCredits < completed.data.task.creditCost);
+          const stored = await readStore(storePath);
+          const incidents = stored.operationalIncidents.filter((incident) => incident.taskId === created.data.task.id);
+          assert.equal(incidents.length, 1);
+          assert.equal(incidents[0].errorCode, "PROVIDER_FAILED");
+          assert.equal(incidents[0].severity, "warning");
+          assert.match(incidents[0].message, /图片未交付/);
+          const refunds = stored.creditLedgerEntries.filter(
+            (entry) => entry.sourceId === created.data.task.id && entry.type === "REFUND"
+          );
+          assert.equal(refunds.length, 1);
+          assert.equal(refunds[0].amount, completed.data.task.refundedCredits);
+        } else {
+          assert.equal(completed.data.task.status, "SUCCEEDED");
+          assert.equal(completed.data.images.length, quantity);
+          assert.equal(completed.data.task.progress.stage, "COMPLETED");
+          assert.equal(completed.data.task.progress.generatedImages, quantity);
+          assert.equal(completed.data.task.progress.reviewedImages, quantity);
+          assert.equal(completed.data.task.progress.savedImages, quantity);
+          assert.deepEqual(completed.data.task.progress.imageSteps, Array(quantity).fill(5));
+          for (const stage of ["GENERATING", "RECEIVING", "REVIEWING", "SAVING", "COMPLETED"]) {
+            assert.ok(
+              events.some((event) => event.stage === stage),
+              "missing step: " + stage
+            );
+          }
+        }
+      } finally {
+        api.kill();
+        worker.kill();
+        await openAiServer.close();
+        await rm(dir, { recursive: true, force: true });
       }
-    }
-  ]);
-  await openAiServer.listen();
-  const env = {
-    ...process.env,
-    NODE_ENV: "test",
-    API_HOST: "127.0.0.1",
-    API_PORT: String(port),
-    ALLOW_BEARER_SESSION_AUTH: "false",
-    IMAGORA_STORE_PATH: storePath,
-    EXPOSE_CAPTCHA_ANSWER_FOR_TESTS: "true",
-    ORDER_PENDING_TTL_MINUTES: "30",
-    WORKER_POLL_INTERVAL_MS: "100",
-    QUEUE_PROVIDER: "inline",
-    IMAGE_PROVIDER_DEFAULT: "openai",
-    IMAGE_MODEL_DEFAULT: "openai:gpt-image-2",
-    OPENAI_API_KEY: "sk-test",
-    OPENAI_BASE_URL: `http://127.0.0.1:${openAiServer.port}`,
-    OPENAI_TIMEOUT_MS: "10000",
-    OPENAI_MAX_RETRIES: "0",
-    OPENAI_RETRY_BASE_MS: "10"
-  };
-  const api = spawn(process.execPath, ["apps/api/dist/main.js"], { env, stdio: "ignore" });
-  const worker = spawn(process.execPath, ["apps/worker/dist/main.js"], { env, stdio: "ignore" });
-
-  try {
-    const baseUrl = `http://127.0.0.1:${port}`;
-    await waitForHealth(baseUrl);
-
-    const demo = await login(baseUrl, "demo@imagora.local", "Demo123!");
-    const created = await post(
-      baseUrl,
-      "/api/generation/tasks",
-      {
-        clientRequestId: randomUUID(),
-        prompt: "A realistic portrait photo with natural daylight",
-        style: "realistic",
-        aspectRatio: "1:1",
-        quantity: 1,
-        quality: "standard"
-      },
-      demo.session
-    );
-
-    await waitForCondition(() => openAiServer.requests.length === 1, 3000, 50, "Worker did not reach OpenAI provider");
-
-    const detailStartedAt = Date.now();
-    const detailSnapshot = await fetchJsonWithTimeout(
-      `${baseUrl}/api/generation/tasks/${created.data.task.id}`,
-      { headers: sessionHeaders(demo.session) },
-      1500
-    );
-    const detailElapsedMs = Date.now() - detailStartedAt;
-    assert.equal(detailSnapshot.response.status, 200);
-    assert.ok(detailElapsedMs < 1500, `Task detail request took ${detailElapsedMs}ms`);
-    assert.equal(detailSnapshot.payload.data.task.status, "RUNNING");
-
-    const listStartedAt = Date.now();
-    const listSnapshot = await fetchJsonWithTimeout(
-      `${baseUrl}/api/generation/tasks?limit=5`,
-      { headers: sessionHeaders(demo.session) },
-      1500
-    );
-    const listElapsedMs = Date.now() - listStartedAt;
-    assert.equal(listSnapshot.response.status, 200);
-    assert.ok(listElapsedMs < 1500, `Task list request took ${listElapsedMs}ms`);
-    assert.equal(listSnapshot.payload.data.tasks[0].id, created.data.task.id);
-    assert.equal(listSnapshot.payload.data.tasks[0].status, "RUNNING");
-
-    const completed = await waitForTask(baseUrl, demo.session, created.data.task.id);
-    assert.equal(completed.data.task.status, "SUCCEEDED");
-    assert.equal(completed.data.images.length, 1);
-  } finally {
-    api.kill();
-    worker.kill();
-    await openAiServer.close();
-    await rm(dir, { recursive: true, force: true });
+    });
   }
-});
+}
 
 test("api and worker share the same relative json store across different process cwd values", async () => {
   const port = await reserveUnusedPort();
@@ -2396,6 +3210,7 @@ function productionApiEnv(overrides = {}) {
     DATABASE_URL: "postgresql://imagora:imagora@db.example:5432/imagora",
     REDIS_URL: "redis://redis.example:6379",
     OPENAI_API_KEY: "sk-test",
+    IMAGE_CHANNEL_CONFIG_KEY: "production-test-key-with-32-characters",
     S3_ENDPOINT: "https://s3.example",
     S3_BUCKET: "imagora",
     S3_ACCESS_KEY_ID: "test-access-key",
@@ -2686,6 +3501,47 @@ async function fetchJsonWithTimeout(url, init, timeoutMs) {
   }
 }
 
+function assertPublicGenerationTask(task) {
+  const allowed = new Set([
+    "id",
+    "userId",
+    "clientRequestId",
+    "conversationId",
+    "userPrompt",
+    "parentTaskId",
+    "retryOfTaskId",
+    "referenceImageId",
+    "prompt",
+    "negativePrompt",
+    "style",
+    "aspectRatio",
+    "width",
+    "height",
+    "quantity",
+    "quality",
+    "modelProvider",
+    "modelName",
+    "channel",
+    "status",
+    "progress",
+    "creditCost",
+    "refundedCredits",
+    "failureCode",
+    "failureMessage",
+    "startedAt",
+    "completedAt",
+    "createdAt",
+    "updatedAt"
+  ]);
+  assert.ok(task);
+  for (const key of Object.keys(task)) assert.ok(allowed.has(key), "Unexpected public task field: " + key);
+  assert.equal(typeof task.refundedCredits, "number");
+  assert.doesNotMatch(
+    JSON.stringify(task),
+    /modelSnapshot|providerCostCents|baseUrl|costCentsPerImage|quantityMultiplier/
+  );
+}
+
 function sessionHeaders(session) {
   return {
     Origin: defaultWriteOrigin,
@@ -2940,10 +3796,16 @@ async function postStripeWebhook(baseUrl, secret, payload) {
   });
 }
 
-function createFakeOpenAiServer(responses) {
+function createFakeOpenAiServer(responses, modelDirectory) {
   const requests = [];
   let port = 0;
   const server = createHttpServer((request, response) => {
+    if (request.method === "GET" && request.url === "/v1/models") {
+      response.statusCode = modelDirectory ? 200 : 404;
+      response.setHeader("content-type", "application/json");
+      response.end(JSON.stringify(modelDirectory ?? {}));
+      return;
+    }
     const next = responses.shift();
     assert.ok(next, "Unexpected OpenAI request");
     const chunks = [];
@@ -2962,7 +3824,11 @@ function createFakeOpenAiServer(responses) {
       }
       response.statusCode = next.status;
       response.setHeader("content-type", "application/json");
-      response.end(JSON.stringify(next.body));
+      response.end(
+        JSON.stringify(
+          typeof next.body === "function" ? next.body(JSON.parse(Buffer.concat(chunks).toString("utf8"))) : next.body
+        )
+      );
     });
   });
 
@@ -2996,3 +3862,91 @@ function createFakeOpenAiServer(responses) {
     }
   };
 }
+
+test("generation moderation releases the write lock and rejects changed rules, balances and retry inputs", async (t) => {
+  for (const scenario of ["rules", "balance", "input", "unrelated"]) {
+    await t.test(scenario, async (t) => {
+      let entered;
+      let release;
+      const started = new Promise((resolve) => {
+        entered = resolve;
+      });
+      const resumed = new Promise((resolve) => {
+        release = resolve;
+      });
+      const server = createHttpServer(async (request, response) => {
+        for await (const _chunk of request) {
+          /* drain the moderation payload */
+        }
+        entered();
+        await resumed;
+        response.writeHead(200, { "Content-Type": "application/json" });
+        response.end(JSON.stringify({ status: "PASSED", reasonCode: "OK", reasonMessage: "passed", provider: "test" }));
+      });
+      await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+      t.after(async () => {
+        release();
+        server.closeAllConnections();
+        await new Promise((resolve) => server.close(resolve));
+      });
+      const endpoint = "http://127.0.0.1:" + server.address().port;
+      const fixture = await createRetryFixture(t, {
+        SAFETY_PROVIDER: "http",
+        SAFETY_TEXT_ENDPOINT: endpoint,
+        SAFETY_IMAGE_ENDPOINT: endpoint,
+        SAFETY_PROVIDER_TIMEOUT_MS: "10000"
+      });
+      const source = await fixture.seedFailed();
+      const before = await readStore(fixture.storePath);
+      const pending = fixture.retry(source.id, {});
+      let timer;
+      try {
+        await Promise.race([
+          started,
+          new Promise((_, reject) => {
+            timer = setTimeout(() => reject(new Error("moderation did not start")), 3000);
+          })
+        ]);
+        clearTimeout(timer);
+        const write = updateStoreJson(fixture.storePath, (data) => {
+          if (scenario === "rules")
+            data.safetyRules.push({
+              id: randomUUID(),
+              term: source.prompt,
+              action: "BLOCK",
+              status: "ACTIVE",
+              createdAt: new Date().toISOString(),
+              updatedAt: new Date().toISOString()
+            });
+          if (scenario === "balance") data.creditAccounts.find((item) => item.userId === fixture.userId).balance = 0;
+          if (scenario === "input")
+            data.generationTasks.find((item) => item.id === source.id).prompt = "Changed while moderating";
+          if (scenario === "unrelated")
+            data.users.find((item) => item.id === fixture.userId).nickname = "Unrelated write";
+        });
+        await Promise.race([
+          write,
+          new Promise((_, reject) => {
+            timer = setTimeout(() => reject(new Error("moderation retained the store lock")), 2500);
+          })
+        ]);
+      } finally {
+        clearTimeout(timer);
+        release();
+      }
+      const response = await pending;
+      if (scenario === "unrelated") {
+        assert.equal(response.status, 201);
+      } else {
+        assert.equal(response.status, scenario === "balance" ? 402 : 409);
+        assert.equal(
+          response.payload.error.code,
+          scenario === "balance" ? "INSUFFICIENT_CREDITS" : "GENERATION_CHANGED"
+        );
+        const after = await readStore(fixture.storePath);
+        assert.equal(after.generationTasks.length, before.generationTasks.length);
+        assert.equal(after.creditLedgerEntries.length, before.creditLedgerEntries.length);
+      }
+    });
+  }
+});

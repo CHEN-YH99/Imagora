@@ -25,7 +25,7 @@ export function useAdminAccess(router: AdminRouter, onError: (notice: Notice) =>
         };
       }
       if (cachedUser.role !== "ADMIN") {
-        router.replace("/generate");
+        router.replace("/chat");
         return () => {
           active = false;
         };
@@ -43,7 +43,7 @@ export function useAdminAccess(router: AdminRouter, onError: (notice: Notice) =>
           return;
         }
         if (currentUser.role !== "ADMIN") {
-          router.replace("/generate");
+          router.replace("/chat");
           return;
         }
         setAccessState("granted");

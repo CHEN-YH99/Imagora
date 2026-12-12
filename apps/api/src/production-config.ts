@@ -23,7 +23,7 @@ export function validateProductionConfig(options: ProductionConfigOptions): void
   rejectLocalhostProductionValue("WEB_ORIGIN");
   requireProductionValue("DATABASE_URL");
   requireProductionValue("REDIS_URL");
-  requireProductionImageChannels();
+  requireProductionImageChannelEncryptionKey();
   requireProductionValue("OPENAI_TIMEOUT_MS");
   requireProductionValue("OPENAI_MAX_RETRIES");
   requireProductionValue("S3_ENDPOINT");
@@ -69,6 +69,10 @@ export function validateProductionConfig(options: ProductionConfigOptions): void
       "Unsafe production config: at least one alert channel is required (set ALERT_WEBHOOK_URL or ALERT_EMAIL_TO)"
     );
   }
+}
+
+export function validateProductionImageChannels(isProduction: boolean): void {
+  if (isProduction) requireProductionImageChannels();
 }
 
 function requireProductionValue(name: string): string {
@@ -133,7 +137,26 @@ function requireProductionImageChannels(): void {
   }
   if (!channels.length) {
     throw new Error(
-      "Unsafe production config: at least one enabled image channel is required (set OPENAI_API_KEY or IMAGE_CHANNELS)"
+      "Unsafe production config: at least one enabled image channel is required (set OPENAI_API_KEY, IMAGE_CHANNELS, or configure a persistent channel)"
+    );
+  }
+}
+
+function requireProductionImageChannelEncryptionKey(): void {
+  const currentKey = requireProductionValue("IMAGE_CHANNEL_CONFIG_KEY");
+  if (currentKey.length < 32) {
+    throw new Error("Unsafe production config: IMAGE_CHANNEL_CONFIG_KEY must contain at least 32 characters");
+  }
+  const previousKey = process.env.IMAGE_CHANNEL_CONFIG_KEY_PREVIOUS?.trim();
+  if (!previousKey) return;
+  if (previousKey.length < 32) {
+    throw new Error("Unsafe production config: IMAGE_CHANNEL_CONFIG_KEY_PREVIOUS must contain at least 32 characters");
+  }
+  const currentVersion = process.env.IMAGE_CHANNEL_CONFIG_KEY_VERSION?.trim() || "v1";
+  const previousVersion = process.env.IMAGE_CHANNEL_CONFIG_KEY_PREVIOUS_VERSION?.trim() || "v0";
+  if (currentVersion === previousVersion) {
+    throw new Error(
+      "Unsafe production config: IMAGE_CHANNEL_CONFIG_KEY_PREVIOUS_VERSION must differ from current version"
     );
   }
 }

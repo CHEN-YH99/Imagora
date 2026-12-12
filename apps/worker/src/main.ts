@@ -2,33 +2,42 @@ import { randomUUID } from "node:crypto";
 import pino from "pino";
 import sharp from "sharp";
 import {
+  assertSafeImageChannelBaseUrl,
   assertProductionOpenAiGenerationConfig,
   createImageGenerationProvider,
+  OpenAiImageGenerationProvider,
   isProviderError,
   quoteImageGeneration,
   readOpenAiGenerationRuntimeConfig,
   resolveDefaultImageModel,
   resolveDefaultImageProvider,
-  resolveImageChannels
+  resolveImageChannels,
+  setManagedImageChannels
 } from "@imagora/ai-providers";
-import { createStore } from "@imagora/database";
+import {
+  createImageChannelConfigStore,
+  createStore,
+  createGenerationMaintenanceRunner,
+  type StoreScope
+} from "@imagora/database";
 import { startGenerationWorker, type GenerationQueueJob, type GenerationWorkerHandle } from "@imagora/queue";
 import { createSafetyProvider } from "@imagora/safety";
 import { createObjectStorage } from "@imagora/storage";
 import {
   DEFAULT_PENDING_TASK_TIMEOUT_MS,
   DEFAULT_RUNNING_TASK_TIMEOUT_MS,
-  expireCredits,
+  createGenerationProgress,
+  advanceGenerationProgress,
   generationMetadataFromTask,
   maxQuantity,
   refundTaskCredits,
-  runGenerationMaintenance,
   type GeneratedImage,
   type GenerationTask,
   type StoreData
 } from "@imagora/shared";
 import { createWorkerMaintenanceGate } from "./maintenance-runtime.js";
 import { createWorkerShutdownController } from "./shutdown-runtime.js";
+import { createGenerationProgressReporter, type ReportGenerationProgress } from "./generation-progress-runtime.js";
 
 const isProduction = process.env.NODE_ENV === "production";
 
@@ -49,7 +58,32 @@ const logger = pino({
 validateProductionConfig();
 
 const store = createStore();
-const provider = createImageGenerationProvider(undefined, {
+const imageChannelConfigStore = createImageChannelConfigStore();
+setManagedImageChannels(await imageChannelConfigStore.read());
+if (isProduction) requireProductionImageChannels();
+const imageChannelCleanupTimer = setInterval(() => {
+  void imageChannelConfigStore
+    .read()
+    .then(setManagedImageChannels)
+    .catch(() => {
+      // 清理失败时拒绝继续使用旧临时凭据，下一次任务会重新读取存储。
+      setManagedImageChannels([]);
+      logger.warn("temporary image channel cleanup failed");
+    });
+}, 15_000);
+imageChannelCleanupTimer.unref();
+const generationMaintenanceRunner = createGenerationMaintenanceRunner(store);
+const openAiProvider = new OpenAiImageGenerationProvider({
+  async resolveChannels() {
+    const checkedChannels = (await imageChannelConfigStore.read()).map(({ name, baseUrl }) => ({ name, baseUrl }));
+    await Promise.all(checkedChannels.map((channel) => assertSafeImageChannelBaseUrl(channel.baseUrl)));
+    // DNS 检查期间页面可能已经关闭，发出请求前只使用仍存活且地址未变化的线路。
+    const activeChannels = (await imageChannelConfigStore.read()).filter((channel) =>
+      checkedChannels.some((checked) => checked.name === channel.name && checked.baseUrl === channel.baseUrl)
+    );
+    setManagedImageChannels(activeChannels);
+    return resolveImageChannels();
+  },
   onChannelEvent(event) {
     switch (event.type) {
       case "channel_succeeded":
@@ -64,6 +98,7 @@ const provider = createImageGenerationProvider(undefined, {
     }
   }
 });
+const mockProvider = createImageGenerationProvider("mock");
 const storage = createObjectStorage();
 const safety = createSafetyProvider();
 const queueProvider = process.env.QUEUE_PROVIDER ?? "inline";
@@ -74,6 +109,7 @@ let inlineTimer: NodeJS.Timeout | null = null;
 let generationWorker: GenerationWorkerHandle | null = null;
 const shutdownController = createWorkerShutdownController({
   stopAcceptingWork() {
+    clearInterval(imageChannelCleanupTimer);
     if (inlineTimer) {
       clearInterval(inlineTimer);
       inlineTimer = null;
@@ -91,6 +127,8 @@ const shutdownController = createWorkerShutdownController({
     if (activeTick) {
       await activeTick;
     }
+    await openAiProvider.close();
+    await imageChannelConfigStore.close();
   },
   onStarted(signal) {
     logger.info({ signal }, "worker shutdown started");
@@ -114,6 +152,8 @@ type TaskExecutionResult =
   | {
       kind: "succeeded";
       createdImages: GeneratedImage[];
+      deliveredIndexes: number[];
+      imageFailures: ImageDeliveryFailure[];
       providerCostCents: number;
       creditDifference: number;
     }
@@ -131,7 +171,14 @@ type TaskExecutionResult =
       message: string;
     };
 
-logger.info({ queueProvider, provider: provider.name, modelName: provider.modelName }, "worker started");
+logger.info(
+  {
+    queueProvider,
+    provider: resolveDefaultImageProvider(),
+    modelName: resolveDefaultImageModel(resolveDefaultImageProvider())
+  },
+  "worker started"
+);
 
 process.on("SIGINT", () => {
   void shutdownController.shutdown("SIGINT");
@@ -184,24 +231,26 @@ async function processQueuedJob(job: GenerationQueueJob): Promise<void> {
 }
 
 async function claimNextPendingTask(): Promise<ClaimedTask | null> {
-  return claimTask((data) => data.generationTasks.find((item) => item.status === "PENDING"));
+  return claimTask({ nextPending: true });
 }
 
 async function claimTaskById(taskId: string): Promise<ClaimedTask | null> {
-  return claimTask((data) => data.generationTasks.find((item) => item.id === taskId && item.status === "PENDING"));
+  return claimTask({ ids: [taskId] });
 }
 
-async function claimTask(selectTask: (data: StoreData) => GenerationTask | undefined): Promise<ClaimedTask | null> {
-  return store.update((data) => {
-    if (workerMaintenanceGate.shouldRun()) {
-      runWorkerMaintenance(data);
-    }
-    const task = selectTask(data);
+async function claimTask(taskScope: NonNullable<StoreScope["generationTasks"]>): Promise<ClaimedTask | null> {
+  // 候选任务与过期用户分批轮转；维护和领取都不加载完整 Store。
+  if (workerMaintenanceGate.shouldRun()) {
+    await runWorkerMaintenance();
+  }
+  return store.updateScoped({ generationTasks: taskScope, referenceImages: { loadedTasks: true } }, (data) => {
+    const task = data.generationTasks.find((item) => item.status === "PENDING");
     if (!task) {
       return null;
     }
     const now = new Date().toISOString();
     task.status = "RUNNING";
+    task.progress = createGenerationProgress("GENERATING", now);
     task.startedAt = now;
     task.completedAt = null;
     task.failureCode = null;
@@ -218,12 +267,40 @@ async function claimTask(selectTask: (data: StoreData) => GenerationTask | undef
 }
 
 async function processClaimedTask(claimedTask: ClaimedTask): Promise<void> {
-  const outcome = await executeTask(claimedTask);
+  const reporter = createGenerationProgressReporter(store, claimedTask.task, (error) => {
+    logger.warn({ err: error, taskId: claimedTask.task.id }, "generation progress persistence failed");
+  });
+  let outcome: TaskExecutionResult;
+  try {
+    outcome = await executeTask(claimedTask, reporter.report);
+  } finally {
+    await reporter.close();
+  }
   await persistTaskOutcome(claimedTask.task, outcome);
 }
 
-async function executeTask({ task, referenceImageUrl }: ClaimedTask): Promise<TaskExecutionResult> {
+interface ImageDeliveryFailure {
+  index: number;
+  code: string;
+  message: string;
+  safetyStatus?: "BLOCKED" | "REVIEW_REQUIRED";
+  provider?: string;
+}
+
+async function executeTask(
+  { task, referenceImageUrl }: ClaimedTask,
+  reportProgress: ReportGenerationProgress
+): Promise<TaskExecutionResult> {
+  const createdImages: GeneratedImage[] = [];
+  const imageFailures: ImageDeliveryFailure[] = [];
+  const deliveredIndexes = new Set<number>();
+  let reviewedImages = 0;
   try {
+    const providerName = task.modelSnapshot?.model.provider ?? task.modelProvider;
+    if (providerName !== "openai" && providerName !== "mock") {
+      throw new Error(`Unsupported task image provider: ${providerName}`);
+    }
+    const provider = providerName === "openai" ? openAiProvider : mockProvider;
     const result = await provider.generateImage({
       taskId: task.id,
       prompt: task.prompt,
@@ -235,28 +312,74 @@ async function executeTask({ task, referenceImageUrl }: ClaimedTask): Promise<Ta
       quantity: task.quantity,
       quality: task.quality,
       model: task.modelName || undefined,
-      referenceImageUrl
+      modelSnapshot: task.modelSnapshot ?? undefined,
+      referenceImageUrl,
+      onStage: ({ stage, imageIndex }) =>
+        reportProgress({ stage }, { index: imageIndex, step: stage === "GENERATING" ? 1 : 2 }),
+      onProgress: ({ completedImages }) => reportProgress({ generatedImages: completedImages }),
+      async onImage(image) {
+        let createdImage: GeneratedImage | undefined;
+        try {
+          reportProgress({ stage: "REVIEWING" }, { index: image.index, step: 3 });
+          const review = await safety.checkImage({ mimeType: image.mimeType, bytes: image.bytes });
+          if (review.status === "BLOCKED" || review.status === "REVIEW_REQUIRED") {
+            imageFailures.push({
+              index: image.index,
+              code: review.reasonCode,
+              message: review.reasonMessage,
+              safetyStatus: review.status,
+              provider: review.provider
+            });
+            return;
+          }
+          reviewedImages += 1;
+          reportProgress({ reviewedImages });
+          reportProgress({ stage: "SAVING" }, { index: image.index, step: 4 });
+          createdImage = await createImage(task, image.index, image.bytes, image.mimeType);
+          await persistDeliveredImage(task, createdImage);
+          createdImages.push(createdImage);
+          deliveredIndexes.add(image.index);
+          reportProgress({ savedImages: createdImages.length }, { index: image.index, step: 5 });
+        } catch (error) {
+          if (createdImage) await cleanupCreatedImages([createdImage]);
+          imageFailures.push({ index: image.index, ...mapProviderFailure(error) });
+        }
+      }
     });
-    logger.info({ taskId: task.id, providerRequestId: result.providerRequestId }, "provider request completed");
-
-    const blockedOrReviewImage = await firstBlockedOrReviewImage(result.images);
-    if (blockedOrReviewImage) {
-      return {
-        kind: "blocked",
-        imageIndex: blockedOrReviewImage.index,
-        status: blockedOrReviewImage.status,
-        reasonCode: blockedOrReviewImage.reasonCode,
-        reasonMessage: blockedOrReviewImage.reasonMessage,
-        providerName: blockedOrReviewImage.provider
-      };
+    for (const failure of result.failures ?? []) {
+      imageFailures.push({
+        ...failure,
+        ...(failure.code === "PROVIDER_CONTENT_BLOCKED"
+          ? { safetyStatus: "BLOCKED" as const, provider: provider.name }
+          : {})
+      });
     }
+    logger.info(
+      {
+        taskId: task.id,
+        provider: provider.name,
+        providerRequestId: result.providerRequestId,
+        failedImages: imageFailures
+      },
+      "provider request completed"
+    );
 
-    const createdImages = await createImages(task, result.images);
     if (createdImages.length === 0) {
+      const failure = imageFailures.find((item) => item.safetyStatus) ?? imageFailures[0];
+      if (failure?.safetyStatus) {
+        return {
+          kind: "blocked",
+          imageIndex: failure.index,
+          status: failure.safetyStatus,
+          reasonCode: failure.code,
+          reasonMessage: failure.message,
+          providerName: failure.provider ?? provider.name
+        };
+      }
       return {
         kind: "failed",
-        code: "NO_IMAGES_DELIVERED",
-        message: "模型服务未返回可用图片，本次扣除的积分已自动返还。"
+        code: failure?.code ?? "NO_IMAGES_DELIVERED",
+        message: failure?.message ?? "模型服务未返回可用图片，本次扣除的积分已自动返还。"
       };
     }
     const deliveredQuote = quoteImageGeneration({
@@ -264,22 +387,19 @@ async function executeTask({ task, referenceImageUrl }: ClaimedTask): Promise<Ta
       quality: task.quality,
       quantity: createdImages.length,
       aspectRatio: task.aspectRatio,
-      model: task.modelName || undefined
+      model: task.modelName || undefined,
+      modelSnapshot: task.modelSnapshot ?? undefined
     });
-    // 多渠道下各中转站定价不同，优先用 provider 回报的实际渠道成本；
-    // mock 等不回报成本的 provider 仍回落到报价估算。
-    const providerCostCents =
-      result.providerCostCents ??
-      (createdImages.length === result.images.length
-        ? deliveredQuote.providerCostCents
-        : Math.round((deliveredQuote.providerCostCents * createdImages.length) / result.images.length));
     return {
       kind: "succeeded",
       createdImages,
-      providerCostCents,
+      deliveredIndexes: [...deliveredIndexes],
+      imageFailures,
+      providerCostCents: result.providerCostCents ?? deliveredQuote.providerCostCents,
       creditDifference: task.creditCost - deliveredQuote.creditCost
     };
   } catch (error) {
+    await cleanupPublishedImages(createdImages);
     if (isProviderError(error) && error.code === "PROVIDER_CONTENT_BLOCKED") {
       return {
         kind: "blocked",
@@ -291,14 +411,36 @@ async function executeTask({ task, referenceImageUrl }: ClaimedTask): Promise<Ta
       };
     }
     const failure = mapProviderFailure(error);
-    return {
-      kind: "failed",
-      code: failure.code,
-      message: failure.message
-    };
+    return { kind: "failed", code: failure.code, message: failure.message };
   }
 }
 
+async function persistDeliveredImage(taskSnapshot: GenerationTask, image: GeneratedImage): Promise<void> {
+  await store.updateScoped({ generationTasks: { ids: [taskSnapshot.id] }, generatedImages: "append" }, (data) => {
+    const task = data.generationTasks.find((item) => item.id === taskSnapshot.id);
+    if (!task || task.status !== "RUNNING" || task.startedAt !== taskSnapshot.startedAt) {
+      throw new Error("Generation task is no longer running");
+    }
+    data.generatedImages.push(image);
+    // 图片与任务版本一起提交，SSE 的增量读取才能立即发现已交付图片。
+    task.updatedAt = new Date().toISOString();
+  });
+}
+
+async function cleanupPublishedImages(images: GeneratedImage[]): Promise<void> {
+  if (!images.length) return;
+  const ids = new Set(images.map((image) => image.id));
+  await store.updateScoped({ generatedImages: { ids: [...ids] } }, (data) => {
+    const now = new Date().toISOString();
+    for (const image of data.generatedImages) {
+      if (ids.has(image.id)) {
+        image.visibility = "HIDDEN";
+        image.deletedAt = now;
+      }
+    }
+  });
+  await cleanupCreatedImages(images);
+}
 async function persistTaskOutcome(taskSnapshot: GenerationTask, outcome: TaskExecutionResult): Promise<void> {
   const createdImages = outcome.kind === "succeeded" ? outcome.createdImages : [];
   let persistResult: { finalized: boolean; status: GenerationTask["status"] | null } = {
@@ -307,21 +449,63 @@ async function persistTaskOutcome(taskSnapshot: GenerationTask, outcome: TaskExe
   };
 
   try {
-    persistResult = await store.update((data) => {
+    // 只加载本任务、账户、本任务流水与未关闭故障；退款所需的已扣/已退/幂等键都在本任务流水里。
+    const scope = {
+      generationTasks: { ids: [taskSnapshot.id] },
+      creditAccounts: { userIds: [taskSnapshot.userId] },
+      creditLedgerEntries: "loadedTasks",
+      safetyEvents: "append",
+      operationalIncidents: { openTaskIds: [taskSnapshot.id] }
+    } satisfies StoreScope;
+    persistResult = await store.updateScoped(scope, (data) => {
       const task = data.generationTasks.find((item) => item.id === taskSnapshot.id);
-      if (!task || task.status !== "RUNNING") {
+      if (!task || task.status !== "RUNNING" || task.startedAt !== taskSnapshot.startedAt) {
         return { finalized: false as const, status: task?.status ?? null };
       }
 
       if (outcome.kind === "succeeded") {
-        data.generatedImages.push(...outcome.createdImages);
+        for (const failure of outcome.imageFailures) {
+          recordOperationalIncident(
+            data,
+            task,
+            failure.code,
+            `第 ${failure.index + 1} 张图片未交付：${failure.message}`,
+            "warning"
+          );
+          if (failure.safetyStatus) {
+            recordSafetyEvent(
+              data,
+              task,
+              failure.index,
+              failure.safetyStatus,
+              failure.code,
+              failure.message,
+              failure.provider ?? task.modelProvider
+            );
+          }
+        }
         task.providerCostCents = outcome.providerCostCents;
+        if (outcome.createdImages.length < task.quantity) {
+          task.failureCode = "PARTIAL_IMAGE_FAILURE";
+          task.failureMessage = `已交付 ${outcome.createdImages.length} / ${task.quantity} 张图片，未交付部分的积分已自动返还。`;
+        }
         if (outcome.createdImages.length < task.quantity && outcome.creditDifference > 0) {
           refundTaskCredits(data, task, outcome.creditDifference, "未交付图片的积分自动返还");
         }
         task.status = "SUCCEEDED";
         task.completedAt = new Date().toISOString();
         task.updatedAt = task.completedAt;
+        task.progress = advanceGenerationProgress(
+          task.progress ?? createGenerationProgress(),
+          {
+            stage: "COMPLETED",
+            imageSteps: Array.from({ length: task.quantity }, (_, index) =>
+              outcome.deliveredIndexes.includes(index) ? 5 : (task.progress?.imageSteps?.[index] ?? 0)
+            ),
+            savedImages: outcome.createdImages.length
+          },
+          task.completedAt
+        );
         return { finalized: true as const, status: task.status };
       }
 
@@ -344,14 +528,14 @@ async function persistTaskOutcome(taskSnapshot: GenerationTask, outcome: TaskExe
     });
   } catch (error) {
     if (createdImages.length > 0) {
-      await cleanupCreatedImages(createdImages);
+      await cleanupPublishedImages(createdImages);
     }
     throw error;
   }
 
   if (!persistResult.finalized) {
     if (createdImages.length > 0) {
-      await cleanupCreatedImages(createdImages);
+      await cleanupPublishedImages(createdImages);
     }
     logger.warn(
       { taskId: taskSnapshot.id, status: persistResult.status },
@@ -362,44 +546,6 @@ async function persistTaskOutcome(taskSnapshot: GenerationTask, outcome: TaskExe
 
   if (outcome.kind === "succeeded") {
     logger.info({ taskId: taskSnapshot.id, quantity: outcome.createdImages.length }, "task completed");
-  }
-}
-
-async function firstBlockedOrReviewImage(images: Array<{ index: number; bytes: string; mimeType: string }>): Promise<{
-  index: number;
-  status: "BLOCKED" | "REVIEW_REQUIRED";
-  reasonCode: string;
-  reasonMessage: string;
-  provider: string;
-} | null> {
-  for (const image of images) {
-    const safetyResult = await safety.checkImage({ mimeType: image.mimeType, bytes: image.bytes });
-    if (safetyResult.status === "BLOCKED" || safetyResult.status === "REVIEW_REQUIRED") {
-      return {
-        index: image.index,
-        status: safetyResult.status,
-        reasonCode: safetyResult.reasonCode,
-        reasonMessage: safetyResult.reasonMessage,
-        provider: safetyResult.provider
-      };
-    }
-  }
-  return null;
-}
-
-async function createImages(
-  task: GenerationTask,
-  images: Array<{ index: number; bytes: string; mimeType: string }>
-): Promise<GeneratedImage[]> {
-  const createdImages: GeneratedImage[] = [];
-  try {
-    for (const image of images) {
-      createdImages.push(await createImage(task, image.index, image.bytes, image.mimeType));
-    }
-    return createdImages;
-  } catch (error) {
-    await cleanupCreatedImages(createdImages);
-    throw error;
   }
 }
 
@@ -453,6 +599,7 @@ function failTask(
 ): void {
   const now = new Date().toISOString();
   task.status = status;
+  if (task.progress) task.progress = { ...task.progress, savedImages: 0, updatedAt: now };
   task.failureCode = code;
   task.failureMessage = message;
   task.completedAt = now;
@@ -496,9 +643,6 @@ function recordOperationalIncident(
     updatedAt: now,
     resolvedAt: null
   });
-  data.operationalIncidents = data.operationalIncidents
-    .sort((left, right) => right.updatedAt.localeCompare(left.updatedAt))
-    .slice(0, incidentRetentionMax());
 }
 
 function sanitizeOperationalMessage(message: string): string {
@@ -512,9 +656,11 @@ function incidentRetentionMax(): number {
   return Number.isFinite(value) && value > 0 ? Math.floor(value) : 100;
 }
 
-function runWorkerMaintenance(data: StoreData): void {
-  runGenerationMaintenance(data, generationMaintenanceOptions());
-  expireCredits(data);
+async function runWorkerMaintenance(): Promise<void> {
+  await generationMaintenanceRunner.run({
+    ...generationMaintenanceOptions(),
+    incidentRetentionMax: incidentRetentionMax()
+  });
 }
 
 function generationMaintenanceOptions() {
@@ -537,6 +683,13 @@ async function createImage(
 ): Promise<GeneratedImage> {
   const id = randomUUID();
   const now = new Date().toISOString();
+  const metadata = isBase64Mime(mimeType)
+    ? await sharp(Buffer.from(body, "base64")).metadata()
+    : { width: task.width, height: task.height };
+  if (!metadata.width || !metadata.height) throw new Error("图片尺寸无法识别，积分已返还。");
+  if (task.modelSnapshot?.model.resolution === "4k" && Math.max(metadata.width, metadata.height) < 4096) {
+    throw new Error("4K 模型返回的图片未达到 4K 分辨率，积分已返还。");
+  }
   const extension = extensionForMimeType(mimeType);
   const imageKey = `generated/${task.userId}/${task.id}/${id}.${extension}`;
   const stored = await storage.putObject({
@@ -570,8 +723,8 @@ async function createImage(
     thumbnailKey,
     thumbnailUrl,
     publicUrl: stored.publicUrl,
-    width: task.width,
-    height: task.height,
+    width: metadata.width,
+    height: metadata.height,
     fileSize: stored.fileSize,
     mimeType,
     safetyStatus: "PASSED",
@@ -661,7 +814,7 @@ function validateProductionConfig(): void {
 
   requireProductionValue("DATABASE_URL");
   requireProductionValue("REDIS_URL");
-  requireProductionImageChannels();
+  requireProductionImageChannelEncryptionKey();
   requireProductionValue("OPENAI_TIMEOUT_MS");
   requireProductionValue("OPENAI_MAX_RETRIES");
   requireProductionValue("S3_ENDPOINT");
@@ -719,6 +872,25 @@ function requireProductionImageChannels(): void {
   if (!channels.length) {
     throw new Error(
       "Unsafe production config: at least one enabled image channel is required (set OPENAI_API_KEY or IMAGE_CHANNELS)"
+    );
+  }
+}
+
+function requireProductionImageChannelEncryptionKey(): void {
+  const currentKey = requireProductionValue("IMAGE_CHANNEL_CONFIG_KEY");
+  if (currentKey.length < 32) {
+    throw new Error("Unsafe production config: IMAGE_CHANNEL_CONFIG_KEY must contain at least 32 characters");
+  }
+  const previousKey = process.env.IMAGE_CHANNEL_CONFIG_KEY_PREVIOUS?.trim();
+  if (!previousKey) return;
+  if (previousKey.length < 32) {
+    throw new Error("Unsafe production config: IMAGE_CHANNEL_CONFIG_KEY_PREVIOUS must contain at least 32 characters");
+  }
+  const currentVersion = process.env.IMAGE_CHANNEL_CONFIG_KEY_VERSION?.trim() || "v1";
+  const previousVersion = process.env.IMAGE_CHANNEL_CONFIG_KEY_PREVIOUS_VERSION?.trim() || "v0";
+  if (currentVersion === previousVersion) {
+    throw new Error(
+      "Unsafe production config: IMAGE_CHANNEL_CONFIG_KEY_PREVIOUS_VERSION must differ from current version"
     );
   }
 }

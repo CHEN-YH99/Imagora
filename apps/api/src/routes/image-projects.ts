@@ -9,28 +9,24 @@ type ImageProjectView = ImageProject & {
 export function registerImageProjectRoutes(app: ApiRouteApp, context: ApiRouteContext): void {
   const {
     AppError,
-    descUpdated,
     envelope,
     imageProjectCreateSchema,
     imageProjectParamSchema,
     imageProjectPatchSchema,
     mustFindOwnImage,
     randomUUID,
-    requireAuth,
+    requireSession,
     store
   } = context;
 
   app.get("/api/image-projects", async (request) => {
-    const { user, data } = await requireAuth(request);
-    const projects = data.imageProjects
-      .filter((project) => project.userId === user.id && !project.archivedAt)
-      .sort(descUpdated)
-      .map((project) => withProjectStats(data, project));
+    const { user } = await requireSession(request);
+    const projects = await store.readImageProjects(user.id);
     return envelope(request, { projects });
   });
 
   app.post("/api/image-projects", async (request, reply) => {
-    const { user } = await requireAuth(request);
+    const { user } = await requireSession(request);
     const input = imageProjectCreateSchema.parse(request.body);
     const project = await store.update((data) => {
       const now = new Date().toISOString();
@@ -52,7 +48,7 @@ export function registerImageProjectRoutes(app: ApiRouteApp, context: ApiRouteCo
   });
 
   app.patch("/api/image-projects/:projectId", async (request) => {
-    const { user } = await requireAuth(request);
+    const { user } = await requireSession(request);
     const { projectId } = imageProjectParamSchema.parse(request.params);
     const input = imageProjectPatchSchema.parse(request.body);
     const project = await store.update((data) => {
@@ -79,7 +75,7 @@ export function registerImageProjectRoutes(app: ApiRouteApp, context: ApiRouteCo
   });
 
   app.delete("/api/image-projects/:projectId", async (request) => {
-    const { user } = await requireAuth(request);
+    const { user } = await requireSession(request);
     const { projectId } = imageProjectParamSchema.parse(request.params);
     const result = await store.update((data) => {
       const target = mustFindOwnProject(data, user.id, projectId, AppError);

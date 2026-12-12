@@ -1,4 +1,12 @@
-import { aspectRatioDimensions, type AspectRatio, type ModelId, type Quality, type StyleId } from "@imagora/shared";
+import {
+  aspectRatioDimensions,
+  type AspectRatio,
+  type ModelId,
+  type Quality,
+  type StyleId,
+  type ImageGenerationSnapshot,
+  type ImageSize
+} from "@imagora/shared";
 import {
   createChannelHealthStore,
   createResilientChannelHealthStore,
@@ -7,6 +15,7 @@ import {
 import { hasConfiguredImageChannel, resolveImageChannels, type ImageChannelConfig } from "./channels.js";
 import {
   publicImageModel,
+  hasDiscoveredImageModels,
   readImageModelConfigs,
   resolveModelChannels,
   type ProviderModelConfig,
@@ -35,12 +44,23 @@ export {
   type ChannelHealthStoreOptions
 } from "./channel-health.js";
 export {
+  assertSafeImageChannelBaseUrl,
   hasConfiguredImageChannel,
   parseImageChannels,
   resolveAllImageChannels,
   resolveImageChannels,
+  setManagedImageChannels,
+  withManagedImageChannelScope,
   type ImageChannelConfig
 } from "./channels.js";
+
+export {
+  ImageModelDiscovery,
+  parseImageModelDirectory,
+  buildDiscoveredImageModels,
+  type ImageModelDiscoveryStatus
+} from "./model-discovery.js";
+export { publishImageModelConfigs } from "./models.js";
 
 export const DEFAULT_OPENAI_MODEL = "gpt-image-2" as const;
 export const MOCK_MODEL = "mock" as const;
@@ -56,7 +76,7 @@ const MAX_OPENAI_REMOTE_IMAGE_BYTES = 20 * 1024 * 1024;
 
 type SupportedImageModel = ModelId;
 type SupportedProviderName = "mock" | "openai";
-type OpenAiImageSize = "1024x1024" | "1024x1536" | "1536x1024";
+type OpenAiImageSize = `${number}x${number}`;
 type OpenAiImageQuality = "low" | "medium" | "high";
 
 export interface GenerateImageInput {
@@ -70,7 +90,14 @@ export interface GenerateImageInput {
   quantity: number;
   quality: Quality;
   model?: ModelId;
+  modelSnapshot?: ImageGenerationSnapshot;
   referenceImageUrl?: string | null;
+  /** 进度回调仅作通知，不等待异步完成；回调自行记录持久化错误。 */
+  onStage?: (event: { stage: "GENERATING" | "RECEIVING"; imageIndex: number }) => void | Promise<void>;
+  /** 仅在收到完整图片数据后上报，重试和等待不增加完成数；同样不等待回调完成。 */
+  onProgress?: (progress: { completedImages: number; totalImages: number }) => void | Promise<void>;
+  /** 每张完整图片收到后立即交付；等待该张处理完成，不阻塞其他图片请求。 */
+  onImage?: (image: ProviderImage) => void | Promise<void>;
 }
 
 export interface ProviderImage {
@@ -91,11 +118,14 @@ export interface GenerateImageResult {
   providerCostCents?: number;
   /** 本次每张图实际命中的渠道名，按图片顺序 */
   channels?: string[];
+  /** 部分请求失败时保留成功图片，供调用方按实际交付数量结算。 */
+  failures?: Array<{ index: number; code: ProviderErrorCode; message: string }>;
   raw?: unknown;
 }
 
 export interface OpenAiImageGenerationProviderOptions {
   channels?: ImageChannelConfig[];
+  resolveChannels?: () => Promise<ImageChannelConfig[]> | ImageChannelConfig[];
   healthStore?: ChannelHealthStore;
   /**
    * 超时是否参与渠道切换。默认 false：超时后上游可能仍在出图，
@@ -250,6 +280,7 @@ export interface QuoteImageGenerationInput {
   quantity: number;
   aspectRatio: AspectRatio;
   model?: ModelId;
+  modelSnapshot?: ImageGenerationSnapshot;
   provider?: string;
 }
 
@@ -335,15 +366,25 @@ export class MockImageGenerationProvider implements ImageGenerationProvider {
       });
     }
 
-    return {
-      providerRequestId: `mock_${input.taskId}`,
-      images: Array.from({ length: input.quantity }, (_, index) => ({
+    const images: ProviderImage[] = [];
+    for (let index = 0; index < input.quantity; index += 1) {
+      notifyGenerationProgress(() => input.onStage?.({ stage: "GENERATING", imageIndex: index }));
+      notifyGenerationProgress(() => input.onStage?.({ stage: "RECEIVING", imageIndex: index }));
+      images.push({
         bytes: createSvg(input, index),
         mimeType: "image/svg+xml",
         width: input.width,
         height: input.height,
         index
-      })),
+      });
+      notifyGenerationProgress(() =>
+        input.onProgress?.({ completedImages: images.length, totalImages: input.quantity })
+      );
+      await input.onImage?.(images[images.length - 1]);
+    }
+    return {
+      providerRequestId: `mock_${input.taskId}`,
+      images,
       raw: { provider: this.name, model: this.modelName }
     };
   }
@@ -351,8 +392,9 @@ export class MockImageGenerationProvider implements ImageGenerationProvider {
 
 export class OpenAiImageGenerationProvider implements ImageGenerationProvider {
   readonly name = "openai";
-  readonly modelName = resolveDefaultImageModel(this.name);
+  readonly modelName: ModelId;
   private readonly channels: ImageChannelConfig[];
+  private readonly resolveChannels?: OpenAiImageGenerationProviderOptions["resolveChannels"];
   private readonly healthStore: ChannelHealthStore;
   private readonly failoverOnTimeout: boolean;
   private readonly onChannelEvent?: (event: ImageChannelEvent) => void;
@@ -362,8 +404,11 @@ export class OpenAiImageGenerationProvider implements ImageGenerationProvider {
   private readonly initialBackoffMs = this.runtimeConfig.initialBackoffMs;
 
   constructor(options: OpenAiImageGenerationProviderOptions = {}) {
-    this.channels = options.channels ?? resolveImageChannels();
-    if (!this.channels.length) {
+    this.resolveChannels = options.resolveChannels;
+    // 动态线路凭据仅在当前请求中使用，不能缓存到长生命周期的 provider 实例。
+    this.channels = this.resolveChannels ? [] : (options.channels ?? resolveImageChannels());
+    this.modelName = this.resolveChannels ? DEFAULT_OPENAI_MODEL_ID : resolveDefaultImageModel(this.name);
+    if (!this.resolveChannels && !this.channels.length) {
       throw new Error("OPENAI_API_KEY is required (or configure IMAGE_CHANNELS with at least one enabled channel)");
     }
     this.failoverOnTimeout = options.failoverOnTimeout ?? envBool("IMAGE_CHANNEL_FAILOVER_ON_TIMEOUT", false);
@@ -380,8 +425,10 @@ export class OpenAiImageGenerationProvider implements ImageGenerationProvider {
   }
 
   async generateImage(input: GenerateImageInput): Promise<GenerateImageResult> {
-    const model = resolveProviderModel(input.model, this.name);
-    const modelConfig = getImageModelConfig(model);
+    const modelConfig = input.modelSnapshot
+      ? modelFromSnapshot(input.modelSnapshot, input.model)
+      : getImageModelConfig(resolveProviderModel(input.model, this.name));
+    const model = modelConfig.modelId;
     validateImageModelOptions(modelConfig, input);
     if (modelConfig.provider !== this.name) {
       throw new ProviderError("PROVIDER_BAD_RESPONSE", `OpenAI provider does not support model "${model}"`, {
@@ -400,44 +447,66 @@ export class OpenAiImageGenerationProvider implements ImageGenerationProvider {
       );
     }
 
-    const size = openAiSize(input.width, input.height);
+    const size = imageRequestSize(modelConfig, input.aspectRatio);
     const quality = openAiQuality(input.quality);
     const images: ProviderImage[] = [];
     const requestIds = new Set<string>();
     const usedChannels: string[] = [];
     let providerCostCents = 0;
+    let completedImages = 0;
 
-    // 按张切换而非按任务重跑：第 N 张失败时前面的图已在旧渠道出图并计费，
-    // 整任务换渠道重跑等于重复付费。
-    for (let index = 0; index < input.quantity; index += 1) {
-      const attempt = await this.generateSingleImage(input, index, modelConfig, size, quality);
-      if (attempt.requestId) {
-        requestIds.add(attempt.requestId);
-      }
-      usedChannels.push(attempt.channel.name);
-      providerCostCents += channelCostCentsPerImage(attempt.channel, modelConfig, input.quality, size);
-      images.push({
-        bytes: attempt.image.bytes,
-        mimeType: attempt.image.mimeType,
-        width: input.width,
-        height: input.height,
-        index
-      });
-    }
+    // 每张独立并发请求与渠道重试，成功图片立即交付；数量由模型上限约束。
+    const outcomes = await Promise.allSettled(
+      Array.from({ length: input.quantity }, async (_, index) => {
+        const attempt = await this.generateSingleImage(input, index, modelConfig, size, quality);
+        if (attempt.requestId) {
+          requestIds.add(attempt.requestId);
+        }
+        usedChannels[index] = attempt.channel.name;
+        providerCostCents += channelCostCentsPerImage(
+          attempt.channel,
+          modelConfig,
+          input.quality,
+          openAiSize(input.width, input.height)
+        );
+        const image: ProviderImage = {
+          bytes: attempt.image.bytes,
+          mimeType: attempt.image.mimeType,
+          width: input.width,
+          height: input.height,
+          index
+        };
+        completedImages += 1;
+        notifyGenerationProgress(() => input.onProgress?.({ completedImages, totalImages: input.quantity }));
+        await input.onImage?.(image);
+        images.push(image);
+      })
+    );
+
+    const failures = outcomes.flatMap((outcome, index) => {
+      if (outcome.status === "fulfilled") return [];
+      const error = normalizeProviderError(outcome.reason, this.name);
+      return [{ index, code: error.code, message: error.message }];
+    });
 
     if (!images.length) {
+      const failure = outcomes.find((outcome) => outcome.status === "rejected");
+      if (failure?.status === "rejected") throw failure.reason;
       throw new ProviderError("PROVIDER_EMPTY_RESULT", "OpenAI 未返回任何图片。", {
         retryable: false,
         provider: this.name
       });
     }
 
+    images.sort((a, b) => a.index - b.index);
+
     return {
       providerRequestId: requestIds.size === 1 ? [...requestIds][0] : `openai_${input.taskId}`,
       images,
       // 命中哪个渠道就按哪个渠道记账，避免多渠道定价不同导致毛利报表失真
       providerCostCents: Math.round(providerCostCents),
-      channels: usedChannels,
+      channels: images.map((image) => usedChannels[image.index]),
+      ...(failures.length ? { failures } : {}),
       raw: {
         provider: this.name,
         model,
@@ -451,10 +520,11 @@ export class OpenAiImageGenerationProvider implements ImageGenerationProvider {
 
   /** 运维查看渠道池与熔断状态 */
   async channelHealth(): Promise<ImageChannelHealthReport> {
-    const states = await this.healthStore.snapshot(this.channels.map((channel) => channel.name));
+    const channels = this.resolveChannels ? await this.resolveChannels() : this.channels;
+    const states = await this.healthStore.snapshot(channels.map((channel) => channel.name));
     return {
       provider: this.healthStore.provider,
-      channels: this.channels.map((channel, index) => ({
+      channels: channels.map((channel, index) => ({
         name: channel.name,
         baseUrl: channel.baseUrl,
         priority: channel.priority,
@@ -475,7 +545,9 @@ export class OpenAiImageGenerationProvider implements ImageGenerationProvider {
     size: OpenAiImageSize,
     quality: OpenAiImageQuality
   ): Promise<ChannelAttemptOutcome> {
-    const candidates = await this.orderCandidateChannels(modelConfig);
+    const candidates = (await this.orderCandidateChannels(modelConfig, input.modelSnapshot)).filter((channel) =>
+      (channel.aspectRatios ?? modelConfig.aspectRatios).includes(input.aspectRatio)
+    );
     if (!candidates.length) {
       throw new ProviderError("PROVIDER_FAILED", "所选模型暂无可用的生图通道，请联系管理员。", {
         retryable: false,
@@ -488,7 +560,7 @@ export class OpenAiImageGenerationProvider implements ImageGenerationProvider {
       const channel = candidates[position];
       const hasRemainingChannel = position < candidates.length - 1;
       try {
-        const outcome = await this.requestChannelImage(channel, input, modelConfig, size, quality);
+        const outcome = await this.requestChannelImage(channel, input, modelConfig, size, quality, imageIndex);
         await this.healthStore.recordSuccess(channel.name);
         this.onChannelEvent?.({
           type: "channel_succeeded",
@@ -541,10 +613,22 @@ export class OpenAiImageGenerationProvider implements ImageGenerationProvider {
    * 健康渠道优先，冷却中的渠道降级到队尾而不是直接剔除：
    * 全部渠道都在冷却时仍要尝试出图，熔断不能变成全站停摆。
    */
-  private async orderCandidateChannels(modelConfig: ProviderModelConfig): Promise<ImageChannelConfig[]> {
+  private async orderCandidateChannels(
+    modelConfig: ProviderModelConfig,
+    snapshot?: ImageGenerationSnapshot
+  ): Promise<ImageChannelConfig[]> {
+    const channels = this.resolveChannels ? await this.resolveChannels() : this.channels;
     const healthy: ImageChannelConfig[] = [];
     const cooling: ImageChannelConfig[] = [];
-    for (const channel of resolveModelChannels(modelConfig, this.channels)) {
+    const candidates = snapshot
+      ? snapshot.channels.flatMap((saved) => {
+          const current = channels.find(
+            (channel) => channel.name === saved.name && channel.baseUrl === saved.baseUrl && channel.enabled
+          );
+          return current ? [{ ...current, ...saved }] : [];
+        })
+      : resolveModelChannels(modelConfig, channels);
+    for (const channel of candidates) {
       if (await this.healthStore.isTripped(channel.name)) {
         cooling.push(channel);
       } else {
@@ -559,7 +643,8 @@ export class OpenAiImageGenerationProvider implements ImageGenerationProvider {
     input: GenerateImageInput,
     modelConfig: ProviderModelConfig,
     size: OpenAiImageSize,
-    quality: OpenAiImageQuality
+    quality: OpenAiImageQuality,
+    imageIndex: number
   ): Promise<ChannelAttemptOutcome> {
     const payload = await this.requestGeneration(
       channel,
@@ -571,7 +656,8 @@ export class OpenAiImageGenerationProvider implements ImageGenerationProvider {
         ...(modelConfig.apiFormat === "grok-image" ? { aspect_ratio: input.aspectRatio } : { size }),
         ...(modelConfig.apiFormat === "gpt-image" ? { quality, output_format: "png" } : {})
       },
-      1
+      1,
+      (stage) => input.onStage?.({ stage, imageIndex })
     );
     const image = await extractOpenAiImage(payload.data[0], payload, {
       timeoutMs: Math.min(this.resolveRequestTimeoutMs(1), DEFAULT_OPENAI_REMOTE_IMAGE_TIMEOUT_MS),
@@ -594,12 +680,13 @@ export class OpenAiImageGenerationProvider implements ImageGenerationProvider {
   private async requestGeneration(
     channel: ImageChannelConfig,
     body: OpenAiGenerationRequestBody,
-    quantity: number
+    quantity: number,
+    onStage?: (stage: "GENERATING" | "RECEIVING") => void | Promise<void>
   ): Promise<NormalizedOpenAiImageResponse> {
     let attempt = 0;
     while (true) {
       try {
-        return await this.performRequest(channel, body, quantity);
+        return await this.performRequest(channel, body, quantity, onStage);
       } catch (error) {
         const providerError = normalizeProviderError(error, this.name);
         if (!shouldRetryOpenAiRequest(providerError) || attempt >= this.maxRetries) {
@@ -614,25 +701,38 @@ export class OpenAiImageGenerationProvider implements ImageGenerationProvider {
   private async performRequest(
     channel: ImageChannelConfig,
     body: OpenAiGenerationRequestBody,
-    quantity: number
+    quantity: number,
+    onStage?: (stage: "GENERATING" | "RECEIVING") => void | Promise<void>
   ): Promise<NormalizedOpenAiImageResponse> {
+    // 每张图片以及重试真正发出前检查租约，关闭页面不取消已发送请求，但禁止后续新请求。
+    const activeChannel = this.resolveChannels
+      ? (await this.resolveChannels()).find(
+          (current) => current.name === channel.name && current.baseUrl === channel.baseUrl && current.enabled
+        )
+      : channel;
+    if (!activeChannel) {
+      throw new ProviderError("PROVIDER_FAILED", "所选 API 线路已失效，请重新连接后重试。", {
+        retryable: false,
+        provider: this.name
+      });
+    }
+    notifyGenerationProgress(() => onStage?.("GENERATING"));
+    const signal = AbortSignal.timeout(this.resolveRequestTimeoutMs(quantity));
     let response: Response;
     try {
-      response = await fetch(`${channel.baseUrl}/images/generations`, {
+      response = await fetch(`${activeChannel.baseUrl}/images/generations`, {
         method: "POST",
-        signal: AbortSignal.timeout(this.resolveRequestTimeoutMs(quantity)),
+        signal,
+        redirect: "error",
         headers: {
-          Authorization: `Bearer ${channel.apiKey}`,
+          Authorization: `Bearer ${activeChannel.apiKey}`,
           "Content-Type": "application/json"
         },
         body: JSON.stringify(body)
       });
     } catch (error) {
-      if (isAbortError(error)) {
-        throw new ProviderError("PROVIDER_TIMEOUT", "OpenAI 图片生成超时，请稍后重试。", {
-          retryable: true,
-          provider: this.name
-        });
+      if (signal.aborted || isAbortError(error)) {
+        throw openAiTimeoutError(error);
       }
       throw new ProviderError("PROVIDER_FAILED", "连接 OpenAI 失败，请稍后重试。", {
         retryable: true,
@@ -641,7 +741,28 @@ export class OpenAiImageGenerationProvider implements ImageGenerationProvider {
       });
     }
 
-    const payload = (await response.json().catch(() => ({}))) as OpenAiImageResponse;
+    // 先启动正文读取。进度持久化不能占用图片接收的剩余超时预算。
+    const payloadPromise = response.json();
+    if (response.ok) notifyGenerationProgress(() => onStage?.("RECEIVING"));
+    let payload: OpenAiImageResponse;
+    try {
+      const parsed: unknown = await payloadPromise;
+      payload = isRecord(parsed) ? parsed : {};
+    } catch (error) {
+      if (signal.aborted || isAbortError(error)) {
+        throw openAiTimeoutError(error);
+      }
+      if (!(error instanceof SyntaxError)) {
+        throw new ProviderError("PROVIDER_BAD_RESPONSE", "OpenAI 响应正文读取失败，请稍后重试。", {
+          retryable: false,
+          provider: this.name,
+          statusCode: response.status,
+          details: error
+        });
+      }
+      // 非 JSON 响应仍按 HTTP 状态映射；成功状态下则报告格式异常。
+      payload = {};
+    }
     if (!response.ok) {
       throw mapOpenAiError(response.status, payload, this.name);
     }
@@ -679,7 +800,7 @@ function channelCostCentsPerImage(
   channel: ImageChannelConfig,
   modelConfig: ProviderModelConfig,
   quality: Quality,
-  size: OpenAiImageSize
+  size: ImageSize
 ): number {
   const baseCost = channel.costCentsPerImage ?? modelConfig.costCentsPerImage;
   return baseCost * modelConfig.qualityMultiplier[quality] * modelConfig.sizeMultiplier[size];
@@ -716,6 +837,24 @@ export function assertProductionOpenAiGenerationConfig(): void {
 export function resolveDefaultImageModel(providerName = resolveDefaultImageProvider()): SupportedImageModel {
   const provider = normalizeProviderName(providerName);
   const configuredModel = process.env.IMAGE_MODEL_DEFAULT?.trim();
+  if (
+    configuredModel &&
+    hasDiscoveredImageModels() &&
+    !readImageModelConfigs().some(
+      (model) =>
+        model.enabled &&
+        model.provider === provider &&
+        model.modelId === (modelAliases[configuredModel] ?? configuredModel)
+    )
+  ) {
+    return (
+      readImageModelConfigs().find(
+        (model) => model.provider === provider && model.enabled && model.modelId === DEFAULT_OPENAI_MODEL_ID
+      )?.modelId ??
+      readImageModelConfigs().find((model) => model.provider === provider && model.enabled)?.modelId ??
+      DEFAULT_OPENAI_MODEL_ID
+    );
+  }
   if (configuredModel) {
     const resolvedModel = normalizeModelId(configuredModel);
     const config = getImageModelConfig(resolvedModel);
@@ -734,7 +873,14 @@ export function resolveDefaultImageModel(providerName = resolveDefaultImageProvi
 
 export function getImageModelConfig(modelId: ModelId): ProviderModelConfig {
   const normalized = normalizeModelId(modelId);
-  return readImageModelConfigs().find((model) => model.modelId === normalized)!;
+  const config = readImageModelConfigs().find((model) => model.modelId === normalized);
+  if (!config) {
+    throw new ProviderError("PROVIDER_BAD_RESPONSE", `Unsupported image model "${normalized}".`, {
+      retryable: false,
+      provider: "openai"
+    });
+  }
+  return config;
 }
 
 export function createImageGenerationProvider(
@@ -786,8 +932,8 @@ export function resolveProviderModel(
   const provider = normalizeProviderName(providerName);
   const requestedModel = inputModel ? normalizeModelId(inputModel) : resolveDefaultImageModel(provider);
 
-  const config = getImageModelConfig(requestedModel);
-  if (!config.enabled || config.provider !== provider) {
+  const config = readImageModelConfigs().find((model) => model.modelId === requestedModel);
+  if (!config || !config.enabled || config.provider !== provider) {
     throw new ProviderError(
       "PROVIDER_BAD_RESPONSE",
       `Provider "${provider}" does not support model "${requestedModel}".`,
@@ -809,9 +955,13 @@ export function resolveProviderModel(
 }
 
 export function quoteImageGeneration(input: QuoteImageGenerationInput): ImageGenerationQuote {
-  const provider = normalizeProviderName(input.provider ?? resolveDefaultImageProvider());
-  const model = resolveProviderModel(input.model, provider);
-  const config = getImageModelConfig(model);
+  const provider = normalizeProviderName(
+    input.modelSnapshot?.model.provider ?? input.provider ?? resolveDefaultImageProvider()
+  );
+  const config = input.modelSnapshot
+    ? modelFromSnapshot(input.modelSnapshot, input.model)
+    : getImageModelConfig(resolveProviderModel(input.model, provider));
+  const model = config.modelId;
   validateImageModelOptions(config, input);
   const dimension = aspectRatioDimensions[input.aspectRatio];
   const size = openAiSize(dimension.width, dimension.height);
@@ -821,7 +971,7 @@ export function quoteImageGeneration(input: QuoteImageGenerationInput): ImageGen
   // 供应商成本随质量/尺寸缩放，与计费口径一致，便于后续毛利核算
   const providerCostPerImage =
     config.costCentsPerImage * config.qualityMultiplier[input.quality] * config.sizeMultiplier[size];
-  const creditCost = Math.ceil(modelUnitCost * input.quantity);
+  const creditCost = Math.ceil(modelUnitCost * input.quantity) * (config.creditMultiplier ?? 1);
   const providerCostCents = Math.round(providerCostPerImage * input.quantity);
   if (!Number.isSafeInteger(creditCost) || creditCost < 1 || !Number.isSafeInteger(providerCostCents)) {
     throw new ProviderError("PROVIDER_BAD_RESPONSE", "所选模型的计费配置无效，请联系管理员。", {
@@ -834,9 +984,8 @@ export function quoteImageGeneration(input: QuoteImageGenerationInput): ImageGen
     model,
     creditCost,
     providerCostCents,
-    width: dimension.width,
-    height: dimension.height,
-    size,
+    ...imageDimensions(config, input.aspectRatio),
+    size: imageRequestSize(config, input.aspectRatio),
     quality
   };
 }
@@ -893,13 +1042,30 @@ function validateImageModelOptions(
   input: Pick<GenerateImageInput, "quality" | "aspectRatio" | "quantity">
 ): void {
   let message: string | undefined;
-  if (!model.qualities.includes(input.quality)) message = "所选模型不支持当前画质，请重新选择。";
+  if (!model.aspectRatios.length) message = "该型号的可用画面比例尚未确认，请选择其他模型。";
+  else if (!model.qualities.includes(input.quality)) message = "所选模型不支持当前画质，请重新选择。";
   else if (!model.aspectRatios.includes(input.aspectRatio)) message = "所选模型不支持当前画面比例，请重新选择。";
   else if (!Number.isInteger(input.quantity) || input.quantity < 1 || input.quantity > model.maxQuantity) {
     message = `所选模型每次最多生成 ${model.maxQuantity} 张图片。`;
   }
   if (message)
     throw new ProviderError("PROVIDER_BAD_RESPONSE", message, { retryable: false, provider: model.provider });
+}
+
+function notifyGenerationProgress(callback: () => void | Promise<void>): void {
+  try {
+    void Promise.resolve(callback()).catch(() => undefined);
+  } catch {
+    // 通知失败不能丢弃已生成图片，也不能触发重试或渠道切换。
+  }
+}
+
+function openAiTimeoutError(error: unknown): ProviderError {
+  return new ProviderError("PROVIDER_TIMEOUT", "OpenAI 图片生成超时，请稍后重试。", {
+    retryable: true,
+    provider: "openai",
+    details: error
+  });
 }
 
 function normalizeProviderError(error: unknown, provider: SupportedProviderName): ProviderError {
@@ -1377,14 +1543,14 @@ function formatOpenAiAuthFailureMessage(message: string): string {
 function buildPrompt(input: GenerateImageInput): string {
   const parts = [
     input.prompt,
-    `Style: ${input.style.replace(/_/g, " ")}`,
+    input.style !== "none" ? `Style: ${input.style.replace(/_/g, " ")}` : null,
     `Aspect ratio: ${input.aspectRatio}`,
     input.negativePrompt ? `Avoid: ${input.negativePrompt}` : null
   ];
   return parts.filter(Boolean).join("\n");
 }
 
-function openAiSize(width: number, height: number): OpenAiImageSize {
+function openAiSize(width: number, height: number): ImageSize {
   if (width === height) {
     return "1024x1024";
   }
@@ -1453,6 +1619,8 @@ function createSvg(input: GenerateImageInput, index: number): string {
 
 function styleTitle(style: StyleId): string {
   switch (style) {
+    case "none":
+      return "自由创作";
     case "realistic":
       return "写实视觉";
     case "illustration":
@@ -1468,6 +1636,8 @@ function styleTitle(style: StyleId): string {
 
 function stylePalette(style: StyleId): [string, string, string] {
   switch (style) {
+    case "none":
+      return ["#101116", "#58f0b6", "#f8fbff"];
     case "realistic":
       return ["#101116", "#ff6b35", "#25d8ff"];
     case "illustration":
@@ -1488,4 +1658,62 @@ function escapeXml(value: string): string {
     .replaceAll(">", "&gt;")
     .replaceAll('"', "&quot;")
     .replaceAll("'", "&apos;");
+}
+
+export function createImageGenerationSnapshot(modelId?: ModelId): ImageGenerationSnapshot {
+  const model = getImageModelConfig(resolveProviderModel(modelId));
+  return {
+    version: 1,
+    model: structuredClone(model),
+    channels: resolveModelChannels(model, resolveImageChannels()).map(
+      ({ name, baseUrl, priority, upstreamModel, costCentsPerImage, aspectRatios }) => ({
+        name,
+        baseUrl,
+        priority,
+        upstreamModel,
+        costCentsPerImage,
+        aspectRatios
+      })
+    )
+  };
+}
+
+function modelFromSnapshot(snapshot: ImageGenerationSnapshot, requestedModel?: ModelId): ProviderModelConfig {
+  if (snapshot.version !== 1 || (requestedModel && requestedModel !== snapshot.model.modelId)) {
+    throw new Error("任务模型快照与所选模型不一致");
+  }
+  return snapshot.model;
+}
+
+const GPT_IMAGE_4K_MAX_EDGE = 4096;
+const GPT_IMAGE_ALIGNMENT = 16;
+
+function imageDimensions(config: ProviderModelConfig, ratio: AspectRatio): { width: number; height: number } {
+  if (config.resolution !== "4k") return aspectRatioDimensions[ratio];
+
+  const [ratioWidth, ratioHeight] = ratio.split(":").map(Number);
+  const edgeScale = GPT_IMAGE_4K_MAX_EDGE / Math.max(ratioWidth, ratioHeight);
+  const alignDown = (value: number) => Math.floor(value / GPT_IMAGE_ALIGNMENT) * GPT_IMAGE_ALIGNMENT;
+  const dimensions = {
+    width: alignDown(ratioWidth * edgeScale),
+    height: alignDown(ratioHeight * edgeScale)
+  };
+
+  // 第三方 GPT Image 4K 网关按比例使用长边 4096；宽高对齐到 16 像素，避免把 4K 错误限制成只有方形。
+  if (
+    dimensions.width < GPT_IMAGE_ALIGNMENT ||
+    dimensions.height < GPT_IMAGE_ALIGNMENT ||
+    Math.max(dimensions.width, dimensions.height) > GPT_IMAGE_4K_MAX_EDGE
+  ) {
+    throw new ProviderError("PROVIDER_BAD_RESPONSE", `4K 比例 ${ratio} 无法映射到供应商支持的尺寸。`, {
+      retryable: false,
+      provider: config.provider
+    });
+  }
+
+  return dimensions;
+}
+function imageRequestSize(config: ProviderModelConfig, ratio: AspectRatio): OpenAiImageSize {
+  const dimensions = imageDimensions(config, ratio);
+  return `${dimensions.width}x${dimensions.height}`;
 }

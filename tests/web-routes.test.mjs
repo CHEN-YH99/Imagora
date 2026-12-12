@@ -40,10 +40,46 @@ async function readAdminSource() {
   return (await Promise.all(files.map((file) => readFile(join(root, file), "utf8")))).join("\n");
 }
 
+async function readHomeSource() {
+  const files = [
+    "apps/web/app/page.tsx",
+    "apps/web/app/home/HomeExperience.tsx",
+    "apps/web/app/home/HomeGenerator.tsx",
+    "apps/web/app/home/HomePromptInput.tsx",
+    "apps/web/app/home/HomeModelControls.tsx"
+  ];
+  const sources = await Promise.all(files.map((file) => readFile(join(root, file), "utf8")));
+  const [page, experience, generator] = sources;
+  assert.doesNotMatch(page, /["']use client["']/);
+  assert.match(page, /<HomeExperience\b/);
+  assert.match(experience, /<HomeGenerator\b/);
+  assert.match(generator, /<HomePromptInput\b/);
+  assert.match(generator, /<HomeModelControls\b/);
+  return sources.join("\n");
+}
+
+async function readGenerateSource() {
+  const files = [
+    "apps/web/app/chat/ChatWorkspace.tsx",
+    "apps/web/app/chat/ChatComposer.tsx",
+    "apps/web/app/chat/GenerationTurn.tsx",
+    "apps/web/app/chat/useChatComposer.ts",
+    "apps/web/app/chat/useChatSession.ts",
+    "apps/web/app/generate/components/GenerationProgress.tsx"
+  ];
+  const sources = await Promise.all(files.map((file) => readFile(join(root, file), "utf8")));
+  const [page, form, results] = sources;
+  assert.match(page, /<ChatComposer\b/);
+  assert.match(page, /<GenerationTurn\b/);
+  assert.match(form, /aria-label="模型"/);
+  assert.match(results, /<GenerationProcessingPlaceholder\b/);
+  return sources.join("\n");
+}
+
 test("web exposes image detail workflow from history and favorites", async () => {
   const detailPage = await readFile(join(root, "apps/web/app/images/[imageId]/page.tsx"), "utf8");
-  const historyPage = await readFile(join(root, "apps/web/app/history/page.tsx"), "utf8");
-  const favoritesPage = await readFile(join(root, "apps/web/app/favorites/page.tsx"), "utf8");
+  const historyPage = await readFile(join(root, "apps/web/app/history/HistoryLibrary.tsx"), "utf8");
+  const favoriteDetails = await readFile(join(root, "apps/web/app/favorites/FavoriteDetails.tsx"), "utf8");
 
   assert.match(detailPage, /\/api\/images\/\$\{imageId\}/);
   assert.match(detailPage, /\/api\/generation\/tasks\/\$\{(?:image|imageResult\.image)\.taskId\}/);
@@ -52,7 +88,7 @@ test("web exposes image detail workflow from history and favorites", async () =>
   assert.match(detailPage, /再次生成/);
   assert.match(detailPage, /删除图片/);
   assert.match(historyPage, /href=\{`\/images\/\$\{image\.id\}`\}/);
-  assert.match(favoritesPage, /href=\{`\/images\/\$\{image\.id\}`\}/);
+  assert.match(favoriteDetails, /href=\{`\/images\/\$\{image\.id\}`\}/);
 });
 
 test("web auth pages validate inputs and registration does not ask for nickname", async () => {
@@ -172,7 +208,8 @@ test("web falls back to login globally when a protected request returns 401", as
   assert.match(appFrame, /SESSION_EXPIRED_EVENT/);
   assert.match(appFrame, /addEventListener\(SESSION_EXPIRED_EVENT/);
   assert.match(appFrame, /router\.replace\(`\/login/);
-  assert.match(appFrame, /next=\$\{encodeURIComponent\(pathname\)\}/);
+  assert.match(appFrame, /returnPath = window\.location\.pathname \+ window\.location\.search/);
+  assert.match(appFrame, /next=\$\{encodeURIComponent\(returnPath\)\}/);
   // 登录页读取 next 并防开放重定向后回跳
   assert.match(loginPage, /safeNextPath\(searchParams\.get\("next"\)\)/);
   assert.match(loginPage, /startsWith\("\/\/"\)/);
@@ -185,9 +222,9 @@ test("web core pages expose recoverable empty states and confirm destructive act
   const appFrame = await readFile(join(root, "apps/web/components/AppFrame.tsx"), "utf8");
   const detailPage = await readFile(join(root, "apps/web/app/images/[imageId]/page.tsx"), "utf8");
   const favoritesPage = await readFile(join(root, "apps/web/app/favorites/page.tsx"), "utf8");
-  const generatePage = await readFile(join(root, "apps/web/app/generate/page.tsx"), "utf8");
-  const homePage = await readFile(join(root, "apps/web/app/page.tsx"), "utf8");
-  const historyPage = await readFile(join(root, "apps/web/app/history/page.tsx"), "utf8");
+  const generatePage = await readGenerateSource();
+  const homePage = await readHomeSource();
+  const historyPage = await readFile(join(root, "apps/web/app/history/HistoryLibrary.tsx"), "utf8");
   const ordersPage = await readFile(join(root, "apps/web/app/orders/page.tsx"), "utf8");
   const pricingPage = await readFile(join(root, "apps/web/app/pricing/page.tsx"), "utf8");
 
@@ -196,10 +233,11 @@ test("web core pages expose recoverable empty states and confirm destructive act
   assert.match(appFrame, /export function ConfirmDialog/);
   assert.match(appFrame, /role=\{tone === "danger" \? "alert" : "status"\}/);
 
-  for (const page of [accountPage, detailPage, favoritesPage, generatePage, historyPage, ordersPage, pricingPage]) {
+  for (const page of [accountPage, detailPage, historyPage, ordersPage, pricingPage]) {
     assert.match(page, /EmptyState/);
     assert.match(page, /InlineNotice/);
   }
+  assert.match(favoritesPage, /className="favorites-empty"/);
 
   assert.match(historyPage, /ConfirmDialog/);
   assert.match(historyPage, /function formatTaskTimestamp\(/);
@@ -215,7 +253,7 @@ test("web core pages expose recoverable empty states and confirm destructive act
   assert.match(detailPage, /完成时间/);
   assert.match(detailPage, /更新时间/);
   assert.match(detailPage, /ConfirmDialog/);
-  assert.match(favoritesPage, /ConfirmDialog/);
+  assert.match(favoritesPage, /function FavoriteConfirmDialog\(/);
   assert.match(adminPage, /ConfirmDialog/);
   assert.doesNotMatch(historyPage, /window\.confirm/);
   assert.doesNotMatch(detailPage, /window\.confirm/);
@@ -253,28 +291,17 @@ test("web core pages expose recoverable empty states and confirm destructive act
   assert.match(ordersPage, /重新加载订单/);
   assert.match(pricingPage, /重新加载套餐/);
   assert.match(accountPage, /重新加载账户/);
-  assert.match(generatePage, /validateForm/);
-  assert.match(generatePage, /quoteRequestSequenceRef/);
-  assert.match(generatePage, /restoreTask\(taskId\)/);
-  assert.match(generatePage, /buildGenerateTaskPath\(created\.task\.id\)/);
-  assert.match(generatePage, /\/api\/generation\/tasks\/\$\{taskId\}/);
-  assert.match(generatePage, /setTimeout\(\(\) =>/);
-  assert.match(generatePage, /readGenerationTaskSnapshot/);
-  assert.match(generatePage, /saveGenerationTaskSnapshot/);
-  assert.match(generatePage, /restoringTaskView/);
-  assert.match(generatePage, /activeGenerationTaskId/);
-  assert.match(generatePage, /submittedTaskIdRef/);
-  assert.match(generatePage, /taskSyncSequenceRef/);
-  assert.match(generatePage, /pollActiveGenerationTask/);
-  assert.match(generatePage, /generationTaskSyncErrorMessage/);
-  assert.match(generatePage, /Math\.max\(1, Math\.min\(4, Math\.trunc\(nextValue\)\)\)/);
-  assert.match(generatePage, /min-h-52/);
-  assert.doesNotMatch(generatePage, /参考图/);
-  assert.doesNotMatch(generatePage, /referenceImageId/);
-  assert.match(generatePage, /重试提交/);
-  assert.match(generatePage, /去历史查看/);
+  assert.match(generatePage, /chat-empty/);
+  assert.match(generatePage, /role="alert"/);
+  assert.match(generatePage, /validateImageModelSelection/);
+  assert.match(generatePage, /quoteKey/);
+  assert.match(generatePage, /isActiveChatTask/);
+  assert.match(generatePage, /subscribeGenerationTask/);
+  assert.match(generatePage, /AbortController/);
+  assert.match(generatePage, /重试本轮/);
+  assert.match(generatePage, /图片库/);
   assert.match(homePage, /import Link from "next\/link"/);
-  assert.match(homePage, /<Link[\s\S]*href="\/generate"/);
+  assert.match(homePage, /<Link[\s\S]*href="\/(?:chat|generate)"/);
   assert.match(adminPage, /处理原因/);
   assert.match(adminPage, /peekCurrentUser/);
   assert.match(adminPage, /confirmDisabled=\{confirmReason\.trim\(\)\.length < 3\}/);
@@ -284,13 +311,13 @@ test("web core pages expose recoverable empty states and confirm destructive act
 test("generate entry flows keep prompt drafts out of URLs", async () => {
   const detailPage = await readFile(join(root, "apps/web/app/images/[imageId]/page.tsx"), "utf8");
   const generateDrafts = await readFile(join(root, "apps/web/lib/generateDrafts.ts"), "utf8");
-  const generatePage = await readFile(join(root, "apps/web/app/generate/page.tsx"), "utf8");
-  const historyPage = await readFile(join(root, "apps/web/app/history/page.tsx"), "utf8");
-  const homePage = await readFile(join(root, "apps/web/app/page.tsx"), "utf8");
+  const generatePage = await readGenerateSource();
+  const historyPage = await readFile(join(root, "apps/web/app/history/HistoryLibrary.tsx"), "utf8");
+  const homePage = await readHomeSource();
   const registerPage = await readFile(join(root, "apps/web/app/register/page.tsx"), "utf8");
 
   for (const page of [detailPage, generatePage, historyPage, homePage, registerPage]) {
-    assert.doesNotMatch(page, /prompt=/);
+    assert.doesNotMatch(page, /[?&]prompt=/);
     assert.doesNotMatch(page, /searchParams\.get\("prompt"\)/);
   }
 
@@ -304,50 +331,35 @@ test("generate entry flows keep prompt drafts out of URLs", async () => {
   assert.match(generatePage, /consumeGenerationDraft/);
 });
 
-test("generate workspace exposes prompt presets, enhancement, and image parameter reuse", async () => {
-  const detailPage = await readFile(join(root, "apps/web/app/images/[imageId]/page.tsx"), "utf8");
-  const generateDrafts = await readFile(join(root, "apps/web/lib/generateDrafts.ts"), "utf8");
-  const generatePage = await readFile(join(root, "apps/web/app/generate/page.tsx"), "utf8");
-  const promptPresets = await readFile(join(root, "apps/web/app/generate/promptPresets.ts"), "utf8");
-  const historyPage = await readFile(join(root, "apps/web/app/history/page.tsx"), "utf8");
-
-  assert.match(promptPresets, /export const promptPresets/);
-  assert.match(promptPresets, /export function enhancePrompt/);
-  assert.match(generatePage, /selectedPresetId/);
-  assert.match(generatePage, /promptPresets/);
-  assert.match(generatePage, /enhancePrompt/);
-  assert.match(generatePage, /风格预设/);
-  assert.match(generatePage, /增强提示词/);
-  assert.match(generatePage, /高级参数/);
-  assert.match(generatePage, /selectedPreset\.style/);
-  assert.doesNotMatch(generatePage, /style:\s*"realistic"/);
-  assert.match(generatePage, /saveGenerationDraft\(currentGenerationDraft\(\)\)/);
-  assert.match(generatePage, /function currentGenerationDraft\(\)/);
-  assert.match(generatePage, /else if \(draft\.mode === "reuse"\)/);
-  assert.match(generatePage, /applyGenerationMetadata/);
-  assert.match(generatePage, /复用参数/);
-  assert.match(generatePage, /生成变体/);
-  assert.match(generateDrafts, /negativePrompt\?: string/);
-  assert.match(generateDrafts, /style\?: string/);
-  assert.match(detailPage, /image\.generationMetadata/);
-  assert.match(historyPage, /项目工作台/);
-  assert.match(historyPage, /\/api\/image-projects/);
-  assert.match(historyPage, /\/api\/images\/\$\{image\.id\}\/project/);
+test("chat workspace preserves model capabilities, source descriptions and project assets", async () => {
+  const source = await readGenerateSource();
+  const history = await readFile(join(root, "apps/web/app/history/HistoryLibrary.tsx"), "utf8");
+  assert.match(source, /aria-label="画面比例"/);
+  assert.match(source, /composer\.selectedModel\.aspectRatios/);
+  assert.match(source, /validateImageModelSelection/);
+  assert.match(source, /function reuse\(task: Task\)/);
+  assert.match(source, /setParentOverride\(task\)/);
+  assert.match(source, /setAspectRatio\(task\.aspectRatio\)/);
+  assert.match(source, /setQuantity\(task\.quantity\)/);
+  assert.match(source, /setRequestedModel\(task\.modelName\)/);
+  assert.match(source, /catalogState\.selectChannel\(task\.channel\)/);
+  assert.match(source, /复用描述/);
+  assert.match(source, /清除描述关联/);
+  assert.match(history, /项目工作台/);
+  assert.match(history, /\/api\/image-projects/);
+  assert.match(history, /\/api\/images\/\$\{image\.id\}\/project/);
 });
 
-test("generate page restores browser storage state after hydration", async () => {
-  const generatePage = await readFile(join(root, "apps/web/app/generate/page.tsx"), "utf8");
-  const componentStart = generatePage.indexOf("function GenerateExperience()");
-  const firstEffect = generatePage.indexOf("useEffect(() => {", componentStart);
-  const preEffectBody = generatePage.slice(componentStart, firstEffect);
-  const hydratedBody = generatePage.slice(firstEffect);
-
-  assert.ok(componentStart >= 0, "GenerateExperience component should exist");
-  assert.ok(firstEffect > componentStart, "GenerateExperience should use effects for browser-only state");
-  assert.doesNotMatch(preEffectBody, /\bconsumeGenerationDraft\(/);
-  assert.doesNotMatch(preEffectBody, /\breadGenerationTaskSnapshot\(/);
-  assert.match(hydratedBody, /\bconsumeGenerationDraft\(/);
-  assert.match(hydratedBody, /\breadGenerationTaskSnapshot\(/);
+test("chat composer restores user-scoped drafts only after hydration and session lookup", async () => {
+  const composer = await readFile(join(root, "apps/web/app/chat/useChatComposer.ts"), "utf8");
+  const componentStart = composer.indexOf("export function useChatComposer(");
+  const firstEffect = composer.indexOf("useEffect(() => {", componentStart);
+  assert.ok(firstEffect > componentStart);
+  assert.doesNotMatch(composer.slice(componentStart, firstEffect), /\b(?:consumeGenerationDraft|readChatDraft)\(/);
+  assert.match(composer.slice(firstEffect), /session\.user === undefined[\s\S]*initialized\.current\) return/);
+  assert.match(composer.slice(firstEffect), /consumeGenerationDraft\(\)/);
+  assert.match(composer.slice(firstEffect), /readChatDraft\(draftKey\)/);
+  assert.match(composer, /imagora:chat-draft:\$\{session\.user\?\.id \?\? "guest"\}/);
 });
 
 test("admin console exposes enterprise filters, detail drawers, and audit queries", async () => {
@@ -454,146 +466,84 @@ test("admin console exposes safety appeal queue and review actions", async () =>
   assert.match(apiClient, /REJECTED/);
 });
 
-test("generate page exposes safety appeal entry after direct content blocking", async () => {
-  const generatePage = await readFile(join(root, "apps/web/app/generate/page.tsx"), "utf8");
+test("chat keeps safety appeal submission available after a blocked generation", async () => {
+  const workspace = await readFile(join(root, "apps/web/app/chat/ChatWorkspace.tsx"), "utf8");
+  const appeal = await readFile(join(root, "apps/web/app/chat/SafetyAppeal.tsx"), "utf8");
   const apiClient = await readWebApiSource();
-
-  assert.match(generatePage, /async function loadLatestSafetyAppeal\(\)/);
-  assert.match(generatePage, /await loadLatestSafetyAppeal\(\);/);
-  assert.match(generatePage, /CONTENT_REVIEW_REQUIRED/);
+  assert.match(workspace, /<SafetyAppeal/);
+  assert.match(appeal, /submitSafetyAppeal/);
+  assert.match(appeal, /getSafetyAppeals/);
+  assert.match(appeal, /BLOCKED/);
+  assert.match(appeal, /REVIEW_REQUIRED/);
   assert.match(apiClient, /body: \{ safetyEventId, reason \}/);
 });
 
-test("generation failures reconcile refunds and surface refunded credit copy", async () => {
+test("generation turns surface actual failures and refunds while background recovery remains read-only", async () => {
   const apiMain = await readFile(join(root, "apps/api/src/main.ts"), "utf8");
-  const orderMaintenanceRuntime = await readFile(join(root, "apps/api/src/order-maintenance.ts"), "utf8");
-  const apiAdminRoutes = await readFile(join(root, "apps/api/src/routes/admin.ts"), "utf8");
-  const apiClient = await readWebApiSource();
-  const generatePage = await readFile(join(root, "apps/web/app/generate/page.tsx"), "utf8");
-  const workerMain = await readFile(join(root, "apps/worker/src/main.ts"), "utf8");
-
-  assert.match(apiMain, /runGenerationMaintenance/);
+  const maintenance = await readFile(join(root, "apps/api/src/order-maintenance.ts"), "utf8");
+  const turn = await readFile(join(root, "apps/web/app/chat/GenerationTurn.tsx"), "utf8");
+  const session = await readFile(join(root, "apps/web/app/chat/useChatSession.ts"), "utf8");
+  const worker = await readFile(join(root, "apps/worker/src/main.ts"), "utf8");
   assert.match(apiMain, /startBackgroundGenerationMaintenance/);
-  assert.match(orderMaintenanceRuntime, /GENERATION_MAINTENANCE_INTERVAL_MS/);
-  assert.match(apiAdminRoutes, /\/api\/admin\/maintenance\/reconcile-generation/);
-  assert.match(apiClient, /refundedCredits\?: number/);
-  assert.match(generatePage, /generationFailureMessage/);
-  assert.match(generatePage, /generationTaskSyncErrorMessage/);
-  assert.match(generatePage, /页面会继续自动刷新结果/);
-  assert.match(generatePage, /setActiveGenerationTaskId\(created\.task\.id\)/);
-  assert.match(generatePage, /setMessageTone\("info"\)/);
-  assert.match(generatePage, /已自动返还/);
-  assert.match(workerMain, /refundTaskCredits/);
-  assert.match(workerMain, /provider: provider\.name/);
-  assert.match(workerMain, /deliveredQuote\.creditCost/);
-  assert.match(workerMain, /NO_IMAGES_DELIVERED/);
+  assert.match(maintenance, /GENERATION_MAINTENANCE_INTERVAL_MS/);
+  assert.match(turn, /task\.failureMessage/);
+  assert.match(turn, /task\.refundedCredits/);
+  assert.match(turn, /已退回/);
+  assert.match(turn, /重试本轮/);
+  assert.match(session, /subscribeGenerationTask/);
+  assert.match(session, /\/api\/generation\/tasks\/\$\{encodeURIComponent\(taskId\)\}/);
+  assert.doesNotMatch(session, /method: "POST"/);
+  assert.match(worker, /refundTaskCredits/);
+  assert.match(worker, /deliveredQuote\.creditCost/);
+  assert.match(worker, /NO_IMAGES_DELIVERED/);
 });
 
-test("generate page shows animated processing placeholders before results arrive", async () => {
-  const generatePage = await readFile(join(root, "apps/web/app/generate/page.tsx"), "utf8");
-  const workspace = await readFile(join(root, "apps/web/app/generate/hooks/useGenerationWorkspace.ts"), "utf8");
-  const draftsFile = await readFile(join(root, "apps/web/lib/generateDrafts.ts"), "utf8");
-  const stateFile = await readFile(join(root, "apps/web/app/generate/generationState.ts"), "utf8");
-
-  assert.match(generatePage, /function GenerationProcessingPlaceholder/);
-  assert.match(generatePage, /isGenerationProcessing/);
-  assert.match(workspace, /case "begin-submission":[\s\S]*task: null,[\s\S]*images: \[\]/);
-  assert.match(generatePage, /resolveProcessingPlaceholderCount/);
-  assert.match(generatePage, /Array\.from\(\{ length: processingPlaceholderCount \}/);
-  assert.match(
-    generatePage,
-    /const activeTaskId = readActiveGenerationTaskId\(\);[\s\S]*const cachedSnapshot = readGenerationTaskSnapshot\(activeTaskId\);[\s\S]*applyTaskResult\(cachedSnapshot\);[\s\S]*applyTaskParameters\(cachedSnapshot\.task\);/
-  );
-  assert.match(generatePage, /生成占位/);
-  assert.match(generatePage, /aria-label=\{`第 \$\{index \+ 1\} 张图片正在生成`\}/);
-  assert.match(generatePage, /style=\{\{ aspectRatio: processingAspectRatio/);
-  assert.match(generatePage, /motion-reduce:/);
-  assert.match(generatePage, /animate-spin/);
-  assert.match(generatePage, /animate-pulse/);
-  assert.match(generatePage, /terminalGenerationFailureMessage/);
-  assert.match(generatePage, /生成失败/);
-  assert.match(generatePage, /!terminalGenerationFailureMessage && !isGenerationProcessing && images\.length === 0/);
-  assert.match(stateFile, /task\.failureMessage/);
-  assert.match(generatePage, /正在恢复上一次生成结果/);
-  assert.match(stateFile, /export function resolveProcessingPlaceholderCount/);
-  assert.match(stateFile, /Math\.max\(1, task\?\.quantity \?\? quantity\)/);
-  assert.match(draftsFile, /GENERATION_TASK_SNAPSHOTS_STORAGE_KEY/);
-  assert.match(draftsFile, /saveGenerationTaskSnapshot/);
-  assert.match(draftsFile, /readGenerationTaskSnapshot/);
+test("each chat turn owns its real progress and proportional placeholders", async () => {
+  const turn = await readFile(join(root, "apps/web/app/chat/GenerationTurn.tsx"), "utf8");
+  const progress = await readFile(join(root, "apps/web/app/generate/components/GenerationProgress.tsx"), "utf8");
+  assert.match(turn, /<GenerationTaskActivity task=\{task\} images=\{images\} quantity=\{task\.quantity\}/);
+  assert.match(turn, /resolvePendingImageIndexes\(task, images\.length\)/);
+  assert.match(turn, /<GenerationProcessingPlaceholder/);
+  assert.match(turn, /processingAspectRatio=\{`\$\{task\.width\} \/ \$\{task\.height\}`\}/);
+  assert.match(progress, /aria-label=\{`第 \$\{index \+ 1\} 张图片正在生成`\}/);
+  assert.match(progress, /motion-safe:animate-spin/);
+  assert.match(progress, /resolveGenerationProgress/);
+  assert.match(turn, /task\.status === "SUCCEEDED" && !images\.length/);
 });
 
-test("generate page does not restore the previous successful task while submitting again", async () => {
-  const generatePage = await readFile(join(root, "apps/web/app/generate/page.tsx"), "utf8");
-  const workspace = await readFile(join(root, "apps/web/app/generate/hooks/useGenerationWorkspace.ts"), "utf8");
-
-  assert.match(generatePage, /const submittingGenerationRef = useRef\(false\);/);
-  assert.match(generatePage, /if \(submittingGenerationRef\.current && taskId\) \{/);
-  assert.match(generatePage, /setRestoringTaskView\(false\);[\s\S]*return;/);
-  assert.match(
-    workspace,
-    /case "begin-submission":[\s\S]*loading: true,[\s\S]*task: null,[\s\S]*images: \[\]/
-  );
-  const submittedTaskBranchIndex = generatePage.indexOf("if (taskId && submittedTaskIdRef.current === taskId) {");
-  const submittingTaskIdGuardIndex = generatePage.indexOf("if (submittingGenerationRef.current && taskId) {");
-  assert.ok(submittedTaskBranchIndex >= 0, "submitted taskId branch must release submitting state");
-  assert.ok(submittingTaskIdGuardIndex >= 0, "stale taskId guard must exist while submitting");
-  assert.ok(
-    submittedTaskBranchIndex < submittingTaskIdGuardIndex,
-    "the newly submitted taskId must be accepted before stale taskId recovery is blocked"
-  );
-  assert.match(
-    generatePage,
-    /if \(taskId && submittedTaskIdRef\.current === taskId\) \{[\s\S]*submittingGenerationRef\.current = false;/
-  );
-  assert.match(generatePage, /if \(taskId && task\?\.id === taskId\) \{/);
-  const submittingWithoutTaskIdGuard = generatePage.match(
-    /if \(submittingGenerationRef\.current && !taskId\) \{(?<body>[\s\S]*?)\n {4}\}/
-  );
-  assert.ok(submittingWithoutTaskIdGuard?.groups?.body, "submitting without taskId guard must exist");
-  assert.match(submittingWithoutTaskIdGuard.groups.body, /setRestoringTaskView\(false\);[\s\S]*return;/);
-  assert.doesNotMatch(submittingWithoutTaskIdGuard.groups.body, /setActiveGenerationTaskId\(null\);/);
-  assert.doesNotMatch(submittingWithoutTaskIdGuard.groups.body, /clearActiveGenerationTaskId\(\);/);
-  assert.match(
-    generatePage,
-    /submittingGenerationRef\.current = true;[\s\S]*taskSyncSequenceRef\.current \+= 1;[\s\S]*beginSubmission\(\);[\s\S]*clearActiveGenerationTaskId\(\);[\s\S]*router\.replace\(buildGeneratePath/
-  );
-  assert.doesNotMatch(
-    generatePage,
-    /submittedTaskIdRef\.current = created\.task\.id;\s*submittingGenerationRef\.current = false;/
-  );
+test("chat submission appends a new turn without clearing previous results", async () => {
+  const composer = await readFile(join(root, "apps/web/app/chat/useChatComposer.ts"), "utf8");
+  const workspace = await readFile(join(root, "apps/web/app/chat/ChatWorkspace.tsx"), "utf8");
+  assert.match(composer, /submittingRef\.current \|\| active \|\| session\.loading/);
+  assert.match(composer, /session\.applyTask\(/);
+  assert.doesNotMatch(composer, /setThread\(/);
+  assert.match(workspace, /thread\.tasks\.map\(\(task\) =>/);
+  assert.match(workspace, /composer\.submitting &&/);
+  assert.match(workspace, /composer\.pendingText/);
 });
 
-test("generate page centralizes view state decisions in a state helper", async () => {
-  const generatePage = await readFile(join(root, "apps/web/app/generate/page.tsx"), "utf8");
-  const stateFile = await readFile(join(root, "apps/web/app/generate/generationState.ts"), "utf8");
-
-  assert.match(generatePage, /resolveGenerationViewState/);
-  assert.match(generatePage, /resolveProcessingPlaceholderCount/);
-  assert.match(generatePage, /hasTerminalGenerationFailure/);
-  assert.match(generatePage, /isTerminalTaskStatus/);
-  assert.match(stateFile, /export type GenerationViewState =/);
-  for (const state of ["idle", "submitting", "processing", "succeeded", "failed", "restoring"]) {
-    assert.match(stateFile, new RegExp(`"${state}"`));
-  }
-  assert.match(stateFile, /export function resolveGenerationViewState/);
-  assert.match(stateFile, /export function resolveProcessingPlaceholderCount/);
-  assert.match(stateFile, /task\?\.status === "PENDING"/);
-  assert.match(stateFile, /task\?\.status === "RUNNING"/);
-  assert.match(stateFile, /task\.status === "FAILED"/);
-  assert.match(stateFile, /task\.status === "BLOCKED"/);
-  assert.match(stateFile, /task\.status === "CANCELED"/);
-  assert.doesNotMatch(generatePage, /const isGenerationProcessing =\s*\n\s*images\.length === 0/);
-  assert.doesNotMatch(generatePage, /const processingPlaceholderCount = Math\.max/);
+test("legacy generation routes forward parameters into the chat workspace", async () => {
+  const generate = await readFile(join(root, "apps/web/app/generate/page.tsx"), "utf8");
+  const history = await readFile(join(root, "apps/web/app/history/page.tsx"), "utf8");
+  const chat = await readFile(join(root, "apps/web/app/chat/page.tsx"), "utf8");
+  const thread = await readFile(join(root, "apps/web/app/chat/[conversationId]/page.tsx"), "utf8");
+  assert.match(generate, /await searchParams/);
+  assert.match(generate, /params\.set\(key, value\)/);
+  assert.match(generate, /redirect\(`\/chat/);
+  assert.match(history, /redirect\("\/chat\?view=history"\)/);
+  assert.match(chat, /<Suspense/);
+  assert.match(chat, /<ChatWorkspace/);
+  assert.match(thread, /export \{ default \} from "\.\.\/page"/);
 });
 
 test("favorites and history use server-side offset pagination without polling away loaded pages", async () => {
-  const favoritesPage = await readFile(join(root, "apps/web/app/favorites/page.tsx"), "utf8");
-  const historyPage = await readFile(join(root, "apps/web/app/history/page.tsx"), "utf8");
+  const favoritesHook = await readFile(join(root, "apps/web/app/favorites/useFavorites.ts"), "utf8");
+  const historyPage = await readFile(join(root, "apps/web/app/history/HistoryLibrary.tsx"), "utf8");
 
-  assert.match(favoritesPage, /\/api\/images\?favorite=true&limit=\$\{favoritesPageSize\}&offset=\$\{offset\}/);
-  assert.doesNotMatch(favoritesPage, /filter\(\(image\) => image\.favorite\)/);
-  assert.match(favoritesPage, /pageInfo\?\.hasMore/);
-  assert.match(favoritesPage, /加载更多/);
+  assert.match(favoritesHook, /\/api\/images\?favorite=true&limit=\$\{favoritesPageSize\}&offset=\$\{offset\}/);
+  assert.doesNotMatch(favoritesHook, /filter\(\(image\) => image\.favorite\)/);
+  assert.match(favoritesHook, /pageInfo\?\.hasMore/);
+  assert.match(favoritesHook, /loadMore: \(\) => load\(true\)/);
 
   assert.match(historyPage, /\/api\/generation\/tasks\?limit=\$\{historyPageSize\}&offset=\$\{tasks\.length\}/);
   assert.match(historyPage, /加载更多任务/);
@@ -611,29 +561,17 @@ test("favorites and history use server-side offset pagination without polling aw
     historyPage.indexOf("async function loadHistory")
   );
   assert.doesNotMatch(pollingSection, /loadHistory\(/);
-  assert.match(pollingSection, /activeTaskIds\.map/);
-});
-
-test("p2 homepage style cards enter generate with supported preset ids", async () => {
-  const homePage = await readFile(join(root, "apps/web/app/page.tsx"), "utf8");
-
-  assert.match(homePage, /import type \{ PromptPresetId \} from "\.\/generate\/promptPresets";/);
-  for (const presetId of ["realistic", "product_photography", "poster", "illustration", "anime"]) {
-    assert.match(homePage, new RegExp(`id: "${presetId}"`));
-  }
-  for (const unsupportedId of ["cinematic", "product", "architecture", "isometric"]) {
-    assert.doesNotMatch(homePage, new RegExp(`id: "${unsupportedId}"`));
-  }
-
-  assert.match(homePage, /async function handleStyleOption\(option: StyleOption\)/);
-  assert.match(homePage, /buildGeneratePath\(\{[\s\S]*style: option\.id/);
-  assert.match(homePage, /saveGenerationDraft\(draft\)/);
-  assert.match(homePage, /enterGenerateWorkspace\(path, \{[\s\S]*prompt: option\.prompt,[\s\S]*style: option\.id/);
-  assert.match(homePage, /onClick=\{\(\) => void handleStyleOption\(item\)\}/);
+  assert.match(pollingSection, /offset < activeTaskIds\.length; offset \+= 100/);
+  assert.match(pollingSection, /activeTaskIds\.slice\(offset, offset \+ 100\)/);
+  assert.match(
+    pollingSection,
+    /\/api\/generation\/tasks\/batch\?ids=\$\{ids\.map\(encodeURIComponent\)\.join\(","\)\}/
+  );
+  assert.doesNotMatch(pollingSection, /\/api\/generation\/tasks\/\$\{/);
 });
 
 test("p2 order and history polish avoids false promises and handles browser/API failures", async () => {
-  const historyPage = await readFile(join(root, "apps/web/app/history/page.tsx"), "utf8");
+  const historyPage = await readFile(join(root, "apps/web/app/history/HistoryLibrary.tsx"), "utf8");
   const ordersPage = await readFile(join(root, "apps/web/app/orders/page.tsx"), "utf8");
 
   assert.doesNotMatch(ordersPage, /退款记录/);

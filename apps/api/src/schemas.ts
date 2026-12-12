@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { maxPromptLength, maxQuantity } from "@imagora/shared";
+import { maxPromptLength, maxQuantity, aspectRatios } from "@imagora/shared";
 import { z } from "zod";
 import { envNumber } from "./runtime.js";
 
@@ -133,6 +133,10 @@ export const deleteAccountSchema = z
   .strict();
 
 export const generationInputSchema = z.object({
+  conversationId: z.string().min(1).max(120).optional(),
+  userPrompt: z.string().trim().min(1).max(maxPromptLength).optional(),
+  parentTaskId: z.string().min(1).max(120).nullable().optional(),
+  legacyTaskId: z.string().min(1).max(120).optional(),
   clientRequestId: z
     .string()
     .min(8)
@@ -141,12 +145,19 @@ export const generationInputSchema = z.object({
   referenceImageId: z.string().min(1).optional(),
   prompt: z.string().min(1).max(maxPromptLength),
   negativePrompt: z.string().max(800).optional(),
-  style: z.enum(["realistic", "illustration", "anime", "product_photography", "poster"]),
-  aspectRatio: z.enum(["1:1", "3:4", "4:3", "9:16", "16:9"]),
+  style: z.enum(["none", "realistic", "illustration", "anime", "product_photography", "poster"]).default("none"),
+  aspectRatio: z.enum(aspectRatios),
   quantity: z.number().int().min(1).max(maxQuantity),
   quality: z.enum(["draft", "standard", "high"]),
-  model: z.string().trim().min(1).max(80).optional()
+  model: z.string().trim().min(1).max(80).optional(),
+  channel: z
+    .string()
+    .trim()
+    .regex(/^[a-z0-9][a-z0-9._-]{0,63}$/i)
+    .optional()
 });
+
+export const generationRetrySchema = z.object({ clientRequestId: z.string().min(8).max(120).optional() }).strict();
 
 export const referenceUploadSchema = z.object({
   fileName: z.string().min(1).max(180),
@@ -168,13 +179,24 @@ const offsetPaginationSchema = z.object({
   limit: z.coerce.number().int().min(1).max(100).default(30)
 });
 
-export const imageQuerySchema = offsetPaginationSchema.extend({
-  projectId: z.string().min(1).optional(),
-  favorite: z
-    .enum(["true", "false"])
-    .transform((value) => value === "true")
-    .optional()
-});
+export const imageQuerySchema = offsetPaginationSchema
+  .extend({
+    projectId: z.string().min(1).optional(),
+    favorite: z
+      .enum(["true", "false"])
+      .transform((value) => value === "true")
+      .optional(),
+    ungrouped: z
+      .enum(["true", "false"])
+      .transform((value) => value === "true")
+      .optional(),
+    search: z.string().trim().max(200).optional(),
+    sort: z.enum(["newest", "oldest"]).default("newest")
+  })
+  .refine((query) => !(query.projectId && query.ungrouped), {
+    message: "项目与未分组筛选不能同时使用。",
+    path: ["ungrouped"]
+  });
 
 export const imageProjectCreateSchema = z
   .object({
@@ -213,8 +235,23 @@ const imageVisibilitySchema = z.enum(["PRIVATE", "PUBLIC", "HIDDEN"]);
 const orderStatusSchema = z.enum(["PENDING", "PAID", "CANCELED", "REFUNDED", "CLOSED"]);
 
 export const taskQuerySchema = offsetPaginationSchema.extend({
+  legacyOnly: z
+    .enum(["true", "false"])
+    .transform((value) => value === "true")
+    .optional(),
   status: taskStatusSchema.optional()
 });
+
+export const taskBatchQuerySchema = z
+  .object({
+    ids: z
+      .string()
+      .max(12_099)
+      .transform((value) => value.split(","))
+      .pipe(z.array(z.string().trim().min(1).max(120)).min(1).max(100))
+      .transform((ids) => [...new Set(ids)])
+  })
+  .strict();
 
 export const adminUserQuerySchema = paginationSchema.extend({
   status: userStatusSchema.optional(),

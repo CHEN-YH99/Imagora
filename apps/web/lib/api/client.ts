@@ -1,4 +1,5 @@
 import { ApiRequestError } from "./errors";
+import { clearImageChannelSession, getImageChannelSession } from "../imageChannelSession";
 
 const defaultApiBaseUrl = "http://127.0.0.1:4100";
 const defaultRequestTimeoutMs = 15_000;
@@ -12,22 +13,29 @@ export async function apiFetch<T>(
     method?: "GET" | "POST" | "PATCH" | "DELETE";
     body?: unknown;
     timeoutMs?: number;
+    signal?: AbortSignal;
   } = {}
 ): Promise<T> {
+  options.signal?.throwIfAborted();
   const controller = new AbortController();
+  const cancel = () => controller.abort(options.signal?.reason);
+  options.signal?.addEventListener("abort", cancel, { once: true });
   const timeoutId = setTimeout(() => controller.abort(), options.timeoutMs ?? defaultRequestTimeoutMs);
+  const imageChannelLeaseId = getImageChannelSession()?.leaseId;
 
   try {
     const response = await fetch(`${resolveApiBaseUrl()}${path}`, {
       method: options.method ?? "GET",
       credentials: "include",
       headers: {
-        "Content-Type": "application/json"
+        "Content-Type": "application/json",
+        ...(imageChannelLeaseId ? { "X-Image-Channel-Lease": imageChannelLeaseId } : {})
       },
       signal: controller.signal,
       body: options.body === undefined ? undefined : JSON.stringify(options.body)
     });
     const payload = await readApiPayload<T>(response);
+    controller.signal.throwIfAborted();
     if (!response.ok || !payload.data) {
       if (response.status === 401 && payload.error?.code === "UNAUTHORIZED" && !isAuthEndpoint(path)) {
         notifySessionExpired();
@@ -36,6 +44,8 @@ export async function apiFetch<T>(
     }
     return payload.data;
   } catch (error) {
+    // 导航、筛选切换等主动取消应保留 AbortError，不能显示成网络超时。
+    if (options.signal?.aborted) throw options.signal.reason;
     if (isAbortError(error)) {
       throw new Error("请求超时，请检查网络后重试。");
     }
@@ -45,6 +55,24 @@ export async function apiFetch<T>(
     throw error;
   } finally {
     clearTimeout(timeoutId);
+    options.signal?.removeEventListener("abort", cancel);
+  }
+}
+
+export async function closeImageChannelLease(reason: string, expectedLeaseId?: string): Promise<void> {
+  const leaseId = clearImageChannelSession(reason, expectedLeaseId);
+  if (!leaseId) return;
+  try {
+    await fetch(`${resolveApiBaseUrl()}/api/admin/generation/channel/close`, {
+      method: "POST",
+      credentials: "include",
+      keepalive: true,
+      signal: AbortSignal.timeout(5_000),
+      headers: { "Content-Type": "application/json", "X-Image-Channel-Lease": leaseId },
+      body: JSON.stringify({ leaseId })
+    });
+  } catch {
+    // 关闭通知无法送达时，服务端通过短租约过期清理凭据。
   }
 }
 

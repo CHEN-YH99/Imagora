@@ -1,12 +1,7 @@
 import type { Dispatch, SetStateAction } from "react";
 import { Eye, EyeOff } from "lucide-react";
 import { EmptyState, Panel, StatusPill } from "../../../components/AppFrame";
-import {
-  formatCredits,
-  formatStyleLabel,
-  type GeneratedImage,
-  type Task
-} from "../../../lib/api";
+import { formatCredits, formatStyleLabel, type GeneratedImage, type Task } from "../../../lib/api";
 import { AdminImagePreview, Field } from "./AdminPrimitives";
 
 type AdminGenerationPanelsProps = {
@@ -37,7 +32,7 @@ export function AdminGenerationPanels({
   onRefreshImages
 }: AdminGenerationPanelsProps) {
   return (
-    <>
+    <div className="space-y-5">
       <Panel>
         <div className="mb-4 flex flex-wrap items-end justify-between gap-4">
           <h2 className="text-xl font-semibold">生成任务</h2>
@@ -60,8 +55,8 @@ export function AdminGenerationPanels({
         <div className="space-y-3">
           {tasks.map((task) => (
             <article key={task.id} className="rounded-2xl border border-white/10 bg-black/20 p-4">
-              <div className="flex items-start justify-between gap-3">
-                <div>
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div className="min-w-0 flex-1 basis-40">
                   <p className="line-clamp-2 text-sm text-white/70">{task.prompt}</p>
                   <p className="mt-1 break-all text-xs text-white/36">{task.userId}</p>
                 </div>
@@ -100,9 +95,7 @@ export function AdminGenerationPanels({
             <select
               className="focus-ring w-full rounded-full border border-white/12 bg-black/28 px-3 py-2 text-sm text-white"
               value={imageVisibilityFilter}
-              onChange={(event) =>
-                setImageVisibilityFilter(event.target.value as "ALL" | GeneratedImage["visibility"])
-              }
+              onChange={(event) => setImageVisibilityFilter(event.target.value as "ALL" | GeneratedImage["visibility"])}
             >
               <option value="ALL">全部可见性</option>
               <option value="PRIVATE">私有</option>
@@ -152,6 +145,6 @@ export function AdminGenerationPanels({
           ) : null}
         </div>
       </Panel>
-    </>
+    </div>
   );
 }

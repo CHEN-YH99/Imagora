@@ -96,12 +96,17 @@ jobs:
           SAFETY_PROVIDER: http
           RATE_LIMIT_PROVIDER: redis
           SESSION_COOKIE_SECURE: "true"
+          SESSION_COOKIE_SAMESITE: Strict
           IMAGE_PROVIDER_DEFAULT: openai
           IMAGE_MODEL_DEFAULT: openai:gpt-image-2
           WEB_ORIGIN: https://imagora.example.com
           DATABASE_URL: postgresql://imagora:ci-release-drill-password@localhost:5432/imagora
           REDIS_URL: redis://localhost:6379
           OPENAI_API_KEY: sk-ci-release-drill
+          IMAGE_CHANNEL_CONFIG_KEY: ci-only-image-channel-key-with-32-characters
+          OPENAI_TIMEOUT_MS: "300000"
+          OPENAI_MAX_RETRIES: "1"
+          GENERATION_RUNNING_TIMEOUT_MS: "1800000"
           S3_ENDPOINT: https://r2.imagora.example.com
           S3_BUCKET: imagora-production
           S3_ACCESS_KEY_ID: ci-release-drill

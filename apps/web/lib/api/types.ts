@@ -63,6 +63,10 @@ export type Task = {
   id: string;
   userId: string;
   clientRequestId: string;
+  conversationId?: string | null;
+  userPrompt?: string | null;
+  parentTaskId?: string | null;
+  retryOfTaskId?: string | null;
   referenceImageId?: string | null;
   prompt: string;
   negativePrompt: string | null;
@@ -74,7 +78,9 @@ export type Task = {
   quality: string;
   modelProvider: string;
   modelName: string;
+  channel?: string;
   status: "PENDING" | "RUNNING" | "SUCCEEDED" | "FAILED" | "CANCELED" | "BLOCKED";
+  progress?: import("@imagora/shared").GenerationProgress | null;
   creditCost: number;
   refundedCredits?: number;
   failureCode: string | null;
@@ -83,6 +89,15 @@ export type Task = {
   completedAt: string | null;
   createdAt: string;
   updatedAt: string;
+};
+
+export type Conversation = {
+  id: string;
+  userId: string;
+  title: string;
+  createdAt: string;
+  updatedAt: string;
+  archivedAt: string | null;
 };
 
 export type GenerationMetadata = {
@@ -95,6 +110,7 @@ export type GenerationMetadata = {
   quantity: number;
   modelProvider: string;
   modelName: string;
+  channel?: string;
   width: number;
   height: number;
   creditCost: number;

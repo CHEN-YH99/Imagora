@@ -30,6 +30,8 @@ Equivalent direct command:
 docker compose -f infra/docker-compose.prod.yml up -d --build
 ```
 
+新 PostgreSQL 库首次启动时，先通过 `IMAGE_CHANNELS` 或 `OPENAI_API_KEY` 提供至少一条环境线路；登录管理后台添加并试连持久线路后，再移除环境线路并同时重启 API 与 Worker。已有持久线路的数据库可直接使用数据库线路。
+
 Default services:
 
 | Service | Image source | Port |
@@ -60,7 +62,10 @@ SAFETY_PROVIDER=http
 Required provider settings:
 
 ```text
-OPENAI_API_KEY=...
+OPENAI_API_KEY=... # 可以留空，前提是数据库中已有启用的持久线路，或设置 IMAGE_CHANNELS
+IMAGE_CHANNELS=... # 可选；API 与 Worker 必须使用同一份环境线路
+IMAGE_CHANNEL_CONFIG_KEY=... # 必填，强随机值且至少 32 个字符；API 与 Worker 完全一致
+IMAGE_CHANNEL_CONFIG_KEY_VERSION=v1
 IMAGE_MODEL_DEFAULT=openai:gpt-image-2
 S3_ENDPOINT=https://<account>.r2.cloudflarestorage.com
 S3_REGION=auto
@@ -78,6 +83,8 @@ SAFETY_IMAGE_ENDPOINT=https://safety.example.com/image
 SESSION_COOKIE_SECURE=true
 NEXT_PUBLIC_PAYMENT_PROVIDER=stripe
 ```
+
+后台管理页保存的持久线路加密后写入共享 PostgreSQL，API 和 Worker 必须使用相同 `DATABASE_URL`、当前/旧密钥和版本配置。API 启动时从数据库加载线路后校验是否至少存在一个启用渠道；静态发布演练只检查环境与构建，不能替代这项运行时数据库校验。
 
 Legacy compatibility remains for `AI_PROVIDER` and `OPENAI_IMAGE_MODEL`, but new deployments should use `IMAGE_PROVIDER_DEFAULT` and `IMAGE_MODEL_DEFAULT`.
 
