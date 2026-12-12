@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { once } from "node:events";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -208,8 +209,17 @@ test("filesystem storage serves signed image files and rejects tampering", async
     const expiredResponse = await fetch(`${baseUrl}${expiredUrl}`);
     assert.equal(expiredResponse.status, 403, `expired signature was not rejected: ${expiredResponse.status}`);
   } finally {
-    api.kill();
-    worker.kill();
+    // Worker 收到 SIGTERM 后仍会完成当前写入，退出前不能清理存储目录。
+    await Promise.all(
+      [api, worker].map(async (child) => {
+        if (child.exitCode !== null || child.signalCode !== null) {
+          return;
+        }
+        const closed = once(child, "close");
+        child.kill();
+        await closed;
+      })
+    );
     await rm(dir, { recursive: true, force: true });
   }
 });
