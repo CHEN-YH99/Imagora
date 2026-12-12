@@ -64,7 +64,7 @@
 | `IMAGE_CHANNEL_PROBE_TIMEOUT_MS` | `infra/scripts/check-image-channels.mjs:9` |
 | `IMAGE_CHANNELS` | `infra/scripts/check-image-channels.mjs:25` |
 | `IMAGE_MODEL_CATALOG_CACHE_PATH` | `apps/api/src/image-model-discovery.ts:33`<br>`apps/api/src/image-model-discovery.ts:34` |
-| `IMAGE_MODEL_DEFAULT` | `packages/ai-providers/src/index.ts:947`<br>`packages/ai-providers/src/model-discovery.ts:376` |
+| `IMAGE_MODEL_DEFAULT` | `packages/ai-providers/src/index.ts:946`<br>`packages/ai-providers/src/model-discovery.ts:376` |
 | `IMAGE_MODEL_DISCOVERY` | `packages/ai-providers/src/model-discovery.ts:286`<br>`packages/ai-providers/src/model-discovery.ts:287` |
 | `IMAGE_MODEL_DISCOVERY_CHANNEL` | `packages/ai-providers/src/model-discovery.ts:277` |
 | `IMAGE_MODELS` | `apps/api/src/generation-runtime.ts:105` |
@@ -100,10 +100,10 @@
 | `NEXT_PUBLIC_API_BASE_URL` | `apps/web/lib/api/client.ts:80` |
 | `NEXT_PUBLIC_PAYMENT_PROVIDER` | `apps/web/app/pricing/page.tsx:22` |
 | `NODE_ENV` | `apps/api/src/auth-runtime.ts:95`<br>`apps/api/src/auth-runtime.ts:111`<br>`apps/api/src/auth-runtime.ts:133`<br>`apps/api/src/captcha-runtime.ts:194`<br>`apps/api/src/captcha-runtime.ts:221`<br>`apps/api/src/captcha-runtime.ts:249`<br>`apps/api/src/main.ts:147`<br>`apps/api/src/main.ts:1298`<br>`apps/api/src/runtime-state.ts:368`<br>`apps/web/next.config.mjs:15`<br>`apps/worker/src/main.ts:42`<br>`infra/scripts/rotate-image-channel-credentials.mjs:8`<br>`packages/ai-providers/src/channels.ts:81`<br>`packages/ai-providers/src/channels.ts:249`<br>`packages/ai-providers/src/channels.ts:255`<br>`packages/ai-providers/src/model-discovery.ts:287`<br>`packages/database/src/image-channel-config.ts:98`<br>`packages/database/src/image-channel-config.ts:417`<br>`packages/database/src/index.ts:2135`<br>`packages/database/src/index.ts:2139`<br>`packages/storage/src/index.ts:142` |
-| `OPENAI_IMAGE_MODEL` | `packages/ai-providers/src/index.ts:1133` |
-| `OPENAI_MAX_RETRIES` | `infra/scripts/verify-image-model-ratios.mjs:47`<br>`packages/ai-providers/src/index.ts:928` |
-| `OPENAI_RETRY_BASE_MS` | `packages/ai-providers/src/index.ts:929` |
-| `OPENAI_TIMEOUT_MS` | `packages/ai-providers/src/index.ts:927` |
+| `OPENAI_IMAGE_MODEL` | `packages/ai-providers/src/index.ts:1132` |
+| `OPENAI_MAX_RETRIES` | `infra/scripts/verify-image-model-ratios.mjs:47`<br>`packages/ai-providers/src/index.ts:927` |
+| `OPENAI_RETRY_BASE_MS` | `packages/ai-providers/src/index.ts:928` |
+| `OPENAI_TIMEOUT_MS` | `packages/ai-providers/src/index.ts:926` |
 | `ORDER_MAINTENANCE_INTERVAL_MS` | `apps/api/src/order-maintenance.ts:134` |
 | `ORDER_PENDING_TTL_MINUTES` | `apps/api/src/main.ts:574`<br>`apps/api/src/order-maintenance.ts:168`<br>`apps/api/src/routes/orders.ts:35` |
 | `ORDER_PROVIDER_RECONCILE_INTERVAL_MS` | `apps/api/src/order-maintenance.ts:252` |
