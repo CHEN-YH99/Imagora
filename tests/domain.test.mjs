@@ -382,14 +382,22 @@ test("provider progress callbacks cannot block batch delivery or discard success
               });
               assert.equal(result.images.length, 2);
               assert.equal(releasedByTimeout, false, "Pending observers must not delay generation");
-              assert.deepEqual(events, [
-                ["GENERATING", 0],
-                ["RECEIVING", 0],
-                ["COMPLETED", 1, 2],
-                ["GENERATING", 1],
-                ["RECEIVING", 1],
-                ["COMPLETED", 2, 2]
-              ]);
+              assert.equal(events.length, 6);
+              for (const imageIndex of [0, 1]) {
+                const generating = events.findIndex((event) => event[0] === "GENERATING" && event[1] === imageIndex);
+                const receiving = events.findIndex((event) => event[0] === "RECEIVING" && event[1] === imageIndex);
+                assert.ok(generating >= 0 && receiving > generating);
+              }
+              assert.deepEqual(
+                events.filter((event) => event[0] === "COMPLETED"),
+                [
+                  ["COMPLETED", 1, 2],
+                  ["COMPLETED", 2, 2]
+                ]
+              );
+              if (providerName === "openai") {
+                assert.ok(events.slice(0, 2).every((event) => event[0] === "GENERATING"));
+              }
               assert.equal(server.requests.length, providerName === "openai" ? 2 : 0);
               assert.equal(channelEvents.filter((event) => event.type === "channel_failed").length, 0);
               // Let rejected observers settle: node:test must not see an unhandled rejection.

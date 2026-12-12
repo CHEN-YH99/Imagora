@@ -2,7 +2,7 @@ import { aspectRatios, type AspectRatio, type ImageGenerationSnapshot } from "@i
 import { createHash } from "node:crypto";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
-import { resolveImageChannels, type ImageChannelConfig } from "./channels.js";
+import { assertSafeImageChannelBaseUrl, resolveImageChannels, type ImageChannelConfig } from "./channels.js";
 import {
   isGpt4kModel,
   publicImageModel,
@@ -15,6 +15,17 @@ import {
 
 type ModelEntry = { id: string; supported_endpoint_types?: string[]; supported_aspect_ratios?: AspectRatio[] };
 type ChannelCatalog = { fingerprint: string; models: ModelEntry[]; updatedAt: string };
+type DiscoveryTarget = { name: string; baseUrl: string; fingerprint: string; temporary: boolean };
+type DirectoryFailure = { fingerprint: string; message: string; unavailable?: boolean };
+
+class ModelDirectoryError extends Error {
+  constructor(
+    message: string,
+    readonly unavailable = false
+  ) {
+    super(message);
+  }
+}
 export interface ImageModelDiscoveryStatus {
   enabled: boolean;
   primaryChannel: string | null;
@@ -24,9 +35,28 @@ export interface ImageModelDiscoveryStatus {
 }
 
 function fingerprint(channel: ImageChannelConfig): string {
-  return createHash("sha256")
-    .update(JSON.stringify([channel.name, channel.baseUrl, channel.apiKey]))
-    .digest("hex");
+  const identity = [channel.name, channel.baseUrl, channel.apiKey];
+  if (channel.manualModel) identity.push(channel.manualModel);
+  return createHash("sha256").update(JSON.stringify(identity)).digest("hex");
+}
+
+async function modelDirectoryHttpError(response: Response): Promise<ModelDirectoryError> {
+  // 只识别已确认的错误码；上游 message、正文及任何凭据都不能进入公开错误。
+  const payload: unknown = await response.json().catch(() => undefined);
+  const error = payload && typeof payload === "object" && "error" in payload ? payload.error : undefined;
+  if (error && typeof error === "object" && "code" in error && error.code === "key_expired") {
+    return new ModelDirectoryError("模型目录鉴权失败：API Key 已过期，请在服务商后台更换有效 Key。");
+  }
+  if (response.status === 401) {
+    return new ModelDirectoryError("模型目录鉴权失败：API Key 无效，请检查后重新填写。");
+  }
+  if (response.status === 403) {
+    return new ModelDirectoryError("模型目录鉴权失败：API Key 无权访问，请检查服务商权限。");
+  }
+  if (response.status === 404) {
+    return new ModelDirectoryError("模型目录接口不存在，请检查 Base URL 是否包含正确的 API 路径。", true);
+  }
+  return new ModelDirectoryError("模型目录 HTTP " + response.status, response.status >= 500 && response.status < 600);
 }
 
 function family(id: string): string {
@@ -181,25 +211,77 @@ export function buildDiscoveredImageModels(
 
 export class ImageModelDiscovery {
   private readonly catalogs = new Map<string, ChannelCatalog>();
-  private readonly errors = new Map<string, string>();
+  private readonly errors = new Map<string, DirectoryFailure>();
   private pending?: Promise<ImageModelDiscoveryStatus>;
   private timer?: ReturnType<typeof setInterval>;
-  constructor(private readonly options: { cachePath?: string; timeoutMs?: number; fetch?: typeof fetch } = {}) {}
+  constructor(
+    private readonly options: {
+      cachePath?: string;
+      timeoutMs?: number;
+      fetch?: typeof fetch;
+      validateBaseUrl?: typeof assertSafeImageChannelBaseUrl;
+    } = {}
+  ) {}
+
+  /** 检查单条候选线路，不写入共享目录状态，也不要求先启用或持久化。 */
+  async probeChannel(channel: ImageChannelConfig): Promise<{ modelIds: string[]; manualModel?: string }> {
+    await (this.options.validateBaseUrl ?? assertSafeImageChannelBaseUrl)(channel.baseUrl);
+    let text: string;
+    try {
+      const response = await (this.options.fetch ?? fetch)(channel.baseUrl + "/models", {
+        headers: { Authorization: "Bearer " + channel.apiKey, Accept: "application/json" },
+        signal: AbortSignal.timeout(this.options.timeoutMs ?? 10_000),
+        redirect: "error"
+      });
+      if (!response.ok) throw await modelDirectoryHttpError(response);
+      text = await response.text();
+    } catch (error) {
+      const failure =
+        error instanceof ModelDirectoryError
+          ? error
+          : new ModelDirectoryError(
+              "模型目录同步失败或超时，保留上次成功结果",
+              error instanceof Error && ["TimeoutError", "AbortError"].includes(error.name)
+            );
+      if (failure.unavailable && channel.manualModel) return { modelIds: [], manualModel: channel.manualModel };
+      throw failure;
+    }
+    if (text.length > 2_000_000) throw new Error("模型目录超过大小限制");
+    let payload: unknown;
+    try {
+      payload = JSON.parse(text);
+    } catch {
+      const unavailable = /^\s*(?:<!doctype\s+html\b|<html[\s>])/i.test(text);
+      if (unavailable && channel.manualModel) return { modelIds: [], manualModel: channel.manualModel };
+      throw new ModelDirectoryError("模型目录返回非 JSON 内容（可能处于维护中）", unavailable);
+    }
+    const modelIds = parseImageModelDirectory(payload).map((entry) => entry.id);
+    return {
+      modelIds,
+      ...(modelIds.length === 0 && channel.manualModel ? { manualModel: channel.manualModel } : {})
+    };
+  }
 
   private configuration() {
     const configured = readConfiguredImageModels();
-    const channels = resolveImageChannels();
+    const configuredProvider = process.env.IMAGE_PROVIDER_DEFAULT ?? process.env.AI_PROVIDER;
+    const available = resolveImageChannels();
+    // 本地 mock 模式仍允许页面显式添加临时 API；其他标签页继续使用 mock。
+    const channels =
+      configuredProvider === "mock" ? available.filter((channel) => channel.expiresAt !== undefined) : available;
+    const temporaryChannels = channels.filter((channel) => channel.expiresAt !== undefined);
     const preferred = process.env.IMAGE_MODEL_DISCOVERY_CHANNEL?.trim();
     const gpt = configured.find((x) => x.provider === "openai" && x.apiFormat === "gpt-image" && x.enabled);
     const primary = preferred
-      ? channels.find((x) => x.name === preferred)
+      ? (channels.find((x) => x.name === preferred) ?? temporaryChannels[0])
       : (channels.find((x) => x.name === gpt?.channels?.[0]?.name) ?? channels[0]);
-    const provider = process.env.IMAGE_PROVIDER_DEFAULT ?? process.env.AI_PROVIDER;
+    const provider = configuredProvider === "mock" && channels.length ? "openai" : configuredProvider;
     const enabled =
-      process.env.IMAGE_MODEL_DISCOVERY !== "false" &&
-      (process.env.NODE_ENV !== "test" || process.env.IMAGE_MODEL_DISCOVERY === "true") &&
-      provider !== "mock" &&
-      Boolean(primary);
+      Boolean(primary) &&
+      (temporaryChannels.length > 0 ||
+        (process.env.IMAGE_MODEL_DISCOVERY !== "false" &&
+          (process.env.NODE_ENV !== "test" || process.env.IMAGE_MODEL_DISCOVERY === "true") &&
+          provider !== "mock"));
     return { configured, channels, primary, enabled, provider: provider ?? (channels.length ? "openai" : "mock") };
   }
 
@@ -219,7 +301,7 @@ export class ImageModelDiscovery {
           this.catalogs.get(channel.name)?.fingerprint === fingerprint(channel)
             ? this.catalogs.get(channel.name)!.updatedAt
             : null,
-        error: this.errors.get(channel.name) ?? null
+        error: this.directoryFailure(channel)?.message ?? null
       }))
     };
   }
@@ -234,25 +316,34 @@ export class ImageModelDiscovery {
         primary,
         channels: [],
         error: null,
-        updatedAt: null
+        updatedAt: null,
+        manualModel: undefined as string | undefined
       };
     }
     const channel = channelName ? channels.find((entry) => entry.name === channelName) : primary;
     if (!channel) {
       if (channelName) throw new Error("所选 API 线路不存在或已停用。");
-      return { models: [], channel: null, primary, channels, error: "暂无可用 API 线路。", updatedAt: null };
+      return {
+        models: [],
+        channel: null,
+        primary,
+        channels,
+        error: "暂无可用 API 线路。",
+        updatedAt: null,
+        manualModel: undefined as string | undefined
+      };
     }
-    const directories = new Map(
-      channels.flatMap((entry) => {
-        const saved = this.catalogs.get(entry.name);
-        return saved?.fingerprint === fingerprint(entry) ? [[entry.name, saved.models] as const] : [];
-      })
-    );
-    const hasDirectory = directories.has(channel.name);
+    const verifiedDirectory = this.verifiedDirectory(channel);
+    const failure = this.directoryFailure(channel);
+    const manualModel = !verifiedDirectory && failure?.unavailable ? channel.manualModel : undefined;
+    // 手动型号只属于当前临时线路，不能借显式别名或同名模型转到其他线路。
+    const directories = manualModel
+      ? new Map([[channel.name, [{ id: manualModel }]]])
+      : this.modelDirectories(channels);
     const models =
-      enabled && hasDirectory
-        ? buildDiscoveredImageModels(channel, directories, configured, channels)
-        : enabled && channel.name !== primary?.name
+      enabled && (verifiedDirectory || manualModel)
+        ? buildDiscoveredImageModels(channel, directories, configured, manualModel ? [channel] : channels)
+        : channel.expiresAt !== undefined || (enabled && channel.name !== primary?.name)
           ? []
           : configured.map((model) => ({
               ...model,
@@ -269,10 +360,9 @@ export class ImageModelDiscovery {
       channel,
       primary,
       channels,
-      error: enabled
-        ? (this.errors.get(channel.name) ?? (!hasDirectory ? "尚未获取到该线路的模型目录。" : null))
-        : null,
-      updatedAt: hasDirectory ? this.catalogs.get(channel.name)!.updatedAt : null
+      error: enabled ? (failure?.message ?? (!verifiedDirectory ? "尚未获取到该线路的模型目录。" : null)) : null,
+      updatedAt: verifiedDirectory?.updatedAt ?? null,
+      manualModel
     };
   }
 
@@ -294,9 +384,12 @@ export class ImageModelDiscovery {
         .sort((a, b) => Number(b.name === selected.primary?.name) - Number(a.name === selected.primary?.name))
         .map((channel) => ({
           id: channel.name,
-          label: channel.name === selected.primary?.name ? "主线路 API" : "备用 API（" + channel.name + "）"
+          label: channel.name,
+          kind: channel.managedSource ?? (channel.expiresAt === undefined ? "environment" : "temporary"),
+          role: channel.name === selected.primary?.name ? "primary" : "backup"
         })),
       updatedAt: selected.updatedAt,
+      ...(selected.manualModel ? { manualModel: selected.manualModel } : {}),
       error: selected.error
     };
   }
@@ -307,10 +400,12 @@ export class ImageModelDiscovery {
     const model = selected.models.find(
       (entry) => entry.modelId === (requested ?? this.catalog(channelName).defaultModel)
     );
-    if (!model || !selected.channel) throw new Error("所选 API 不支持该模型或模型目录暂不可用，请重新选择。");
-    const snapshotModel = { ...structuredClone(model), primaryChannel: selected.channel.name };
+    const channel = selected.channel;
+    if (!model || !channel) throw new Error("所选 API 不支持该模型或模型目录暂不可用，请重新选择。");
+    const snapshotModel = { ...structuredClone(model), primaryChannel: channel.name };
+    const allowFailover = !selected.manualModel && channel.name === selected.primary?.name;
     const candidates = resolveModelChannels(snapshotModel, selected.channels).filter(
-      (entry) => selected.channel!.name === selected.primary?.name || entry.name === selected.channel!.name
+      (entry) => allowFailover || entry.name === channel.name
     );
     if (!candidates.length) throw new Error("所选 API 线路不可用。");
     return {
@@ -334,12 +429,7 @@ export class ImageModelDiscovery {
       publishImageModelConfigs(undefined);
       return;
     }
-    const directories = new Map(
-      channels.flatMap((channel) => {
-        const cached = this.catalogs.get(channel.name);
-        return cached?.fingerprint === fingerprint(channel) ? [[channel.name, cached.models] as const] : [];
-      })
-    );
+    const directories = this.modelDirectories(channels);
     if (directories.has(primary.name)) {
       // 默认注册表只发布主线路目录；显式选线通过 catalog/snapshot 独立解析。
       publishImageModelConfigs(buildDiscoveredImageModels(primary, directories, configured, channels));
@@ -387,58 +477,159 @@ export class ImageModelDiscovery {
     return this.pending;
   }
 
-  private async synchronize(): Promise<ImageModelDiscoveryStatus> {
+  private synchronizationState() {
     const { channels, enabled } = this.configuration();
-    if (!enabled) {
-      this.publish();
-      return this.status();
-    }
-    await Promise.all(
-      channels.map(async (channel) => {
-        try {
-          const response = await (this.options.fetch ?? fetch)(channel.baseUrl + "/models", {
-            headers: { Authorization: "Bearer " + channel.apiKey, Accept: "application/json" },
-            signal: AbortSignal.timeout(this.options.timeoutMs ?? 10_000),
-            redirect: "error"
-          });
-          if (!response.ok) throw new Error("模型目录 HTTP " + response.status);
-          const text = await response.text();
-          if (text.length > 2_000_000) throw new Error("模型目录超过大小限制");
-          let payload: unknown;
-          try {
-            payload = JSON.parse(text);
-          } catch {
-            throw new Error("模型目录返回非 JSON 内容（可能处于维护中）");
-          }
-          const models = parseImageModelDirectory(payload);
-          this.catalogs.set(channel.name, {
-            fingerprint: fingerprint(channel),
-            models,
-            updatedAt: new Date().toISOString()
-          });
-          this.errors.delete(channel.name);
-        } catch (error) {
-          // 不记录上游响应正文、URL或凭据；失败保留上一份成功目录。
-          const safe =
-            error instanceof Error && /^(模型目录|模型目录包含)/.test(error.message)
-              ? error.message
-              : "模型目录同步失败或超时，保留上次成功结果";
-          this.errors.set(channel.name, safe);
-        }
+    // 异步任务只持有地址与指纹，发送请求时再读取仍有效的凭据。
+    const targets = channels.map(
+      (channel): DiscoveryTarget => ({
+        name: channel.name,
+        baseUrl: channel.baseUrl,
+        fingerprint: fingerprint(channel),
+        temporary: channel.expiresAt !== undefined
       })
     );
-    this.publish();
-    if (this.options.cachePath && this.catalogs.size) {
-      try {
-        await mkdir(dirname(this.options.cachePath), { recursive: true });
-        const temporary = this.options.cachePath + "." + process.pid + ".tmp";
-        await writeFile(temporary, JSON.stringify(Object.fromEntries(this.catalogs)), { mode: 0o600 });
-        await rename(temporary, this.options.cachePath);
-      } catch {
-        this.errors.set(this.configuration().primary!.name, "目录已同步，但持久缓存写入失败");
+    return { enabled, targets, signature: JSON.stringify([enabled, targets]) };
+  }
+
+  private currentChannel(target: DiscoveryTarget) {
+    const { channels, enabled } = this.configuration();
+    if (!enabled) return undefined;
+    return channels.find((channel) => channel.name === target.name && fingerprint(channel) === target.fingerprint);
+  }
+
+  private requestDirectory(target: DiscoveryTarget) {
+    const channel = this.currentChannel(target);
+    if (!channel) return undefined;
+    return (this.options.fetch ?? fetch)(channel.baseUrl + "/models", {
+      headers: { Authorization: "Bearer " + channel.apiKey, Accept: "application/json" },
+      signal: AbortSignal.timeout(this.options.timeoutMs ?? 10_000),
+      redirect: "error"
+    });
+  }
+
+  private pruneCatalogs(targets: DiscoveryTarget[]) {
+    const current = new Map(targets.map((target) => [target.name, target.fingerprint]));
+    for (const [name, catalog] of this.catalogs) {
+      if (current.get(name) !== catalog.fingerprint) this.catalogs.delete(name);
+    }
+    for (const [name, failure] of this.errors) {
+      if (current.get(name) !== failure.fingerprint) this.errors.delete(name);
+    }
+  }
+
+  private directoryFailure(channel: ImageChannelConfig): DirectoryFailure | undefined {
+    const failure = this.errors.get(channel.name);
+    return failure?.fingerprint === fingerprint(channel) ? failure : undefined;
+  }
+
+  private verifiedDirectory(channel: ImageChannelConfig): ChannelCatalog | undefined {
+    const directory = this.catalogs.get(channel.name);
+    return directory?.fingerprint === fingerprint(channel) ? directory : undefined;
+  }
+
+  private modelDirectories(channels: ImageChannelConfig[]): Map<string, ModelEntry[]> {
+    return new Map(
+      channels.flatMap((channel) => {
+        const saved = this.verifiedDirectory(channel);
+        return saved ? [[channel.name, saved.models] as const] : [];
+      })
+    );
+  }
+
+  private async synchronize(): Promise<ImageModelDiscoveryStatus> {
+    for (;;) {
+      const state = this.synchronizationState();
+      this.pruneCatalogs(state.targets);
+      await Promise.all(
+        (state.enabled ? state.targets : []).map(async (target) => {
+          try {
+            if (this.options.validateBaseUrl || !this.options.fetch) {
+              await (this.options.validateBaseUrl ?? assertSafeImageChannelBaseUrl)(target.baseUrl);
+            }
+            // DNS 等待期间页面可能关闭或替换 Key，必须在真正发请求前复核。
+            let text: string;
+            try {
+              const pending = this.requestDirectory(target);
+              if (!pending) return;
+              const response = await pending;
+              if (!response.ok) throw await modelDirectoryHttpError(response);
+              text = await response.text();
+            } catch (error) {
+              if (error instanceof ModelDirectoryError) throw error;
+              throw new ModelDirectoryError(
+                "模型目录同步失败或超时，保留上次成功结果",
+                error instanceof Error && ["TimeoutError", "AbortError"].includes(error.name)
+              );
+            }
+            if (text.length > 2_000_000) throw new Error("模型目录超过大小限制");
+            let payload: unknown;
+            try {
+              payload = JSON.parse(text);
+            } catch {
+              throw new ModelDirectoryError(
+                "模型目录返回非 JSON 内容（可能处于维护中）",
+                /^\s*(?:<!doctype\s+html\b|<html[\s>])/i.test(text)
+              );
+            }
+            const models = parseImageModelDirectory(payload);
+            const current = this.currentChannel(target);
+            if (!current) return;
+            if (!models.length && current.manualModel) {
+              throw new ModelDirectoryError("模型目录没有返回可用的生图型号，已改用手动型号。", true);
+            }
+            this.catalogs.set(target.name, {
+              fingerprint: target.fingerprint,
+              models,
+              updatedAt: new Date().toISOString()
+            });
+            this.errors.delete(target.name);
+          } catch (error) {
+            if (!this.currentChannel(target)) return;
+            // 不记录上游响应正文、URL或凭据；失败保留上一份成功目录。
+            const safe =
+              error instanceof Error && /^(模型目录|模型目录包含)/.test(error.message)
+                ? error.message
+                : "模型目录同步失败或超时，保留上次成功结果";
+            this.errors.set(target.name, {
+              fingerprint: target.fingerprint,
+              message: safe,
+              unavailable: error instanceof ModelDirectoryError && error.unavailable
+            });
+          }
+        })
+      );
+      this.pruneCatalogs(this.synchronizationState().targets);
+      this.publish();
+      await this.persistCache();
+      // refresh() 的并发调用共享任务；配置中途变化必须在同一任务内同步新渠道。
+      if (state.signature === this.synchronizationState().signature) {
+        return { ...this.status(), refreshing: false };
       }
     }
-    return { ...this.status(), refreshing: false };
+  }
+
+  private async persistCache(): Promise<void> {
+    if (this.options.cachePath) {
+      try {
+        await mkdir(dirname(this.options.cachePath), { recursive: true });
+        const targets = this.synchronizationState().targets;
+        this.pruneCatalogs(targets);
+        // 页面临时目录及其 Key 指纹不落盘；最后一个渠道关闭时也覆盖旧缓存。
+        const persistentNames = new Set(targets.filter((target) => !target.temporary).map((target) => target.name));
+        const catalogs = [...this.catalogs].filter(([name]) => persistentNames.has(name));
+        const temporary = this.options.cachePath + "." + process.pid + ".tmp";
+        await writeFile(temporary, JSON.stringify(Object.fromEntries(catalogs)), { mode: 0o600 });
+        await rename(temporary, this.options.cachePath);
+      } catch {
+        const primary = this.configuration().primary;
+        if (primary && !this.directoryFailure(primary)) {
+          this.errors.set(primary.name, {
+            fingerprint: fingerprint(primary),
+            message: "目录已同步，但持久缓存写入失败"
+          });
+        }
+      }
+    }
   }
 
   async close(): Promise<void> {

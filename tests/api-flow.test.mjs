@@ -2671,207 +2671,230 @@ test("api and worker complete generation with openai provider flow", async () =>
   }
 });
 
-for (const failsSecondImage of [false, true]) {
-  test(`generation task exposes real progress with ${failsSecondImage ? "failure" : "success"} on the second image`, async () => {
-    const dir = await mkdtemp(join(tmpdir(), "imagora-api-openai-running-"));
-    const port = await reserveUnusedPort();
-    const storePath = join(dir, "store.json");
-    const openAiServer = createFakeOpenAiServer([
-      {
-        delayMs: 2500,
-        status: 200,
-        body: {
-          id: "openai_req_slow_1",
-          data: [{ b64_json: onePixelPngBase64 }]
-        }
-      },
-      {
-        delayMs: 2500,
-        status: failsSecondImage ? 500 : 200,
-        body: { id: "openai_req_slow_2", data: [{ b64_json: onePixelPngBase64 }] }
-      }
-    ]);
-    await openAiServer.listen();
-    const env = {
-      ...process.env,
-      NODE_ENV: "test",
-      API_HOST: "127.0.0.1",
-      API_PORT: String(port),
-      ALLOW_BEARER_SESSION_AUTH: "false",
-      IMAGORA_STORE_PATH: storePath,
-      EXPOSE_CAPTCHA_ANSWER_FOR_TESTS: "true",
-      ORDER_PENDING_TTL_MINUTES: "30",
-      WORKER_POLL_INTERVAL_MS: "100",
-      QUEUE_PROVIDER: "inline",
-      IMAGE_PROVIDER_DEFAULT: "openai",
-      IMAGE_MODEL_DEFAULT: "openai:gpt-image-2",
-      OPENAI_API_KEY: "sk-test",
-      OPENAI_BASE_URL: `http://127.0.0.1:${openAiServer.port}`,
-      OPENAI_TIMEOUT_MS: "10000",
-      OPENAI_MAX_RETRIES: "0",
-      OPENAI_RETRY_BASE_MS: "10"
-    };
-    const api = spawn(process.execPath, ["apps/api/dist/main.js"], { env, stdio: "ignore" });
-    const worker = spawn(process.execPath, ["apps/worker/dist/main.js"], { env, stdio: "ignore" });
-
-    try {
-      const baseUrl = `http://127.0.0.1:${port}`;
-      await waitForHealth(baseUrl);
-
-      const demo = await login(baseUrl, "demo@imagora.local", "Demo123!");
-      const created = await post(
-        baseUrl,
-        "/api/generation/tasks",
-        {
-          clientRequestId: randomUUID(),
-          prompt: "A realistic portrait photo with natural daylight",
-          style: "realistic",
-          aspectRatio: "1:1",
-          quantity: 2,
-          quality: "standard"
-        },
-        demo.session
+for (const quantity of [2, 4]) {
+  for (const failsSecondImage of [false, true]) {
+    test(`generation task exposes real progress with ${failsSecondImage ? "failure" : "success"} on the last of ${quantity} images`, async () => {
+      const dir = await mkdtemp(join(tmpdir(), "imagora-api-openai-running-"));
+      const port = await reserveUnusedPort();
+      const storePath = join(dir, "store.json");
+      const openAiServer = createFakeOpenAiServer(
+        Array.from({ length: quantity }, (_, index) => ({
+          delayMs: index === quantity - 1 ? 6500 : 2500,
+          status: index === quantity - 1 && failsSecondImage ? 500 : 200,
+          body: { id: `openai_req_slow_${index}`, data: [{ b64_json: onePixelPngBase64 }] }
+        }))
       );
+      await openAiServer.listen();
+      const env = {
+        ...process.env,
+        NODE_ENV: "test",
+        API_HOST: "127.0.0.1",
+        API_PORT: String(port),
+        ALLOW_BEARER_SESSION_AUTH: "false",
+        IMAGORA_STORE_PATH: storePath,
+        EXPOSE_CAPTCHA_ANSWER_FOR_TESTS: "true",
+        ORDER_PENDING_TTL_MINUTES: "30",
+        WORKER_POLL_INTERVAL_MS: "100",
+        QUEUE_PROVIDER: "inline",
+        IMAGE_PROVIDER_DEFAULT: "openai",
+        IMAGE_MODEL_DEFAULT: "openai:gpt-image-2",
+        OPENAI_API_KEY: "sk-test",
+        OPENAI_BASE_URL: `http://127.0.0.1:${openAiServer.port}`,
+        OPENAI_TIMEOUT_MS: "10000",
+        OPENAI_MAX_RETRIES: "0",
+        OPENAI_RETRY_BASE_MS: "10"
+      };
+      const api = spawn(process.execPath, ["apps/api/dist/main.js"], { env, stdio: "ignore" });
+      const worker = spawn(process.execPath, ["apps/worker/dist/main.js"], { env, stdio: "ignore" });
 
-      await waitForCondition(
-        () => openAiServer.requests.length === 1,
-        3000,
-        50,
-        "Worker did not reach OpenAI provider"
-      );
+      try {
+        const baseUrl = `http://127.0.0.1:${port}`;
+        await waitForHealth(baseUrl);
 
-      const detailStartedAt = Date.now();
-      const detailSnapshot = await fetchJsonWithTimeout(
-        `${baseUrl}/api/generation/tasks/${created.data.task.id}`,
-        { headers: sessionHeaders(demo.session) },
-        1500
-      );
-      const detailElapsedMs = Date.now() - detailStartedAt;
-      assert.equal(detailSnapshot.response.status, 200);
-      assert.ok(detailElapsedMs < 1500, `Task detail request took ${detailElapsedMs}ms`);
-      assert.equal(detailSnapshot.payload.data.task.status, "RUNNING");
-      assert.equal(detailSnapshot.payload.data.task.progress.stage, "GENERATING");
-      assert.equal(detailSnapshot.payload.data.task.progress.generatedImages, 0);
-      // 读取路径不再争用写锁；响应可能早于节流进度写入，单独等待首个步骤落库。
-      await waitForCondition(
-        async () => {
-          const snapshot = await get(baseUrl, `/api/generation/tasks/${created.data.task.id}`, demo.session);
-          return snapshot.data.task.progress.imageSteps[0] === 1;
-        },
-        1500,
-        25,
-        "Worker did not persist the first generation step"
-      );
-      const eventsUrl = baseUrl + "/api/generation/tasks/" + created.data.task.id + "/events";
-      const unauthorized = await fetch(eventsUrl);
-      assert.equal(unauthorized.status, 401);
-      const admin = await login(baseUrl, "admin@imagora.local", "Admin123!");
-      const foreign = await fetch(eventsUrl, { headers: sessionHeaders(admin.session) });
-      assert.equal(foreign.status, 404);
-      const liveResponse = await fetch(eventsUrl, {
-        headers: sessionHeaders(demo.session),
-        signal: AbortSignal.timeout(15_000)
-      });
-      assert.equal(liveResponse.status, 200);
-      assert.ok(liveResponse.headers.get("content-type").includes("text/event-stream"));
-      const liveSnapshots = [];
-      const streamFinished = (async () => {
-        let buffer = "";
-        const decoder = new TextDecoder();
-        for await (const chunk of liveResponse.body) {
-          buffer += decoder.decode(chunk, { stream: true });
-          let boundary;
-          while ((boundary = buffer.indexOf("\n\n")) >= 0) {
-            const event = buffer.slice(0, boundary);
-            buffer = buffer.slice(boundary + 2);
-            const data = event.split("\n").find((line) => line.startsWith("data: "));
-            if (data) {
-              const payload = JSON.parse(data.slice(6));
-              if (payload.task) {
-                assertPublicGenerationTask(payload.task);
-                liveSnapshots.push(payload);
+        const demo = await login(baseUrl, "demo@imagora.local", "Demo123!");
+        const created = await post(
+          baseUrl,
+          "/api/generation/tasks",
+          {
+            clientRequestId: randomUUID(),
+            prompt: "A realistic portrait photo with natural daylight",
+            style: "realistic",
+            aspectRatio: "1:1",
+            quantity,
+            quality: "standard"
+          },
+          demo.session
+        );
+
+        await waitForCondition(
+          () => openAiServer.requests.length === quantity,
+          3000,
+          50,
+          "Worker did not issue both image requests concurrently"
+        );
+
+        const detailStartedAt = Date.now();
+        const detailSnapshot = await fetchJsonWithTimeout(
+          `${baseUrl}/api/generation/tasks/${created.data.task.id}`,
+          { headers: sessionHeaders(demo.session) },
+          1500
+        );
+        const detailElapsedMs = Date.now() - detailStartedAt;
+        assert.equal(detailSnapshot.response.status, 200);
+        assert.ok(detailElapsedMs < 1500, `Task detail request took ${detailElapsedMs}ms`);
+        assert.equal(detailSnapshot.payload.data.task.status, "RUNNING");
+        assert.equal(detailSnapshot.payload.data.task.progress.stage, "GENERATING");
+        assert.equal(detailSnapshot.payload.data.task.progress.generatedImages, 0);
+        // 读取路径不再争用写锁；响应可能早于节流进度写入，单独等待首个步骤落库。
+        await waitForCondition(
+          async () => {
+            const snapshot = await get(baseUrl, `/api/generation/tasks/${created.data.task.id}`, demo.session);
+            return snapshot.data.task.progress.imageSteps[0] === 1;
+          },
+          1500,
+          25,
+          "Worker did not persist the first generation step"
+        );
+        const eventsUrl = baseUrl + "/api/generation/tasks/" + created.data.task.id + "/events";
+        const unauthorized = await fetch(eventsUrl);
+        assert.equal(unauthorized.status, 401);
+        const admin = await login(baseUrl, "admin@imagora.local", "Admin123!");
+        const foreign = await fetch(eventsUrl, { headers: sessionHeaders(admin.session) });
+        assert.equal(foreign.status, 404);
+        const liveResponse = await fetch(eventsUrl, {
+          headers: sessionHeaders(demo.session),
+          signal: AbortSignal.timeout(15_000)
+        });
+        assert.equal(liveResponse.status, 200);
+        assert.ok(liveResponse.headers.get("content-type").includes("text/event-stream"));
+        const liveSnapshots = [];
+        const streamFinished = (async () => {
+          let buffer = "";
+          const decoder = new TextDecoder();
+          for await (const chunk of liveResponse.body) {
+            buffer += decoder.decode(chunk, { stream: true });
+            let boundary;
+            while ((boundary = buffer.indexOf("\n\n")) >= 0) {
+              const event = buffer.slice(0, boundary);
+              buffer = buffer.slice(boundary + 2);
+              const data = event.split("\n").find((line) => line.startsWith("data: "));
+              if (data) {
+                const payload = JSON.parse(data.slice(6));
+                if (payload.task) {
+                  assertPublicGenerationTask(payload.task);
+                  liveSnapshots.push(payload);
+                }
               }
             }
           }
-        }
-      })();
+        })();
 
-      const listStartedAt = Date.now();
-      const listSnapshot = await fetchJsonWithTimeout(
-        `${baseUrl}/api/generation/tasks?limit=5`,
-        { headers: sessionHeaders(demo.session) },
-        1500
-      );
-      const listElapsedMs = Date.now() - listStartedAt;
-      assert.equal(listSnapshot.response.status, 200);
-      assert.ok(listElapsedMs < 1500, `Task list request took ${listElapsedMs}ms`);
-      assert.equal(listSnapshot.payload.data.tasks[0].id, created.data.task.id);
-      assert.equal(listSnapshot.payload.data.tasks[0].status, "RUNNING");
+        // 前序断言失败会关闭 API；先观察流拒绝，避免掩盖原断言，后面仍 await 原 promise。
+        void streamFinished.catch(() => {});
 
-      await waitForCondition(
-        () => openAiServer.requests.length === 2,
-        5000,
-        50,
-        "Worker did not request the second image"
-      );
-      const partial = await get(baseUrl, `/api/generation/tasks/${created.data.task.id}`, demo.session);
-      assert.equal(partial.data.task.status, "RUNNING");
-      assert.equal(partial.data.task.progress.generatedImages, 1);
-      assert.deepEqual(partial.data.task.progress.imageSteps, [2, 1]);
-      assert.equal(partial.data.task.progress.savedImages, 0);
-      assert.equal(partial.data.images.length, 0);
-      const persisted = await readStore(storePath);
-      assert.equal(
-        persisted.generationTasks.find((task) => task.id === created.data.task.id).progress.generatedImages,
-        1
-      );
-      const completed = await waitForTask(baseUrl, demo.session, created.data.task.id);
-      await streamFinished;
-      assert.ok(liveSnapshots.some(({ task }) => task.progress.imageSteps[0] === 1));
-      assert.ok(liveSnapshots.some(({ task }) => task.progress.generatedImages === 1 && task.status === "RUNNING"));
-      assert.equal(liveSnapshots.at(-1).task.status, completed.data.task.status);
-      const events = liveSnapshots.at(-1).task.progress.events;
-      assert.ok(events.some((event) => event.stage === "RECEIVING"));
-      assert.ok(events.every((event, index) => index === 0 || event.sequence > events[index - 1].sequence));
-      const restoredStream = await fetch(eventsUrl, {
-        headers: sessionHeaders(demo.session),
-        signal: AbortSignal.timeout(2000)
-      });
-      assert.match(await restoredStream.text(), new RegExp(completed.data.task.status));
-      if (failsSecondImage) {
-        assert.equal(completed.data.task.status, "FAILED");
-        assert.equal(completed.data.images.length, 0);
-        assert.equal(completed.data.task.progress.generatedImages, 1);
-        assert.equal(completed.data.task.progress.savedImages, 0);
-        assert.equal(completed.data.task.refundedCredits, completed.data.task.creditCost);
-        const retried = await post(baseUrl, `/api/generation/tasks/${created.data.task.id}/retry`, {}, demo.session);
-        assert.equal(retried.data.task.progress.stage, "QUEUED");
-        assert.equal(retried.data.task.progress.generatedImages, 0);
-        assert.deepEqual(retried.data.task.progress.imageSteps, []);
-        assert.deepEqual(retried.data.task.progress.events, []);
-        assertPublicGenerationTask(retried.data.task);
-      } else {
-        assert.equal(completed.data.task.status, "SUCCEEDED");
-        assert.equal(completed.data.images.length, 2);
-        assert.equal(completed.data.task.progress.stage, "COMPLETED");
-        assert.equal(completed.data.task.progress.generatedImages, 2);
-        assert.equal(completed.data.task.progress.reviewedImages, 2);
-        assert.equal(completed.data.task.progress.savedImages, 2);
-        assert.deepEqual(completed.data.task.progress.imageSteps, [5, 5]);
-        for (const stage of ["GENERATING", "RECEIVING", "REVIEWING", "SAVING", "COMPLETED"]) {
-          assert.ok(
-            events.some((event) => event.stage === stage),
-            "missing step: " + stage
+        const listStartedAt = Date.now();
+        const listSnapshot = await fetchJsonWithTimeout(
+          `${baseUrl}/api/generation/tasks?limit=5`,
+          { headers: sessionHeaders(demo.session) },
+          1500
+        );
+        const listElapsedMs = Date.now() - listStartedAt;
+        assert.equal(listSnapshot.response.status, 200);
+        assert.ok(listElapsedMs < 1500, `Task list request took ${listElapsedMs}ms`);
+        assert.equal(listSnapshot.payload.data.tasks[0].id, created.data.task.id);
+        assert.equal(listSnapshot.payload.data.tasks[0].status, "RUNNING");
+
+        await waitForCondition(
+          () => openAiServer.requests.length === quantity,
+          5000,
+          50,
+          "Worker did not request the second image"
+        );
+        // 每次发图前会异步复核临时凭据，步骤写入仍按节流规则落库，不与上游请求同步。
+        await waitForCondition(
+          async () => {
+            const snapshot = await get(baseUrl, `/api/generation/tasks/${created.data.task.id}`, demo.session);
+            return (
+              snapshot.data.images.length === quantity - 1 && snapshot.data.task.progress.savedImages === quantity - 1
+            );
+          },
+          5000,
+          25,
+          "Worker did not deliver the first image while the second request was still running"
+        );
+        const partial = await get(baseUrl, `/api/generation/tasks/${created.data.task.id}`, demo.session);
+        assert.equal(partial.data.task.status, "RUNNING");
+        assert.equal(partial.data.task.progress.generatedImages, quantity - 1);
+        assert.deepEqual([...partial.data.task.progress.imageSteps].sort(), [1, ...Array(quantity - 1).fill(5)]);
+        assert.equal(partial.data.task.progress.savedImages, quantity - 1);
+        assert.equal(partial.data.images.length, quantity - 1);
+        const persisted = await readStore(storePath);
+        assert.equal(
+          persisted.generationTasks.find((task) => task.id === created.data.task.id).progress.generatedImages,
+          quantity - 1
+        );
+        const completed = await waitForTask(baseUrl, demo.session, created.data.task.id);
+        await streamFinished;
+        assert.ok(liveSnapshots.some(({ task }) => task.progress.imageSteps[0] === 1));
+        assert.ok(
+          liveSnapshots.some(({ task }) => task.progress.generatedImages === quantity - 1 && task.status === "RUNNING")
+        );
+        assert.ok(
+          liveSnapshots.some(({ task, images }) => task.status === "RUNNING" && images.length === quantity - 1)
+        );
+        assert.equal(liveSnapshots.at(-1).task.status, completed.data.task.status);
+        const events = liveSnapshots.at(-1).task.progress.events;
+        assert.ok(events.some((event) => event.stage === "RECEIVING"));
+        assert.ok(events.every((event, index) => index === 0 || event.sequence > events[index - 1].sequence));
+        const restoredStream = await fetch(eventsUrl, {
+          headers: sessionHeaders(demo.session),
+          signal: AbortSignal.timeout(2000)
+        });
+        assert.match(await restoredStream.text(), new RegExp(completed.data.task.status));
+        if (failsSecondImage) {
+          assert.equal(completed.data.task.status, "SUCCEEDED");
+          assert.equal(completed.data.task.failureCode, "PARTIAL_IMAGE_FAILURE");
+          assert.match(completed.data.task.failureMessage, new RegExp(`${quantity - 1} / ${quantity}`));
+          assert.equal(completed.data.images.length, quantity - 1);
+          assert.equal(completed.data.images[0].id, partial.data.images[0].id);
+          assert.equal(completed.data.task.progress.generatedImages, quantity - 1);
+          assert.equal(completed.data.task.progress.savedImages, quantity - 1);
+          assert.ok(completed.data.task.refundedCredits > 0);
+          assert.ok(completed.data.task.refundedCredits < completed.data.task.creditCost);
+          const stored = await readStore(storePath);
+          const incidents = stored.operationalIncidents.filter((incident) => incident.taskId === created.data.task.id);
+          assert.equal(incidents.length, 1);
+          assert.equal(incidents[0].errorCode, "PROVIDER_FAILED");
+          assert.equal(incidents[0].severity, "warning");
+          assert.match(incidents[0].message, /图片未交付/);
+          const refunds = stored.creditLedgerEntries.filter(
+            (entry) => entry.sourceId === created.data.task.id && entry.type === "REFUND"
           );
+          assert.equal(refunds.length, 1);
+          assert.equal(refunds[0].amount, completed.data.task.refundedCredits);
+        } else {
+          assert.equal(completed.data.task.status, "SUCCEEDED");
+          assert.equal(completed.data.images.length, quantity);
+          assert.equal(completed.data.task.progress.stage, "COMPLETED");
+          assert.equal(completed.data.task.progress.generatedImages, quantity);
+          assert.equal(completed.data.task.progress.reviewedImages, quantity);
+          assert.equal(completed.data.task.progress.savedImages, quantity);
+          assert.deepEqual(completed.data.task.progress.imageSteps, Array(quantity).fill(5));
+          for (const stage of ["GENERATING", "RECEIVING", "REVIEWING", "SAVING", "COMPLETED"]) {
+            assert.ok(
+              events.some((event) => event.stage === stage),
+              "missing step: " + stage
+            );
+          }
         }
+      } finally {
+        api.kill();
+        worker.kill();
+        await openAiServer.close();
+        await rm(dir, { recursive: true, force: true });
       }
-    } finally {
-      api.kill();
-      worker.kill();
-      await openAiServer.close();
-      await rm(dir, { recursive: true, force: true });
-    }
-  });
+    });
+  }
 }
 
 test("api and worker share the same relative json store across different process cwd values", async () => {
@@ -3187,6 +3210,7 @@ function productionApiEnv(overrides = {}) {
     DATABASE_URL: "postgresql://imagora:imagora@db.example:5432/imagora",
     REDIS_URL: "redis://redis.example:6379",
     OPENAI_API_KEY: "sk-test",
+    IMAGE_CHANNEL_CONFIG_KEY: "production-test-key-with-32-characters",
     S3_ENDPOINT: "https://s3.example",
     S3_BUCKET: "imagora",
     S3_ACCESS_KEY_ID: "test-access-key",
@@ -3482,6 +3506,10 @@ function assertPublicGenerationTask(task) {
     "id",
     "userId",
     "clientRequestId",
+    "conversationId",
+    "userPrompt",
+    "parentTaskId",
+    "retryOfTaskId",
     "referenceImageId",
     "prompt",
     "negativePrompt",

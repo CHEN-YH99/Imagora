@@ -147,10 +147,23 @@ export function advanceGenerationProgress(
   return { ...next, events: [...events, next].slice(-64) };
 }
 
+export interface Conversation {
+  id: string;
+  userId: string;
+  title: string;
+  createdAt: string;
+  updatedAt: string;
+  archivedAt: string | null;
+}
+
 export interface GenerationTask {
   id: string;
   userId: string;
   clientRequestId: string;
+  conversationId?: string | null;
+  userPrompt?: string | null;
+  parentTaskId?: string | null;
+  retryOfTaskId?: string | null;
   referenceImageId: string | null;
   prompt: string;
   negativePrompt: string | null;
@@ -183,6 +196,10 @@ export type PublicGenerationTask = Pick<
   | "id"
   | "userId"
   | "clientRequestId"
+  | "conversationId"
+  | "userPrompt"
+  | "parentTaskId"
+  | "retryOfTaskId"
   | "referenceImageId"
   | "prompt"
   | "negativePrompt"
@@ -424,6 +441,7 @@ export interface StoreData {
   creditAccounts: UserCreditAccount[];
   creditLedgerEntries: CreditLedgerEntry[];
   generationTasks: GenerationTask[];
+  conversations: Conversation[];
   referenceImages: ReferenceImage[];
   generatedImages: GeneratedImage[];
   imageFavorites: ImageFavorite[];
@@ -462,6 +480,8 @@ export type ErrorCode =
   | "FORBIDDEN"
   | "NOT_FOUND"
   | "CONFLICT"
+  | "CONVERSATION_BUSY"
+  | "CONVERSATION_ARCHIVED"
   | "INSUFFICIENT_CREDITS"
   | "CONTENT_BLOCKED"
   | "CONTENT_REVIEW_REQUIRED"
@@ -531,6 +551,10 @@ export function publicGenerationTask(task: GenerationTask): PublicGenerationTask
     id: task.id,
     userId: task.userId,
     clientRequestId: task.clientRequestId,
+    conversationId: task.conversationId ?? null,
+    userPrompt: task.userPrompt ?? null,
+    parentTaskId: task.parentTaskId ?? null,
+    retryOfTaskId: task.retryOfTaskId ?? null,
     referenceImageId: task.referenceImageId,
     prompt: task.prompt,
     negativePrompt: task.negativePrompt,

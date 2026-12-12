@@ -1,5 +1,9 @@
 import { createImageGenerationSnapshot, quoteImageGeneration } from "@imagora/ai-providers";
-import { imageModelDiscovery } from "../image-model-discovery.js";
+import {
+  imageModelDiscovery,
+  refreshManagedImageChannels,
+  withRequestImageChannels
+} from "../image-model-discovery.js";
 import { z } from "zod";
 import { Readable } from "node:stream";
 import { createHash } from "node:crypto";
@@ -10,8 +14,10 @@ import { sessionToken } from "../auth-runtime.js";
 import { createGenerationEventsRuntime } from "../generation-events-runtime.js";
 import {
   createGenerationProgress,
+  maxPromptLength,
   generationMetadataFromTask,
   type GenerationTask,
+  type Conversation,
   type ReferenceImage,
   type StoreData
 } from "@imagora/shared";
@@ -49,10 +55,138 @@ export function registerGenerationRoutes(app: ApiRouteApp, context: ApiRouteCont
     withoutImagePublicUrl
   } = context;
 
+  const conversationQuery = z.object({
+    limit: z.coerce.number().int().min(1).max(100).default(30),
+    offset: z.coerce.number().int().min(0).max(100_000).default(0),
+    search: z.string().trim().max(120).optional()
+  });
+  const conversationParams = z.object({ conversationId: z.string().min(1).max(120) });
+  const pageInfo = (offset: number, limit: number, total: number, length: number) => ({
+    offset,
+    limit,
+    total,
+    hasMore: offset + length < total
+  });
+  const ownConversation = (data: StoreData, userId: string, id: string) => {
+    const conversation = data.conversations.find((item) => item.id === id && item.userId === userId);
+    if (!conversation) throw new AppError("NOT_FOUND", "Conversation was not found", 404);
+    return conversation;
+  };
+
+  app.get("/api/conversations", async (request, reply) => {
+    const { user } = await requireSession(request);
+    const query = conversationQuery.parse(request.query);
+    const result = await store.readConversations({ userId: user.id, ...query });
+    reply.header("Cache-Control", "no-store");
+    return envelope(request, {
+      conversations: result.conversations,
+      pageInfo: pageInfo(query.offset, query.limit, result.total, result.conversations.length)
+    });
+  });
+
+  app.get("/api/conversations/:conversationId", async (request, reply) => {
+    const { user } = await requireSession(request);
+    const { conversationId } = conversationParams.parse(request.params);
+    const query = conversationQuery.parse(request.query);
+    const { conversations } = await store.readConversations({
+      userId: user.id,
+      conversationId,
+      includeArchived: true,
+      offset: 0,
+      limit: 1
+    });
+    const conversation = conversations[0];
+    if (!conversation) throw new AppError("NOT_FOUND", "Conversation was not found", 404);
+    const result = await store.readGenerationTasks({
+      userId: user.id,
+      conversationId,
+      offset: query.offset,
+      limit: query.limit,
+      includeImages: true
+    });
+    reply.header("Cache-Control", "no-store");
+    return envelope(request, {
+      conversation,
+      tasks: result.generationTasks.map((task) => taskWithRefund(result, task)),
+      images: result.generatedImages.map(withoutImagePublicUrl),
+      pageInfo: pageInfo(query.offset, query.limit, result.total, result.generationTasks.length)
+    });
+  });
+
+  app.patch("/api/conversations/:conversationId", async (request) => {
+    const { user } = await requireSession(request);
+    const { conversationId } = conversationParams.parse(request.params);
+    const input = z
+      .object({
+        title: z.string().trim().min(1).max(80).optional(),
+        archived: z.boolean().optional()
+      })
+      .strict()
+      .refine((value) => value.title !== undefined || value.archived !== undefined)
+      .parse(request.body);
+    const conversation = await store.updateScoped(
+      { conversations: { userId: user.id, ids: [conversationId] } },
+      (data) => {
+        const item = ownConversation(data, user.id, conversationId);
+        const now = new Date().toISOString();
+        if (input.title !== undefined) item.title = input.title;
+        if (input.archived !== undefined) item.archivedAt = input.archived ? now : null;
+        item.updatedAt = now;
+        return { ...item };
+      }
+    );
+    return envelope(request, { conversation });
+  });
+
+  function resolveChatInput(
+    data: StoreData,
+    userId: string,
+    input: z.infer<typeof generationInputSchema>,
+    retry: boolean
+  ) {
+    if (input.userPrompt === undefined && !input.conversationId && !input.legacyTaskId && !input.parentTaskId)
+      return input;
+    const legacy = input.legacyTaskId ? mustFindOwnTask(data, userId, input.legacyTaskId) : null;
+    if (input.conversationId && legacy?.conversationId && input.conversationId !== legacy.conversationId) {
+      throw new AppError("VALIDATION_ERROR", "旧记录不属于当前会话。", 400);
+    }
+    const conversationId = input.conversationId ?? legacy?.conversationId ?? undefined;
+    if (conversationId) {
+      const conversation = ownConversation(data, userId, conversationId);
+      if (conversation.archivedAt) throw new AppError("CONVERSATION_ARCHIVED", "请先恢复已归档的会话。", 409);
+    }
+    // null 显式清除引用；保留到事务内二次解析，避免再次回退到旧任务。
+    const parentTaskId = input.parentTaskId === null ? null : (input.parentTaskId ?? (retry ? undefined : legacy?.id));
+    const parent = parentTaskId && !retry ? mustFindOwnTask(data, userId, parentTaskId) : null;
+    if (parent && (parent.conversationId ? parent.conversationId !== conversationId : parent.id !== legacy?.id)) {
+      throw new AppError("VALIDATION_ERROR", "引用的生成记录不属于当前会话。", 400);
+    }
+    if (
+      data.generationTasks.some(
+        (task) =>
+          task.userId === userId &&
+          (task.status === "PENDING" || task.status === "RUNNING") &&
+          ((conversationId && task.conversationId === conversationId) || task.id === legacy?.id)
+      )
+    )
+      throw new AppError("CONVERSATION_BUSY", "当前会话仍在生成，请等待完成后再发送。", 409);
+    const userPrompt = input.userPrompt ?? input.prompt;
+    const prompt = retry
+      ? input.prompt
+      : parent
+        ? `基础图片描述：\n${parent.prompt}\n\n本轮修改要求（与基础描述冲突时，以本轮要求为准）：\n${userPrompt}`
+        : userPrompt;
+    if (prompt.length > maxPromptLength) {
+      throw new AppError("VALIDATION_ERROR", "当前上下文过长，请清除引用并输入完整描述，或新建对话。", 400);
+    }
+    return { ...input, userPrompt, prompt, conversationId, parentTaskId };
+  }
+
   function resolveRequestedGeneration(input: z.infer<typeof generationInputSchema>) {
     try {
-      if (input.channel) {
-        const modelSnapshot = imageModelDiscovery.snapshot(input.channel, input.model);
+      const channel = input.channel ?? imageModelDiscovery.catalog().channel;
+      if (channel) {
+        const modelSnapshot = imageModelDiscovery.snapshot(channel, input.model);
         return {
           modelSnapshot,
           estimated: quoteImageGeneration({ ...input, model: modelSnapshot.model.modelId, modelSnapshot })
@@ -71,7 +205,12 @@ export function registerGenerationRoutes(app: ApiRouteApp, context: ApiRouteCont
     reply.header("Cache-Control", "no-store");
     const { channel } = z.object({ channel: z.string().trim().min(1).max(64).optional() }).parse(request.query);
     try {
-      return envelope(request, imageModelDiscovery.catalog(channel));
+      await refreshManagedImageChannels();
+      const userId = request.headers["x-image-channel-lease"] ? (await requireSession(request)).user.id : undefined;
+      return envelope(
+        request,
+        withRequestImageChannels(request, userId, () => imageModelDiscovery.catalog(channel))
+      );
     } catch (error) {
       throw new AppError("VALIDATION_ERROR", error instanceof Error ? error.message : "线路不可用。", 400);
     }
@@ -79,9 +218,14 @@ export function registerGenerationRoutes(app: ApiRouteApp, context: ApiRouteCont
 
   app.post("/api/generation/quote", async (request) => {
     assertFeatureEnabled("generation");
-    await requireSession(request);
+    const { user } = await requireSession(request);
     const input = generationInputSchema.parse(request.body);
-    const estimatedCost = input.channel ? resolveRequestedGeneration(input).estimated.creditCost : quote(input);
+    await refreshManagedImageChannels();
+    const estimatedCost = withRequestImageChannels(
+      request,
+      user.id,
+      () => resolveRequestedGeneration(input).estimated.creditCost
+    );
     return envelope(request, { creditCost: estimatedCost, balanceRequired: estimatedCost });
   });
 
@@ -101,6 +245,9 @@ export function registerGenerationRoutes(app: ApiRouteApp, context: ApiRouteCont
     return generationInputSchema.parse({
       ...generationMetadataFromTask(previous),
       clientRequestId,
+      conversationId: previous.conversationId ?? undefined,
+      userPrompt: previous.userPrompt ?? undefined,
+      parentTaskId: previous.parentTaskId ?? undefined,
       referenceImageId: previous.referenceImageId ?? undefined,
       negativePrompt: previous.negativePrompt ?? undefined,
       model: previous.modelName
@@ -124,6 +271,9 @@ export function registerGenerationRoutes(app: ApiRouteApp, context: ApiRouteCont
   async function submitGeneration(request: FastifyRequest, reply: FastifyReply, retry = false) {
     assertFeatureEnabled("generation");
     const { user } = await requireSession(request);
+    await refreshManagedImageChannels();
+    const resolveForPage = (input: z.infer<typeof generationInputSchema>) =>
+      withRequestImageChannels(request, user.id, () => resolveRequestedGeneration(input));
     assertEmailVerified(user);
     // 重试与新建共用开关、登录、邮箱验证与限流；原任务 ID 在鉴权之后才解析。
     const submission = retry
@@ -142,7 +292,18 @@ export function registerGenerationRoutes(app: ApiRouteApp, context: ApiRouteCont
       generationTasks: {
         userId: user.id,
         clientRequestIds: [submission.clientRequestId],
-        ...(submission.kind === "retry" ? { ids: [submission.taskId] } : {})
+        ids:
+          submission.kind === "retry"
+            ? [submission.taskId]
+            : [submission.input.parentTaskId, submission.input.legacyTaskId].filter((id): id is string => Boolean(id)),
+        activeConversationIds:
+          submission.kind === "create" && submission.input.conversationId ? [submission.input.conversationId] : [],
+        includeConversationActive: true
+      },
+      conversations: {
+        userId: user.id,
+        ids: submission.kind === "create" && submission.input.conversationId ? [submission.input.conversationId] : [],
+        loadedTasks: true
       },
       creditLedgerEntries: "loadedTasks",
       referenceImages: {
@@ -156,7 +317,7 @@ export function registerGenerationRoutes(app: ApiRouteApp, context: ApiRouteCont
     } satisfies StoreScope;
     // 短事务只取审核快照；第三方审核在释放写锁后执行。
     const prepared = await store.updateScoped(scope, (data) => {
-      const input =
+      let input =
         submission.kind === "retry"
           ? retryGenerationInput(data, user.id, submission.taskId, submission.clientRequestId)
           : submission.input;
@@ -164,15 +325,18 @@ export function registerGenerationRoutes(app: ApiRouteApp, context: ApiRouteCont
         (task) => task.userId === user.id && task.clientRequestId === input.clientRequestId
       );
       if (duplicate) return { input, safetyInput: null };
-      resolveRequestedGeneration(input);
+      input = resolveChatInput(data, user.id, input, retry);
+      resolveForPage(input);
       if (input.referenceImageId) mustFindOwnReferenceImage(data, user.id, input.referenceImageId);
       return { input, safetyInput: generationSafetyInput(data, input) };
     });
     const safety = prepared.safetyInput ? await safetyProvider.checkText(prepared.safetyInput) : null;
+    // 审核期间页面可能已经关闭；提交扣费前重新确认临时线路仍有效。
+    await refreshManagedImageChannels();
 
     const result = await store.updateScoped(scope, (data) => {
       assertFeatureEnabled("generation");
-      const input =
+      let input =
         submission.kind === "retry"
           ? retryGenerationInput(data, user.id, submission.taskId, submission.clientRequestId)
           : submission.input;
@@ -190,7 +354,8 @@ export function registerGenerationRoutes(app: ApiRouteApp, context: ApiRouteCont
         };
       }
       // 去重、当前模型报价、校验与扣费都在同一事务内，跨 API 实例也不会重复扣费。
-      const { modelSnapshot, estimated } = resolveRequestedGeneration(input);
+      input = resolveChatInput(data, user.id, input, retry);
+      const { modelSnapshot, estimated } = resolveForPage(input);
       const resolvedModel = modelSnapshot.model.modelId;
       const resolvedProviderMetadata = { name: modelSnapshot.model.provider };
       const cost = estimated.creditCost;
@@ -229,11 +394,37 @@ export function registerGenerationRoutes(app: ApiRouteApp, context: ApiRouteCont
         });
       }
       const now = new Date().toISOString();
+      let conversationId = input.conversationId;
+      if (input.userPrompt !== undefined) {
+        if (!conversationId) {
+          const legacy = input.legacyTaskId ? mustFindOwnTask(data, user.id, input.legacyTaskId) : null;
+          const conversation: Conversation = {
+            id: randomUUID(),
+            userId: user.id,
+            title: (legacy?.userPrompt ?? legacy?.prompt ?? input.userPrompt).replace(/\s+/g, " ").slice(0, 80),
+            createdAt: legacy?.createdAt ?? now,
+            updatedAt: now,
+            archivedAt: null
+          };
+          data.conversations.push(conversation);
+          conversationId = conversation.id;
+          if (legacy) legacy.conversationId = conversationId;
+        } else {
+          ownConversation(data, user.id, conversationId).updatedAt = now;
+          if (input.legacyTaskId) {
+            mustFindOwnTask(data, user.id, input.legacyTaskId).conversationId = conversationId;
+          }
+        }
+      }
       const dimension = estimated;
       const task: GenerationTask = {
         id: randomUUID(),
         userId: user.id,
         clientRequestId: input.clientRequestId,
+        conversationId: conversationId ?? null,
+        userPrompt: input.userPrompt ?? null,
+        parentTaskId: input.parentTaskId ?? null,
+        retryOfTaskId: submission.kind === "retry" ? submission.taskId : null,
         referenceImageId: referenceImage?.id ?? null,
         prompt: input.prompt,
         negativePrompt: input.negativePrompt ?? null,

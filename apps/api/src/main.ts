@@ -1,4 +1,4 @@
-import { imageModelDiscovery } from "./image-model-discovery.js";
+import { imageChannelConfigStore, imageModelDiscovery, refreshManagedImageChannels } from "./image-model-discovery.js";
 import { createHash, randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import cors from "@fastify/cors";
@@ -70,7 +70,7 @@ import {
 } from "./image-upload.js";
 import { createObservabilityRuntime } from "./observability.js";
 import { createOrderMaintenanceRuntime } from "./order-maintenance.js";
-import { validateProductionConfig } from "./production-config.js";
+import { validateProductionConfig, validateProductionImageChannels } from "./production-config.js";
 import { runtimeState, type HttpMetricsSnapshot } from "./runtime-state.js";
 import { captchaMode, turnstileConfigForClient, verifyTurnstileToken } from "./turnstile-runtime.js";
 import { createRateLimitRuntime } from "./rate-limit-runtime.js";
@@ -206,11 +206,19 @@ const app = Fastify({
   trustProxy: resolveTrustProxy()
 });
 app.addHook("onClose", async () => {
+  clearInterval(imageChannelCleanupTimer);
   await imageModelDiscovery.close();
+  await imageChannelConfigStore.close();
   await generationEnqueueRuntime.stop();
   await generationQueue.close();
   await runtimeState.close();
 });
+const imageChannelCleanupTimer = setInterval(() => {
+  void refreshManagedImageChannels({ syncDiscovery: false }).catch(() => {
+    logger.warn("temporary image channel cleanup failed");
+  });
+}, 15_000);
+imageChannelCleanupTimer.unref();
 const serviceStartedAt = Date.now();
 app.removeContentTypeParser("application/json");
 app.addContentTypeParser("application/json", { parseAs: "string" }, (request, body, done) => {
@@ -1934,6 +1942,8 @@ export { app };
 // API_NO_LISTEN=true 时只构建 app、不监听端口也不起后台定时器，
 // 让测试可以 import 本模块后用 app.inject 而不真正占用端口。
 if (process.env.API_NO_LISTEN !== "true") {
+  await refreshManagedImageChannels({ syncDiscovery: false });
+  validateProductionImageChannels(isProduction);
   await imageModelDiscovery.start();
   generationEnqueueRuntime.start();
   startBackgroundGenerationMaintenance();

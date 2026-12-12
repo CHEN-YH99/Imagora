@@ -6,15 +6,24 @@ import type { GenerationTask, StoreData } from "@imagora/shared";
  */
 export interface StoreScope {
   creditAccounts?: { userIds: string[] };
-  /** ids 与 clientRequestIds 取并集，userId 为附加条件；nextPending 取最早的一条 PENDING 任务。 */
-  generationTasks?: { userId?: string; ids?: string[]; clientRequestIds?: string[] } | { nextPending: true };
+  /** 加载指定任务及关联会话的活跃任务；userId 始终是附加条件。 */
+  generationTasks?:
+    | {
+        userId?: string;
+        ids?: string[];
+        clientRequestIds?: string[];
+        activeConversationIds?: string[];
+        includeConversationActive?: boolean;
+      }
+    | { nextPending: true };
+  conversations?: { userId: string; ids?: string[]; loadedTasks?: boolean };
   /** loadedTasks：已加载任务的全部 TASK 流水（扣费、退款），并允许追加。 */
   creditLedgerEntries?: "loadedTasks" | "append" | { userIds: string[] };
   referenceImages?: { ids?: string[]; loadedTasks?: boolean; content?: { userId: string; hash: string } };
   safetyRules?: "active";
   operationalIncidents?: { openTaskIds: string[] };
   safetyEvents?: "append";
-  generatedImages?: "append";
+  generatedImages?: "append" | { ids: string[] };
 }
 
 type StoreKey = keyof StoreData;
@@ -29,6 +38,7 @@ export const storeEntityKeys: { [K in StoreKey]: (record: StoreData[K][number]) 
   creditAccounts: (record) => record.userId,
   creditLedgerEntries: (record) => record.id,
   generationTasks: (record) => record.id,
+  conversations: (record) => record.id,
   referenceImages: (record) => record.id,
   generatedImages: (record) => record.id,
   imageFavorites: (record) => `${record.userId}:${record.imageId}`,
@@ -57,10 +67,22 @@ export function selectScopedGenerationTasks(tasks: GenerationTask[], scope: Stor
   }
   const ids = new Set(taskScope.ids ?? []);
   const clientRequestIds = new Set(taskScope.clientRequestIds ?? []);
-  return tasks.filter(
+  const selected = tasks.filter(
     (task) =>
       (!taskScope.userId || task.userId === taskScope.userId) &&
       (ids.has(task.id) || clientRequestIds.has(task.clientRequestId))
+  );
+  const conversationIds = new Set(taskScope.activeConversationIds ?? []);
+  if (taskScope.includeConversationActive) {
+    for (const task of selected) if (task.conversationId) conversationIds.add(task.conversationId);
+  }
+  const selectedIds = new Set(selected.map((task) => task.id));
+  return tasks.filter(
+    (task) =>
+      selectedIds.has(task.id) ||
+      ((!taskScope.userId || task.userId === taskScope.userId) &&
+        Boolean(task.conversationId && conversationIds.has(task.conversationId)) &&
+        (task.status === "PENDING" || task.status === "RUNNING"))
   );
 }
 
@@ -82,7 +104,20 @@ export function projectStoreScope(data: StoreData, scope: StoreScope): StoreData
   const referenceImageIds = new Set(scopedReferenceImageIds(scope, generationTasks));
   const openTaskIds = new Set(scope.operationalIncidents?.openTaskIds ?? []);
   const projected = emptyScopedData();
+  if (typeof scope.generatedImages === "object") {
+    const imageIds = new Set(scope.generatedImages.ids);
+    projected.generatedImages = data.generatedImages.filter((image) => imageIds.has(image.id));
+  }
   projected.generationTasks = generationTasks;
+  if (scope.conversations) {
+    const conversationIds = new Set(scope.conversations.ids ?? []);
+    if (scope.conversations.loadedTasks) {
+      for (const task of generationTasks) if (task.conversationId) conversationIds.add(task.conversationId);
+    }
+    projected.conversations = (data.conversations ?? []).filter(
+      (conversation) => conversation.userId === scope.conversations!.userId && conversationIds.has(conversation.id)
+    );
+  }
   projected.creditAccounts = data.creditAccounts.filter((account) => userIds.has(account.userId));
   if (scope.creditLedgerEntries === "loadedTasks") {
     projected.creditLedgerEntries = data.creditLedgerEntries.filter(

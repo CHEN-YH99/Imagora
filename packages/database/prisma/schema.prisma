@@ -96,6 +96,7 @@ model User {
   creditAccount  UserCreditAccount?
   ledgerEntries  CreditLedgerEntry[]
   tasks          GenerationTask[]
+  conversations  Conversation[]
   referenceImages ReferenceImage[]
   images         GeneratedImage[]
   imageProjects  ImageProject[]
@@ -178,11 +179,30 @@ model CreditLedgerEntry {
   @@map("credit_ledger_entries")
 }
 
+model Conversation {
+  id         String   @id @default(uuid())
+  userId     String   @map("user_id")
+  user       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  title      String
+  createdAt  DateTime @default(now()) @map("created_at")
+  updatedAt  DateTime @updatedAt @map("updated_at")
+  archivedAt DateTime? @map("archived_at")
+  tasks      GenerationTask[]
+
+  @@index([userId, archivedAt, updatedAt(sort: Desc), id(sort: Desc)])
+  @@map("conversations")
+}
+
 model GenerationTask {
   id              String          @id @default(uuid())
   userId          String          @map("user_id")
   user            User            @relation(fields: [userId], references: [id], onDelete: Cascade)
   clientRequestId String          @map("client_request_id")
+  conversationId  String?         @map("conversation_id")
+  conversation    Conversation?   @relation(fields: [conversationId], references: [id], onDelete: SetNull)
+  userPrompt      String?         @map("user_prompt")
+  parentTaskId    String?         @map("parent_task_id")
+  retryOfTaskId   String?         @map("retry_of_task_id")
   referenceImageId String?        @map("reference_image_id")
   referenceImage   ReferenceImage? @relation(fields: [referenceImageId], references: [id], onDelete: SetNull)
   prompt          String
@@ -209,6 +229,7 @@ model GenerationTask {
   images          GeneratedImage[]
 
   @@unique([userId, clientRequestId])
+  @@index([conversationId, createdAt(sort: Desc), id(sort: Desc)])
   @@index([userId, createdAt(sort: Desc)])
   @@index([userId, status, createdAt(sort: Desc), id(sort: Desc)])
   @@index([referenceImageId])
@@ -283,6 +304,23 @@ model ImageProject {
   @@index([userId, updatedAt(sort: Desc)])
   @@index([userId, archivedAt])
   @@map("image_projects")
+}
+
+model ImageProviderChannel {
+  name            String   @id
+  baseUrl         String   @map("base_url")
+  encryptedApiKey String   @map("encrypted_api_key")
+  credentialKeyVersion String? @map("credential_key_version")
+  manualModel     String?  @map("manual_model")
+  priority        Int      @default(50)
+  enabled         Boolean  @default(true)
+  leaseId         String?  @map("lease_id")
+  expiresAt       DateTime? @map("expires_at")
+  lastVerifiedAt  DateTime? @map("last_verified_at")
+  updatedAt       DateTime @updatedAt @map("updated_at")
+
+  @@index([expiresAt])
+  @@map("image_provider_channels")
 }
 
 model ImageFavorite {

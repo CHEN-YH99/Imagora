@@ -19,6 +19,7 @@ export function createEmptyStoreData(): StoreData {
     creditAccounts: [],
     creditLedgerEntries: [],
     generationTasks: [],
+    conversations: [],
     referenceImages: [],
     generatedImages: [],
     imageFavorites: [],
@@ -56,6 +57,7 @@ export async function persistStoreDiff(tx: TransactionClient, before: StoreData,
     keys.creditLedgerEntries
   );
   const generationTasks = entityDiff(before.generationTasks, after.generationTasks, keys.generationTasks);
+  const conversations = entityDiff(before.conversations ?? [], after.conversations ?? [], keys.conversations);
   const referenceImages = entityDiff(before.referenceImages, after.referenceImages, keys.referenceImages);
   const generatedImages = entityDiff(before.generatedImages, after.generatedImages, keys.generatedImages);
   const imageFavorites = entityDiff(before.imageFavorites, after.imageFavorites, keys.imageFavorites);
@@ -111,6 +113,9 @@ export async function persistStoreDiff(tx: TransactionClient, before: StoreData,
   );
   await deleteRemoved(generationTasks.removed, (records) =>
     tx.generationTask.deleteMany({ where: { id: { in: records.map((record) => record.id) } } })
+  );
+  await deleteRemoved(conversations.removed, (records) =>
+    tx.conversation.deleteMany({ where: { id: { in: records.map((record) => record.id) } } })
   );
   await deleteRemoved(referenceImages.removed, (records) =>
     tx.referenceImage.deleteMany({ where: { id: { in: records.map((record) => record.id) } } })
@@ -245,11 +250,24 @@ export async function persistStoreDiff(tx: TransactionClient, before: StoreData,
     };
     await tx.referenceImage.upsert({ where: { id: image.id }, create: data, update: data });
   });
+  await upsertChanged(conversations.changed, async (conversation) => {
+    const data = {
+      ...conversation,
+      createdAt: toDate(conversation.createdAt),
+      updatedAt: toDate(conversation.updatedAt),
+      archivedAt: optionalDate(conversation.archivedAt)
+    };
+    await tx.conversation.upsert({ where: { id: conversation.id }, create: data, update: data });
+  });
   await upsertChanged(generationTasks.changed, async (task) => {
     const data = {
       id: task.id,
       userId: task.userId,
       clientRequestId: task.clientRequestId,
+      conversationId: task.conversationId ?? null,
+      userPrompt: task.userPrompt ?? null,
+      parentTaskId: task.parentTaskId ?? null,
+      retryOfTaskId: task.retryOfTaskId ?? null,
       referenceImageId: task.referenceImageId,
       prompt: task.prompt,
       negativePrompt: task.negativePrompt,

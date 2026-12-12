@@ -133,6 +133,10 @@ export const deleteAccountSchema = z
   .strict();
 
 export const generationInputSchema = z.object({
+  conversationId: z.string().min(1).max(120).optional(),
+  userPrompt: z.string().trim().min(1).max(maxPromptLength).optional(),
+  parentTaskId: z.string().min(1).max(120).nullable().optional(),
+  legacyTaskId: z.string().min(1).max(120).optional(),
   clientRequestId: z
     .string()
     .min(8)
@@ -175,13 +179,24 @@ const offsetPaginationSchema = z.object({
   limit: z.coerce.number().int().min(1).max(100).default(30)
 });
 
-export const imageQuerySchema = offsetPaginationSchema.extend({
-  projectId: z.string().min(1).optional(),
-  favorite: z
-    .enum(["true", "false"])
-    .transform((value) => value === "true")
-    .optional()
-});
+export const imageQuerySchema = offsetPaginationSchema
+  .extend({
+    projectId: z.string().min(1).optional(),
+    favorite: z
+      .enum(["true", "false"])
+      .transform((value) => value === "true")
+      .optional(),
+    ungrouped: z
+      .enum(["true", "false"])
+      .transform((value) => value === "true")
+      .optional(),
+    search: z.string().trim().max(200).optional(),
+    sort: z.enum(["newest", "oldest"]).default("newest")
+  })
+  .refine((query) => !(query.projectId && query.ungrouped), {
+    message: "项目与未分组筛选不能同时使用。",
+    path: ["ungrouped"]
+  });
 
 export const imageProjectCreateSchema = z
   .object({
@@ -220,6 +235,10 @@ const imageVisibilitySchema = z.enum(["PRIVATE", "PUBLIC", "HIDDEN"]);
 const orderStatusSchema = z.enum(["PENDING", "PAID", "CANCELED", "REFUNDED", "CLOSED"]);
 
 export const taskQuerySchema = offsetPaginationSchema.extend({
+  legacyOnly: z
+    .enum(["true", "false"])
+    .transform((value) => value === "true")
+    .optional(),
   status: taskStatusSchema.optional()
 });
 

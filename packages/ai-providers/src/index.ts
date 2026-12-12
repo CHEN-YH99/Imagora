@@ -44,10 +44,13 @@ export {
   type ChannelHealthStoreOptions
 } from "./channel-health.js";
 export {
+  assertSafeImageChannelBaseUrl,
   hasConfiguredImageChannel,
   parseImageChannels,
   resolveAllImageChannels,
   resolveImageChannels,
+  setManagedImageChannels,
+  withManagedImageChannelScope,
   type ImageChannelConfig
 } from "./channels.js";
 
@@ -89,10 +92,12 @@ export interface GenerateImageInput {
   model?: ModelId;
   modelSnapshot?: ImageGenerationSnapshot;
   referenceImageUrl?: string | null;
-  /** 进度回调仅作通知：按顺序调用，但不等待异步完成；回调自行记录持久化错误。 */
+  /** 进度回调仅作通知，不等待异步完成；回调自行记录持久化错误。 */
   onStage?: (event: { stage: "GENERATING" | "RECEIVING"; imageIndex: number }) => void | Promise<void>;
   /** 仅在收到完整图片数据后上报，重试和等待不增加完成数；同样不等待回调完成。 */
   onProgress?: (progress: { completedImages: number; totalImages: number }) => void | Promise<void>;
+  /** 每张完整图片收到后立即交付；等待该张处理完成，不阻塞其他图片请求。 */
+  onImage?: (image: ProviderImage) => void | Promise<void>;
 }
 
 export interface ProviderImage {
@@ -113,11 +118,14 @@ export interface GenerateImageResult {
   providerCostCents?: number;
   /** 本次每张图实际命中的渠道名，按图片顺序 */
   channels?: string[];
+  /** 部分请求失败时保留成功图片，供调用方按实际交付数量结算。 */
+  failures?: Array<{ index: number; code: ProviderErrorCode; message: string }>;
   raw?: unknown;
 }
 
 export interface OpenAiImageGenerationProviderOptions {
   channels?: ImageChannelConfig[];
+  resolveChannels?: () => Promise<ImageChannelConfig[]> | ImageChannelConfig[];
   healthStore?: ChannelHealthStore;
   /**
    * 超时是否参与渠道切换。默认 false：超时后上游可能仍在出图，
@@ -372,6 +380,7 @@ export class MockImageGenerationProvider implements ImageGenerationProvider {
       notifyGenerationProgress(() =>
         input.onProgress?.({ completedImages: images.length, totalImages: input.quantity })
       );
+      await input.onImage?.(images[images.length - 1]);
     }
     return {
       providerRequestId: `mock_${input.taskId}`,
@@ -383,8 +392,9 @@ export class MockImageGenerationProvider implements ImageGenerationProvider {
 
 export class OpenAiImageGenerationProvider implements ImageGenerationProvider {
   readonly name = "openai";
-  readonly modelName = resolveDefaultImageModel(this.name);
+  readonly modelName: ModelId;
   private readonly channels: ImageChannelConfig[];
+  private readonly resolveChannels?: OpenAiImageGenerationProviderOptions["resolveChannels"];
   private readonly healthStore: ChannelHealthStore;
   private readonly failoverOnTimeout: boolean;
   private readonly onChannelEvent?: (event: ImageChannelEvent) => void;
@@ -394,8 +404,11 @@ export class OpenAiImageGenerationProvider implements ImageGenerationProvider {
   private readonly initialBackoffMs = this.runtimeConfig.initialBackoffMs;
 
   constructor(options: OpenAiImageGenerationProviderOptions = {}) {
-    this.channels = options.channels ?? resolveImageChannels();
-    if (!this.channels.length) {
+    this.resolveChannels = options.resolveChannels;
+    // 动态线路凭据仅在当前请求中使用，不能缓存到长生命周期的 provider 实例。
+    this.channels = this.resolveChannels ? [] : (options.channels ?? resolveImageChannels());
+    this.modelName = this.resolveChannels ? DEFAULT_OPENAI_MODEL_ID : resolveDefaultImageModel(this.name);
+    if (!this.resolveChannels && !this.channels.length) {
       throw new Error("OPENAI_API_KEY is required (or configure IMAGE_CHANNELS with at least one enabled channel)");
     }
     this.failoverOnTimeout = options.failoverOnTimeout ?? envBool("IMAGE_CHANNEL_FAILOVER_ON_TIMEOUT", false);
@@ -440,46 +453,60 @@ export class OpenAiImageGenerationProvider implements ImageGenerationProvider {
     const requestIds = new Set<string>();
     const usedChannels: string[] = [];
     let providerCostCents = 0;
+    let completedImages = 0;
 
-    // 按张切换而非按任务重跑：第 N 张失败时前面的图已在旧渠道出图并计费，
-    // 整任务换渠道重跑等于重复付费。
-    for (let index = 0; index < input.quantity; index += 1) {
-      const attempt = await this.generateSingleImage(input, index, modelConfig, size, quality);
-      if (attempt.requestId) {
-        requestIds.add(attempt.requestId);
-      }
-      usedChannels.push(attempt.channel.name);
-      providerCostCents += channelCostCentsPerImage(
-        attempt.channel,
-        modelConfig,
-        input.quality,
-        openAiSize(input.width, input.height)
-      );
-      images.push({
-        bytes: attempt.image.bytes,
-        mimeType: attempt.image.mimeType,
-        width: input.width,
-        height: input.height,
-        index
-      });
-      notifyGenerationProgress(() =>
-        input.onProgress?.({ completedImages: images.length, totalImages: input.quantity })
-      );
-    }
+    // 每张独立并发请求与渠道重试，成功图片立即交付；数量由模型上限约束。
+    const outcomes = await Promise.allSettled(
+      Array.from({ length: input.quantity }, async (_, index) => {
+        const attempt = await this.generateSingleImage(input, index, modelConfig, size, quality);
+        if (attempt.requestId) {
+          requestIds.add(attempt.requestId);
+        }
+        usedChannels[index] = attempt.channel.name;
+        providerCostCents += channelCostCentsPerImage(
+          attempt.channel,
+          modelConfig,
+          input.quality,
+          openAiSize(input.width, input.height)
+        );
+        const image: ProviderImage = {
+          bytes: attempt.image.bytes,
+          mimeType: attempt.image.mimeType,
+          width: input.width,
+          height: input.height,
+          index
+        };
+        completedImages += 1;
+        notifyGenerationProgress(() => input.onProgress?.({ completedImages, totalImages: input.quantity }));
+        await input.onImage?.(image);
+        images.push(image);
+      })
+    );
+
+    const failures = outcomes.flatMap((outcome, index) => {
+      if (outcome.status === "fulfilled") return [];
+      const error = normalizeProviderError(outcome.reason, this.name);
+      return [{ index, code: error.code, message: error.message }];
+    });
 
     if (!images.length) {
+      const failure = outcomes.find((outcome) => outcome.status === "rejected");
+      if (failure?.status === "rejected") throw failure.reason;
       throw new ProviderError("PROVIDER_EMPTY_RESULT", "OpenAI 未返回任何图片。", {
         retryable: false,
         provider: this.name
       });
     }
 
+    images.sort((a, b) => a.index - b.index);
+
     return {
       providerRequestId: requestIds.size === 1 ? [...requestIds][0] : `openai_${input.taskId}`,
       images,
       // 命中哪个渠道就按哪个渠道记账，避免多渠道定价不同导致毛利报表失真
       providerCostCents: Math.round(providerCostCents),
-      channels: usedChannels,
+      channels: images.map((image) => usedChannels[image.index]),
+      ...(failures.length ? { failures } : {}),
       raw: {
         provider: this.name,
         model,
@@ -493,10 +520,11 @@ export class OpenAiImageGenerationProvider implements ImageGenerationProvider {
 
   /** 运维查看渠道池与熔断状态 */
   async channelHealth(): Promise<ImageChannelHealthReport> {
-    const states = await this.healthStore.snapshot(this.channels.map((channel) => channel.name));
+    const channels = this.resolveChannels ? await this.resolveChannels() : this.channels;
+    const states = await this.healthStore.snapshot(channels.map((channel) => channel.name));
     return {
       provider: this.healthStore.provider,
-      channels: this.channels.map((channel, index) => ({
+      channels: channels.map((channel, index) => ({
         name: channel.name,
         baseUrl: channel.baseUrl,
         priority: channel.priority,
@@ -589,16 +617,17 @@ export class OpenAiImageGenerationProvider implements ImageGenerationProvider {
     modelConfig: ProviderModelConfig,
     snapshot?: ImageGenerationSnapshot
   ): Promise<ImageChannelConfig[]> {
+    const channels = this.resolveChannels ? await this.resolveChannels() : this.channels;
     const healthy: ImageChannelConfig[] = [];
     const cooling: ImageChannelConfig[] = [];
     const candidates = snapshot
       ? snapshot.channels.flatMap((saved) => {
-          const current = this.channels.find(
+          const current = channels.find(
             (channel) => channel.name === saved.name && channel.baseUrl === saved.baseUrl && channel.enabled
           );
           return current ? [{ ...current, ...saved }] : [];
         })
-      : resolveModelChannels(modelConfig, this.channels);
+      : resolveModelChannels(modelConfig, channels);
     for (const channel of candidates) {
       if (await this.healthStore.isTripped(channel.name)) {
         cooling.push(channel);
@@ -675,15 +704,28 @@ export class OpenAiImageGenerationProvider implements ImageGenerationProvider {
     quantity: number,
     onStage?: (stage: "GENERATING" | "RECEIVING") => void | Promise<void>
   ): Promise<NormalizedOpenAiImageResponse> {
+    // 每张图片以及重试真正发出前检查租约，关闭页面不取消已发送请求，但禁止后续新请求。
+    const activeChannel = this.resolveChannels
+      ? (await this.resolveChannels()).find(
+          (current) => current.name === channel.name && current.baseUrl === channel.baseUrl && current.enabled
+        )
+      : channel;
+    if (!activeChannel) {
+      throw new ProviderError("PROVIDER_FAILED", "所选 API 线路已失效，请重新连接后重试。", {
+        retryable: false,
+        provider: this.name
+      });
+    }
     notifyGenerationProgress(() => onStage?.("GENERATING"));
     const signal = AbortSignal.timeout(this.resolveRequestTimeoutMs(quantity));
     let response: Response;
     try {
-      response = await fetch(`${channel.baseUrl}/images/generations`, {
+      response = await fetch(`${activeChannel.baseUrl}/images/generations`, {
         method: "POST",
         signal,
+        redirect: "error",
         headers: {
-          Authorization: `Bearer ${channel.apiKey}`,
+          Authorization: `Bearer ${activeChannel.apiKey}`,
           "Content-Type": "application/json"
         },
         body: JSON.stringify(body)

@@ -129,6 +129,8 @@ test("api production readiness checks are isolated from main entrypoint", async 
     "requireProductionNumber",
     "requireProductionImageProvider",
     "requireProductionImageModel",
+    "requireProductionImageChannels",
+    "requireProductionImageChannelEncryptionKey",
     "requireProductionGenerationRunningTimeout",
     "requireProductionRuntimeStateProvider",
     "requireProductionSessionCookieSameSite",
@@ -137,6 +139,20 @@ test("api production readiness checks are isolated from main entrypoint", async 
     assert.match(productionConfig, new RegExp(`function ${helper}\\b`));
     assert.doesNotMatch(main, new RegExp(`function ${helper}\\b`));
   }
+});
+
+test("API and Worker load persisted image channels before validating production availability", async () => {
+  const apiMain = await readProjectFile("apps/api/src/main.ts");
+  const workerMain = await readProjectFile("apps/worker/src/main.ts");
+
+  assert.match(
+    apiMain,
+    /await refreshManagedImageChannels\(\{ syncDiscovery: false \}\);\s*validateProductionImageChannels\(isProduction\);/
+  );
+  assert.match(
+    workerMain,
+    /setManagedImageChannels\(await imageChannelConfigStore\.read\(\)\);\s*if \(isProduction\) requireProductionImageChannels\(\);/
+  );
 });
 
 test("api request schemas are isolated from main entrypoint", async () => {

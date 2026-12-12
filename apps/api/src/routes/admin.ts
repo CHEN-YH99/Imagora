@@ -1,7 +1,93 @@
-import { getImageModelCatalog } from "@imagora/ai-providers";
-import { imageModelDiscovery } from "../image-model-discovery.js";
+import { assertSafeImageChannelBaseUrl, parseImageChannels, resolveAllImageChannels } from "@imagora/ai-providers";
+import {
+  imageChannelConfigStore,
+  imageModelDiscovery,
+  refreshManagedImageChannels,
+  imageChannelLeaseSchema,
+  imageChannelLeaseOwner,
+  temporaryImageChannelName,
+  withRequestImageChannels,
+  IMAGE_CHANNEL_LEASE_TTL_MS
+} from "../image-model-discovery.js";
 import type { Plan, SafetyAppeal, SafetyRule } from "@imagora/shared";
 import type { ApiRouteApp, ApiRouteContext } from "./types.js";
+import { z } from "zod";
+import type { FastifyRequest } from "fastify";
+
+const customImageChannelInputSchema = z
+  .object({
+    baseUrl: z.string().trim().min(1).max(400),
+    apiKey: z
+      .string()
+      .trim()
+      .max(512)
+      .transform((value) => value.replace(/^Bearer(?:\s+|$)/i, "").trim())
+      .pipe(z.string().min(1, "请重新填写 API Key。").max(512)),
+    model: z
+      .string()
+      .trim()
+      .min(1)
+      .max(160)
+      .regex(/^[^\r\n\0]+$/)
+      .optional(),
+    leaseId: z.string().uuid()
+  })
+  .strict();
+
+const persistentImageChannelNameSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(64)
+  .regex(/^[a-z0-9][a-z0-9._-]{0,63}$/i, "线路名称只能包含字母、数字、点、下划线和短横线。")
+  .transform((value) => value.toLowerCase());
+
+const reservedPersistentImageChannelPrefix = "admin-custom-";
+
+const persistentImageChannelCreateSchema = z
+  .object({
+    name: persistentImageChannelNameSchema,
+    baseUrl: z.string().trim().min(1).max(400),
+    apiKey: z
+      .string()
+      .trim()
+      .max(512)
+      .transform((value) => value.replace(/^Bearer(?:\s+|$)/i, "").trim())
+      .pipe(z.string().min(1, "请填写 API Key。").max(512)),
+    model: z
+      .string()
+      .trim()
+      .max(160)
+      .regex(/^[^\r\n\0]*$/)
+      .optional(),
+    priority: z.number().int().min(0).max(10_000).default(50),
+    enabled: z.boolean().default(true)
+  })
+  .strict();
+
+const persistentImageChannelPatchSchema = z
+  .object({
+    baseUrl: z.string().trim().min(1).max(400).optional(),
+    apiKey: z
+      .string()
+      .trim()
+      .max(512)
+      .transform((value) => value.replace(/^Bearer(?:\s+|$)/i, "").trim())
+      .pipe(z.string().min(1, "API Key 不能为空。").max(512))
+      .optional(),
+    model: z
+      .string()
+      .trim()
+      .max(160)
+      .regex(/^[^\r\n\0]*$/)
+      .optional(),
+    priority: z.number().int().min(0).max(10_000).optional(),
+    enabled: z.boolean().optional()
+  })
+  .strict()
+  .refine((value) => Object.keys(value).length > 0, "至少修改一项线路配置。");
+
+const persistentImageChannelParamSchema = z.object({ channelName: persistentImageChannelNameSchema }).strict();
 
 export function registerAdminRoutes(app: ApiRouteApp, context: ApiRouteContext): void {
   const {
@@ -65,15 +151,451 @@ export function registerAdminRoutes(app: ApiRouteApp, context: ApiRouteContext):
     withoutPassword
   } = context;
 
-  app.get("/api/admin/generation/models", async (request) => {
+  async function imageModelAdminSnapshot(request: FastifyRequest, userId: string) {
+    const channels = await refreshManagedImageChannels();
+    return withRequestImageChannels(request, userId, () => {
+      const catalog = imageModelDiscovery.catalog();
+      const visible = new Set(catalog.channels.map((channel) => channel.id));
+      const customChannel = channels.find((channel) => channel.leaseId && visible.has(channel.name));
+      const customCatalog = customChannel ? imageModelDiscovery.catalog(customChannel.name) : null;
+      return {
+        ...catalog,
+        // 自定义模型在面板里单列，避免无环境主线路时显示两遍。
+        models: catalog.channel === customChannel?.name ? [] : catalog.models,
+        discovery: imageModelDiscovery.status(),
+        customChannel: customChannel
+          ? { baseUrl: customChannel.baseUrl, apiKeyConfigured: true }
+          : { baseUrl: "", apiKeyConfigured: false },
+        customModels: customCatalog?.models ?? [],
+        manualModel: customCatalog?.manualModel ?? null
+      };
+    });
+  }
+
+  async function persistentImageChannelSnapshot() {
+    const metadata = (await imageChannelConfigStore.readMetadata()).filter((channel) => !channel.leaseId);
+    const discovery = imageModelDiscovery.status();
+    return metadata.map((channel) => {
+      let models: ReturnType<typeof imageModelDiscovery.catalog>["models"] = [];
+      let manualModel: string | null = channel.manualModel ?? null;
+      try {
+        const catalog = imageModelDiscovery.catalog(channel.name);
+        models = catalog.models;
+        manualModel = catalog.manualModel ?? manualModel;
+      } catch {
+        // 当前 provider 未启用时只返回线路状态，不能阻止管理页查看和停用线路。
+      }
+      return {
+        name: channel.name,
+        baseUrl: channel.baseUrl,
+        priority: channel.priority,
+        enabled: channel.enabled,
+        apiKeyConfigured: channel.apiKeyConfigured,
+        manualModel,
+        lastVerifiedAt: channel.lastVerifiedAt ? new Date(channel.lastVerifiedAt).toISOString() : null,
+        models,
+        discovery: discovery.channels.find((entry) => entry.name === channel.name) ?? {
+          name: channel.name,
+          updatedAt: null,
+          error: null
+        }
+      };
+    });
+  }
+
+  async function parsePersistentImageChannel(input: {
+    name: string;
+    baseUrl: string;
+    apiKey: string;
+    model?: string;
+    priority: number;
+    enabled: boolean;
+  }) {
+    try {
+      const [channel] = parseImageChannels(
+        JSON.stringify([
+          {
+            name: input.name,
+            baseUrl: input.baseUrl,
+            apiKey: input.apiKey,
+            ...(input.model ? { manualModel: input.model } : {}),
+            priority: input.priority,
+            enabled: input.enabled
+          }
+        ])
+      );
+      await assertSafeImageChannelBaseUrl(channel.baseUrl);
+      return channel;
+    } catch {
+      throw new AppError(
+        "VALIDATION_ERROR",
+        "Base URL 或线路配置无效，请填写不含账号、密码、查询参数或片段的 HTTPS API 地址。",
+        400
+      );
+    }
+  }
+
+  async function assertPersistentImageChannelNameAvailable(name: string, exceptName?: string) {
+    const normalizedName = name.toLowerCase();
+    if (normalizedName.startsWith(reservedPersistentImageChannelPrefix)) {
+      throw new AppError("VALIDATION_ERROR", "该线路名称前缀为临时线路保留，请更换名称。", 400);
+    }
+    const environmentChannels = resolveAllImageChannels({ ...process.env });
+    if (
+      environmentChannels.some(
+        (channel) =>
+          channel.name.toLowerCase() === normalizedName && channel.name.toLowerCase() !== exceptName?.toLowerCase()
+      )
+    ) {
+      throw new AppError("VALIDATION_ERROR", "线路名称与环境配置冲突，请更换名称。", 409);
+    }
+  }
+
+  async function verifyPersistentImageChannel(channel: ReturnType<typeof parseImageChannels>[number]) {
+    try {
+      const result = await imageModelDiscovery.probeChannel({ ...channel, enabled: true });
+      if (!result.modelIds.length && !result.manualModel) {
+        throw new Error(
+          "无法发现生图模型。请检查 Base URL、API Key 和模型目录接口；如果服务商不提供 /models，请填写手动模型 ID。"
+        );
+      }
+      return result;
+    } catch (error) {
+      throw new AppError(
+        "VALIDATION_ERROR",
+        error instanceof Error ? error.message : "线路验证失败，请检查配置后重试。",
+        400
+      );
+    }
+  }
+
+  async function persistentChannelStoreError(error: unknown): Promise<never> {
+    const message = error instanceof Error ? error.message : "线路保存失败。";
+    if (/IMAGE_CHANNEL_CONFIG_KEY/.test(message)) {
+      throw new AppError("VALIDATION_ERROR", "生产服务尚未配置共享凭据加密密钥，暂时无法保存线路。", 503);
+    }
+    throw error;
+  }
+
+  app.get("/api/admin/generation/models", async (request, reply) => {
+    const { user } = await requireAdmin(request);
+    reply.header("Cache-Control", "no-store");
+    return envelope(request, await imageModelAdminSnapshot(request, user.id));
+  });
+
+  app.get("/api/admin/generation/channels", async (request, reply) => {
     await requireAdmin(request);
-    return envelope(request, { ...getImageModelCatalog(), discovery: imageModelDiscovery.status() });
+    reply.header("Cache-Control", "no-store");
+    await refreshManagedImageChannels({ syncDiscovery: false });
+    return envelope(request, { channels: await persistentImageChannelSnapshot() });
+  });
+
+  app.post("/api/admin/generation/channels", async (request, reply) => {
+    const { user: admin } = await requireAdmin(request);
+    const input = persistentImageChannelCreateSchema.parse(request.body);
+    reply.header("Cache-Control", "no-store");
+    await assertPersistentImageChannelNameAvailable(input.name);
+    const channel = await parsePersistentImageChannel(input);
+    await verifyPersistentImageChannel(channel);
+    try {
+      const created = await imageChannelConfigStore.createPersistent({
+        ...channel,
+        lastVerifiedAt: Date.now()
+      });
+      if (!created) throw new AppError("CONFLICT", "线路名称已存在，请修改后重试。", 409);
+    } catch (error) {
+      return persistentChannelStoreError(error);
+    }
+    await refreshManagedImageChannels();
+    await store.update((data) => {
+      audit(
+        data,
+        admin.id,
+        "image-channel.create",
+        "IMAGE_CHANNEL",
+        channel.name,
+        null,
+        null,
+        {
+          baseUrl: channel.baseUrl,
+          enabled: channel.enabled,
+          priority: channel.priority,
+          temporary: false
+        },
+        request
+      );
+    });
+    return envelope(request, { channels: await persistentImageChannelSnapshot() });
+  });
+
+  app.patch("/api/admin/generation/channels/:channelName", async (request, reply) => {
+    const { user: admin } = await requireAdmin(request);
+    const { channelName } = persistentImageChannelParamSchema.parse(request.params);
+    const input = persistentImageChannelPatchSchema.parse(request.body);
+    reply.header("Cache-Control", "no-store");
+    const current = (await imageChannelConfigStore.read()).find(
+      (channel) => channel.name === channelName && !channel.leaseId
+    );
+    if (!current) throw new AppError("NOT_FOUND", "线路不存在。", 404);
+    await assertPersistentImageChannelNameAvailable(channelName, channelName);
+    const merged = await parsePersistentImageChannel({
+      name: channelName,
+      baseUrl: input.baseUrl ?? current.baseUrl,
+      apiKey: input.apiKey ?? current.apiKey,
+      model: input.model === undefined ? current.manualModel : input.model || undefined,
+      priority: input.priority ?? current.priority,
+      enabled: input.enabled ?? current.enabled
+    });
+    const shouldVerify =
+      merged.enabled &&
+      (input.enabled === true ||
+        input.baseUrl !== undefined ||
+        input.apiKey !== undefined ||
+        input.model !== undefined);
+    const hasEndpointChange = input.baseUrl !== undefined || input.apiKey !== undefined || input.model !== undefined;
+    const patch: Parameters<typeof imageChannelConfigStore.updatePersistentIfUnchanged>[2] = {
+      ...(input.baseUrl !== undefined ? { baseUrl: merged.baseUrl } : {}),
+      ...(input.apiKey !== undefined ? { apiKey: merged.apiKey } : {}),
+      ...(input.model !== undefined ? { manualModel: merged.manualModel ?? "" } : {}),
+      ...(input.priority !== undefined ? { priority: merged.priority } : {}),
+      ...(input.enabled !== undefined ? { enabled: merged.enabled } : {}),
+      ...(hasEndpointChange ? { lastVerifiedAt: null } : {})
+    };
+    try {
+      if (shouldVerify) {
+        await verifyPersistentImageChannel(merged);
+        patch.lastVerifiedAt = Date.now();
+      }
+      const updated = await imageChannelConfigStore.updatePersistentIfUnchanged(
+        channelName,
+        {
+          baseUrl: current.baseUrl,
+          apiKey: current.apiKey,
+          manualModel: current.manualModel,
+          priority: current.priority,
+          enabled: current.enabled
+        },
+        patch
+      );
+      if (!updated) throw new AppError("CONFLICT", "线路配置已变化，请刷新后重试。", 409);
+    } catch (error) {
+      return persistentChannelStoreError(error);
+    }
+    await refreshManagedImageChannels();
+    await store.update((data) => {
+      audit(
+        data,
+        admin.id,
+        "image-channel.update",
+        "IMAGE_CHANNEL",
+        channelName,
+        null,
+        null,
+        {
+          baseUrl: merged.baseUrl,
+          enabled: merged.enabled,
+          priority: merged.priority,
+          credentialReplaced: input.apiKey !== undefined
+        },
+        request
+      );
+    });
+    return envelope(request, { channels: await persistentImageChannelSnapshot() });
+  });
+
+  app.post("/api/admin/generation/channels/:channelName/test", async (request, reply) => {
+    const { user: admin } = await requireAdmin(request);
+    const { channelName } = persistentImageChannelParamSchema.parse(request.params);
+    reply.header("Cache-Control", "no-store");
+    const current = (await imageChannelConfigStore.read()).find(
+      (channel) => channel.name === channelName && !channel.leaseId
+    );
+    if (!current) throw new AppError("NOT_FOUND", "线路不存在。", 404);
+    try {
+      const channel = await parsePersistentImageChannel({
+        ...current,
+        model: current.manualModel,
+        enabled: true
+      });
+      const result = await verifyPersistentImageChannel(channel);
+      const marked = await imageChannelConfigStore.updatePersistentIfUnchanged(
+        channelName,
+        {
+          baseUrl: current.baseUrl,
+          apiKey: current.apiKey,
+          manualModel: current.manualModel,
+          priority: current.priority,
+          enabled: current.enabled
+        },
+        { lastVerifiedAt: Date.now() }
+      );
+      if (!marked) throw new AppError("CONFLICT", "线路配置已变化，验证结果未应用，请重新试连。", 409);
+      await store.update((data) => {
+        audit(
+          data,
+          admin.id,
+          "image-channel.test",
+          "IMAGE_CHANNEL",
+          channelName,
+          null,
+          null,
+          {
+            baseUrl: current.baseUrl,
+            verified: true,
+            modelCount: result.modelIds.length
+          },
+          request
+        );
+      });
+    } catch (error) {
+      return persistentChannelStoreError(error);
+    }
+    return envelope(request, { channels: await persistentImageChannelSnapshot() });
+  });
+
+  app.delete("/api/admin/generation/channels/:channelName", async (request, reply) => {
+    const { user: admin } = await requireAdmin(request);
+    const { channelName } = persistentImageChannelParamSchema.parse(request.params);
+    reply.header("Cache-Control", "no-store");
+    const deleted = await imageChannelConfigStore.deletePersistent(channelName);
+    if (!deleted) throw new AppError("NOT_FOUND", "线路不存在。", 404);
+    await refreshManagedImageChannels({ syncDiscovery: false });
+    await store.update((data) => {
+      audit(data, admin.id, "image-channel.delete", "IMAGE_CHANNEL", channelName, null, null, {}, request);
+    });
+    return envelope(request, { channels: await persistentImageChannelSnapshot() });
+  });
+
+  app.post("/api/admin/generation/channel", async (request, reply) => {
+    const { user: admin } = await requireAdmin(request);
+    const input = customImageChannelInputSchema.parse(request.body);
+    reply.header("Cache-Control", "no-store");
+    if (request.headers["x-image-channel-lease"] !== input.leaseId) {
+      throw new AppError("VALIDATION_ERROR", "页面会话已变化，请重新填写 API Key。", 400);
+    }
+    const owner = imageChannelLeaseOwner(admin.id, input.leaseId);
+    const channelName = temporaryImageChannelName(owner);
+    // 从请求开始计时，不能让很晚到达的 DNS/模型探测把已关闭的会话重新激活。
+    const expiresAt = (request.startedAt ?? Date.now()) + IMAGE_CHANNEL_LEASE_TTL_MS;
+
+    const environmentChannels = resolveAllImageChannels({ ...process.env });
+    if (environmentChannels.some((channel) => channel.name === channelName)) {
+      throw new AppError("VALIDATION_ERROR", "线路名与环境配置冲突，请调整环境中的线路名称。", 400);
+    }
+    let channel: ReturnType<typeof parseImageChannels>[number];
+    try {
+      [channel] = parseImageChannels(
+        JSON.stringify([
+          {
+            name: channelName,
+            baseUrl: input.baseUrl,
+            apiKey: input.apiKey,
+            ...(input.model ? { manualModel: input.model } : {}),
+            priority: 50,
+            enabled: true
+          }
+        ])
+      );
+    } catch {
+      throw new AppError(
+        "VALIDATION_ERROR",
+        "Base URL 格式无效，请填写不含账号、密码、查询参数或片段的 HTTPS API 地址。",
+        400
+      );
+    }
+    try {
+      await assertSafeImageChannelBaseUrl(channel.baseUrl);
+    } catch {
+      throw new AppError(
+        "VALIDATION_ERROR",
+        "Base URL 必须指向可公开访问的 HTTPS API；仅本地开发可使用 localhost。",
+        400
+      );
+    }
+
+    try {
+      const saved = await imageChannelConfigStore.saveTemporary(channel, owner, expiresAt);
+      if (!saved) throw new AppError("VALIDATION_ERROR", "临时会话已关闭，请重新填写 API Key。", 409);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "配置保存失败。";
+      if (/IMAGE_CHANNEL_CONFIG_KEY/.test(message)) {
+        throw new AppError("VALIDATION_ERROR", "生产服务尚未配置共享凭据加密密钥，暂时无法启用。", 503);
+      }
+      throw error;
+    }
+
+    let discoveredModels = 0;
+    try {
+      await refreshManagedImageChannels();
+      const active = (await imageChannelConfigStore.read()).some((saved) => saved.leaseId === owner);
+      if (!active) throw new AppError("VALIDATION_ERROR", "临时会话已关闭，请重新填写 API Key。", 409);
+      const channelStatus = imageModelDiscovery.status().channels.find((entry) => entry.name === channelName);
+      const catalog = imageModelDiscovery.catalog(channelName);
+      discoveredModels = catalog.models.length;
+      if (channelStatus?.error && !catalog.manualModel) {
+        // 模型发现只提供脱敏后的固定错误，保留鉴权/路径等原因供页面提示。
+        throw new AppError("VALIDATION_ERROR", channelStatus.error, 400);
+      }
+      if (!discoveredModels) {
+        throw new AppError(
+          "VALIDATION_ERROR",
+          "无法发现生图模型，临时 Key 已清除。请检查 Base URL、API Key，以及 /models 返回的模型能力信息。",
+          400
+        );
+      }
+    } catch (error) {
+      await imageChannelConfigStore.closeTemporary(owner);
+      await refreshManagedImageChannels();
+      throw error;
+    }
+
+    await store.update((data) => {
+      audit(
+        data,
+        admin.id,
+        "image-channel.configure",
+        "IMAGE_CHANNEL",
+        channelName,
+        null,
+        null,
+        {
+          baseUrl: channel.baseUrl,
+          enabled: true,
+          temporary: true,
+          discoveredModels,
+          modelDirectoryVerified: !imageModelDiscovery.catalog(channelName).manualModel
+        },
+        request
+      );
+    });
+    return envelope(request, await imageModelAdminSnapshot(request, admin.id));
+  });
+
+  app.post("/api/admin/generation/channel/heartbeat", async (request, reply) => {
+    const { user } = await requireAdmin(request);
+    const { leaseId } = imageChannelLeaseSchema.parse(request.body);
+    const active = await imageChannelConfigStore.renewTemporary(
+      imageChannelLeaseOwner(user.id, leaseId),
+      Date.now() + IMAGE_CHANNEL_LEASE_TTL_MS
+    );
+    reply.header("Cache-Control", "no-store");
+    return envelope(request, { active });
+  });
+
+  app.post("/api/admin/generation/channel/close", async (request, reply) => {
+    const { user } = await requireSession(request);
+    const { leaseId } = imageChannelLeaseSchema.parse(request.body);
+    await imageChannelConfigStore.closeTemporary(imageChannelLeaseOwner(user.id, leaseId));
+    await refreshManagedImageChannels({ syncDiscovery: false });
+    reply.header("Cache-Control", "no-store");
+    return envelope(request, { closed: true });
   });
 
   app.post("/api/admin/generation/models/refresh", async (request) => {
     const { user: admin } = await requireAdmin(request);
+    await refreshManagedImageChannels();
     const discovery = await imageModelDiscovery.refresh();
-    const catalog = getImageModelCatalog();
+    const catalog = await imageModelAdminSnapshot(request, admin.id);
     await store.update((data) => {
       audit(
         data,
@@ -83,11 +605,14 @@ export function registerAdminRoutes(app: ApiRouteApp, context: ApiRouteContext):
         "primary",
         null,
         null,
-        { count: catalog.models.length, updatedAt: discovery.updatedAt },
+        { count: catalog.models.length + catalog.customModels.length, updatedAt: discovery.updatedAt },
         request
       );
     });
-    return envelope(request, { ...catalog, discovery });
+    return envelope(request, {
+      ...catalog,
+      discovery: withRequestImageChannels(request, admin.id, () => imageModelDiscovery.status())
+    });
   });
 
   app.get("/api/admin/dashboard", async (request) => {

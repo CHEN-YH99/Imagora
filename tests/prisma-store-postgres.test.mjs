@@ -121,6 +121,61 @@ test("postgres image pages enforce owner, project, favorite and visibility filte
   });
 });
 
+test(
+  "postgres and JSON image searches agree on metadata, legacy prompts, literal symbols and sorted pagination",
+  enabled,
+  async () => {
+    await fixture(async ({ prisma, store, database }) => {
+      const { mkdtemp } = await import("node:fs/promises");
+      const { tmpdir } = await import("node:os");
+      const { join } = await import("node:path");
+      const { generationMetadataFromTask } = await import("../packages/shared/dist/index.js");
+      const owner = await createUser(prisma);
+      const project = await prisma.imageProject.create({ data: { userId: owner.id, name: "Filter project" } });
+      const task = await prisma.generationTask.create({ data: taskData(owner.id, { prompt: "Camera legacy prompt" }) });
+      const sameTime = new Date("2026-12-09T00:00:00.000Z");
+      const savedMetadata = {
+        ...generationMetadataFromTask({ ...task, createdAt: sameTime.toISOString() }),
+        prompt: "Portrait 100% shot_ path\\"
+      };
+      const images = [
+        imageData(task, { generationMetadata: savedMetadata, projectId: project.id, createdAt: sameTime }),
+        imageData(task, { createdAt: sameTime }),
+        imageData(task, { createdAt: new Date("2026-12-10T00:00:00.000Z") }),
+        imageData(task, { visibility: "HIDDEN" })
+      ];
+      await prisma.generatedImage.createMany({ data: images });
+      await prisma.imageFavorite.createMany({
+        data: [images[0], images[1]].map((image) => ({ userId: owner.id, imageId: image.id }))
+      });
+      const directory = await mkdtemp(join(tmpdir(), "imagora-pg-image-search-"));
+      const json = new database.JsonStore(join(directory, "store.json"));
+      await json.write(await store.read());
+      for (const search of ["CAMERA", "portrait", "100%", "shot_", "path\\", "not present", "  "]) {
+        for (const filters of [
+          {},
+          { favorite: true },
+          { favorite: true, ungrouped: true },
+          { projectId: project.id }
+        ]) {
+          for (const sort of ["newest", "oldest"]) {
+            for (const offset of [0, 1]) {
+              const query = { userId: owner.id, search, sort, offset, limit: 1, ...filters };
+              const actual = await store.readImages(query);
+              const expected = await json.readImages(query);
+              assert.deepEqual(
+                { ids: actual.generatedImages.map((image) => image.id), total: actual.total },
+                { ids: expected.generatedImages.map((image) => image.id), total: expected.total },
+                JSON.stringify(query)
+              );
+            }
+          }
+        }
+      }
+    });
+  }
+);
+
 test("postgres session and account reads select only requested user records", enabled, async () => {
   await fixture(async ({ prisma, store, queries }) => {
     const owner = await createUser(prisma);

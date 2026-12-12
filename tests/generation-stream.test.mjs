@@ -71,6 +71,56 @@ const entry = {
   expiresAt: null,
   createdAt: now
 };
+test("scoped JSON image cleanup changes only explicitly selected image IDs", async () => {
+  const dir = await fs.mkdtemp(join(tmpdir(), "imagora-scoped-image-cleanup-"));
+  const store = new JsonStore(join(dir, "store.json"));
+  const data = storeData();
+  const otherImage = { ...image, id: "other-image", taskId: "other-task" };
+  data.generatedImages.push(otherImage);
+  await store.write(data);
+  await store.updateScoped({ generatedImages: { ids: [image.id] } }, (scoped) => {
+    assert.deepEqual(
+      scoped.generatedImages.map((value) => value.id),
+      [image.id]
+    );
+    scoped.generatedImages[0].visibility = "HIDDEN";
+    scoped.generatedImages[0].deletedAt = now;
+    assert.throws(() => scoped.generationTasks, /scope/i);
+  });
+  const saved = await store.read();
+  assert.equal(saved.generatedImages.find((value) => value.id === image.id).visibility, "HIDDEN");
+  assert.deepEqual(
+    saved.generatedImages.find((value) => value.id === otherImage.id),
+    otherImage
+  );
+});
+
+test("Prisma scoped image lookup filters explicit IDs and does not read unrelated tables", async () => {
+  const queries = [];
+  const client = {
+    async $transaction(run) {
+      return run(client);
+    },
+    async $executeRawUnsafe() {},
+    user: {
+      async count() {
+        return 1;
+      }
+    },
+    generatedImage: {
+      async findMany(query) {
+        queries.push(query);
+        return [];
+      }
+    }
+  };
+  await new PrismaStore(client).updateScoped({ generatedImages: { ids: [image.id] } }, (data) => {
+    assert.deepEqual(data.generatedImages, []);
+    assert.throws(() => data.users, /scope/i);
+  });
+  assert.deepEqual(queries, [{ where: { id: { in: [image.id] } } }]);
+});
+
 function streamData() {
   return {
     sessions: [{ token: "session-1", userId: task.userId, userStatus: "ACTIVE", expiresAt }],
@@ -94,6 +144,75 @@ function row(value, fields) {
     Object.entries(value).map(([key, value]) => [key, fields.includes(key) && value ? new Date(value) : value])
   );
 }
+
+test("task detail, conversation and SSE images retain owner-scoped favorites after refresh", async () => {
+  const directory = await fs.mkdtemp(join(tmpdir(), "imagora-task-favorites-"));
+  const store = new JsonStore(join(directory, "store.json"));
+  const data = storeData();
+  data.generationTasks[0].conversationId = "conversation-1";
+  data.imageFavorites.push({ userId: task.userId, imageId: image.id, createdAt: now });
+  await store.write(data);
+  const query = { userId: task.userId, conversationId: "conversation-1", offset: 0, limit: 30, includeImages: true };
+  assert.equal((await store.readGenerationTasks(query)).generatedImages[0].favorite, true);
+  assert.equal(
+    (await store.readGenerationStream({ taskIds: [task.id], sessionTokens: ["session-1"] })).generatedImages[0]
+      .favorite,
+    true
+  );
+  await store.update((data) => {
+    data.imageFavorites[0].userId = "other-user";
+  });
+  assert.equal((await store.readGenerationTasks(query)).generatedImages[0].favorite, false);
+  assert.equal(
+    (await store.readGenerationStream({ taskIds: [task.id], sessionTokens: ["session-1"] })).generatedImages[0]
+      .favorite,
+    false
+  );
+});
+
+test("Prisma normal and SSE image reads project only each image owner's favorite", async () => {
+  const calls = [];
+  const tx = {
+    session: {
+      findMany: async () => [
+        { token: "session-1", userId: task.userId, expiresAt: new Date(expiresAt), user: { status: "ACTIVE" } }
+      ]
+    },
+    generationTask: {
+      findMany: async () => [row(task, ["createdAt", "updatedAt", "startedAt", "completedAt"])],
+      count: async () => 1
+    },
+    generatedImage: {
+      findMany: async (input) => {
+        calls.push(input);
+        return [
+          { ...row(image, ["createdAt", "deletedAt"]), favorites: [{ userId: task.userId }] },
+          { ...row(image, ["createdAt", "deletedAt"]), id: "not-favorited", favorites: [{ userId: "other-user" }] }
+        ];
+      }
+    },
+    creditLedgerEntry: { findMany: async () => [] }
+  };
+  const store = new PrismaStore({ $transaction: (run) => run(tx) });
+  const detail = await store.readGenerationTasks({
+    userId: task.userId,
+    taskId: task.id,
+    offset: 0,
+    limit: 1,
+    includeImages: true
+  });
+  assert.deepEqual(
+    detail.generatedImages.map((image) => image.favorite),
+    [true, false]
+  );
+  assert.deepEqual(calls[0].include.favorites.where, { userId: task.userId });
+  const stream = await store.readGenerationStream({ taskIds: [task.id], sessionTokens: ["session-1"] });
+  assert.deepEqual(
+    stream.generatedImages.map((image) => image.favorite),
+    [true, false]
+  );
+  assert.deepEqual(calls[1].include.favorites.where, { userId: { in: [task.userId] } });
+});
 async function until(predicate, timeoutMs = 2_000) {
   const deadline = Date.now() + timeoutMs;
   while (!predicate()) {

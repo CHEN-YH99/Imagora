@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { aspectRatios, aspectRatioDimensions } from "../packages/shared/dist/image-models.js";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -13,7 +13,10 @@ import {
   parseImageModelDirectory,
   publishImageModelConfigs,
   quoteImageGeneration,
-  readImageModelConfigs
+  readImageModelConfigs,
+  setManagedImageChannels,
+  resolveImageChannels,
+  withManagedImageChannelScope
 } from "../packages/ai-providers/dist/index.js";
 
 const ids = [
@@ -200,6 +203,144 @@ test("只接受生成能力，识图模型和非 Images 协议目录不会被误
   assert.throws(() => parseImageModelDirectory("<html>maintenance</html>"));
 });
 
+test("目录 HTTP 错误使用固定安全提示，只识别已确认的 Key 过期错误码", async (t) => {
+  configureTemporaryChannels(t);
+  setManagedImageChannels([temporaryChannel()]);
+  const upstreamMessage = "private upstream message with sk-test-sensitive-key";
+  const cases = [
+    {
+      name: "expired key",
+      status: 403,
+      payload: { error: { code: "key_expired", type: "relay_error", message: upstreamMessage } },
+      expected: "模型目录鉴权失败：API Key 已过期，请在服务商后台更换有效 Key。"
+    },
+    {
+      name: "invalid key",
+      status: 401,
+      expected: "模型目录鉴权失败：API Key 无效，请检查后重新填写。"
+    },
+    {
+      name: "forbidden key",
+      status: 403,
+      expected: "模型目录鉴权失败：API Key 无权访问，请检查服务商权限。"
+    },
+    {
+      name: "missing endpoint",
+      status: 404,
+      expected: "模型目录接口不存在，请检查 Base URL 是否包含正确的 API 路径。"
+    },
+    { name: "upstream unavailable", status: 503, expected: "模型目录 HTTP 503" },
+    {
+      name: "unconfirmed error code",
+      status: 403,
+      payload: { error: { code: "token_expired", message: upstreamMessage } },
+      expected: "模型目录鉴权失败：API Key 无权访问，请检查服务商权限。"
+    },
+    {
+      name: "untrusted expiry message",
+      status: 403,
+      payload: { error: { message: "key_expired " + upstreamMessage } },
+      expected: "模型目录鉴权失败：API Key 无权访问，请检查服务商权限。"
+    },
+    {
+      name: "non JSON error body",
+      status: 401,
+      raw: "<html>" + upstreamMessage + "</html>",
+      expected: "模型目录鉴权失败：API Key 无效，请检查后重新填写。"
+    }
+  ];
+  for (const entry of cases) {
+    await t.test(entry.name, async (t) => {
+      const service = discovery(t, {
+        fetch: async () =>
+          entry.raw
+            ? new Response(entry.raw, { status: entry.status })
+            : response(entry.payload ?? { error: { message: upstreamMessage } }, entry.status)
+      });
+      await service.refresh();
+      assert.equal(service.status().channels[0].error, entry.expected);
+      assert.equal(service.catalog("page-channel").error, entry.expected);
+      assert.doesNotMatch(
+        JSON.stringify(service.status()),
+        /sk-test-sensitive-key|private upstream message|relay_error/
+      );
+    });
+  }
+});
+
+test("管理后台配置的线路会发现模型、进入无密钥快照并由 Worker 使用该线路密钥", async (t) => {
+  configure(t);
+  setManagedImageChannels([
+    {
+      name: "admin-custom",
+      baseUrl: "https://managed.example/v1",
+      apiKey: "dynamic-channel-secret",
+      priority: 50,
+      enabled: true
+    }
+  ]);
+  t.after(() => setManagedImageChannels([]));
+  const service = discovery(t, { fetch: async () => response(directory(ids)) });
+  await service.refresh();
+  const catalog = service.catalog("admin-custom");
+  assert.equal(catalog.models.length, ids.length);
+  const model = catalog.models[0];
+  const snapshot = service.snapshot("admin-custom", model.id);
+  assert.doesNotMatch(JSON.stringify(snapshot), /dynamic-channel-secret|apiKey/);
+
+  const originalFetch = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (url, init) => {
+    calls.push({
+      url: String(url),
+      authorization: init?.headers?.Authorization ?? init?.headers?.authorization
+    });
+    return response({ data: [{ b64_json: imageBytes }] });
+  };
+  t.after(() => {
+    globalThis.fetch = originalFetch;
+  });
+  const provider = new OpenAiImageGenerationProvider({ healthStore: createChannelHealthStore({ provider: "memory" }) });
+  t.after(() => provider.close());
+  await provider.generateImage({ ...input, model: model.id, modelSnapshot: snapshot });
+  assert.equal(new URL(calls[0].url).hostname, "managed.example");
+  assert.equal(calls[0].authorization, "Bearer dynamic-channel-secret");
+});
+
+test("请求作用域始终保留持久线路，只暴露当前标签页的临时线路", (t) => {
+  configureTemporaryChannels(t);
+  setManagedImageChannels([
+    {
+      name: "gpt-group",
+      baseUrl: "https://persistent.example/v1",
+      apiKey: "persistent-channel-secret",
+      priority: 10,
+      enabled: true
+    },
+    {
+      ...temporaryChannel(),
+      name: "other-page",
+      priority: 20,
+      expiresAt: Date.now() + 120_000
+    },
+    {
+      ...temporaryChannel(),
+      name: "current-page",
+      priority: 30,
+      expiresAt: Date.now() + 120_000
+    }
+  ]);
+  t.after(() => setManagedImageChannels([]));
+
+  const withoutLease = withManagedImageChannelScope([], () => resolveImageChannels().map((channel) => channel.name));
+  assert.deepEqual(withoutLease, ["gpt-group"]);
+
+  const withCurrentLease = withManagedImageChannelScope(["current-page"], () =>
+    resolveImageChannels().map((channel) => channel.name)
+  );
+  assert.deepEqual(withCurrentLease, ["gpt-group", "current-page"]);
+});
+
 test("成功目录可跨重启恢复，缓存中不含密钥，换 API 后不复用旧目录", async (t) => {
   configure(t);
   const dir = await mkdtemp(join(tmpdir(), "imagora-model-cache-"));
@@ -324,6 +465,299 @@ test("同一轮同步并发请求去重，关闭发现后不继续展示旧动�
   );
 });
 
+function configureTemporaryChannels(t) {
+  configure(t, { IMAGE_CHANNELS: "[]", IMAGE_MODELS: undefined, OPENAI_API_KEY: undefined });
+  t.after(() => setManagedImageChannels([]));
+}
+
+function temporaryChannel(extra = {}) {
+  return {
+    name: "page-channel",
+    baseUrl: "https://page.example/v1",
+    apiKey: "test-page-key",
+    priority: 0,
+    enabled: true,
+    expiresAt: Date.now() + 120_000,
+    ...extra
+  };
+}
+
+test("同步中替换凭据并新增渠道，共享刷新任务仍会发现当前全部目录", async (t) => {
+  configureTemporaryChannels(t);
+  const firstChannel = temporaryChannel();
+  setManagedImageChannels([firstChannel]);
+  let release;
+  const delayed = new Promise((resolve) => {
+    release = resolve;
+  });
+  const calls = [];
+  const service = discovery(t, {
+    fetch: async (url, init) => {
+      calls.push({ url, authorization: init.headers.Authorization });
+      if (url === firstChannel.baseUrl + "/models") {
+        await delayed;
+        return response(directory(["Old Image Model"]));
+      }
+      return response(directory([new URL(url).hostname === "new.example" ? "New Image Model" : "Added Image Model"]));
+    }
+  });
+  const pending = service.refresh();
+  setManagedImageChannels([
+    { ...firstChannel, baseUrl: "https://new.example/v1", apiKey: "replacement-test-key" },
+    temporaryChannel({ name: "added", baseUrl: "https://added.example/v1" })
+  ]);
+  assert.equal(service.refresh(), pending);
+  release();
+  await pending;
+  assert.equal(calls.length, 3);
+  assert.equal(
+    calls.find((call) => new URL(call.url).hostname === "new.example").authorization,
+    "Bearer replacement-test-key"
+  );
+  assert.deepEqual(
+    service.catalog(firstChannel.name).models.map((model) => model.label),
+    ["New Image Model"]
+  );
+  assert.deepEqual(
+    service.catalog("added").models.map((model) => model.label),
+    ["Added Image Model"]
+  );
+});
+
+test("DNS 等待期间关闭、过期或更换凭据后不会发送旧 Key", async (t) => {
+  configureTemporaryChannels(t);
+  for (const reason of ["closed", "expired", "replaced"]) {
+    await t.test(reason, async (t) => {
+      let now = Date.now();
+      t.mock.method(Date, "now", () => now);
+      setManagedImageChannels([temporaryChannel()]);
+      let release;
+      const delayed = new Promise((resolve) => {
+        release = resolve;
+      });
+      const calls = [];
+      const service = discovery(t, {
+        validateBaseUrl: async () => delayed,
+        fetch: async (...args) => {
+          calls.push(args);
+          return response(directory(ids));
+        }
+      });
+      const pending = service.refresh();
+      if (reason === "closed") setManagedImageChannels([]);
+      else if (reason === "expired") now += 120_001;
+      else
+        setManagedImageChannels([
+          temporaryChannel({ baseUrl: "https://replacement.example/v1", apiKey: "new-test-key" })
+        ]);
+      release();
+      await pending;
+      if (reason === "replaced") {
+        assert.equal(calls.length, 1);
+        assert.equal(calls[0][0], "https://replacement.example/v1/models");
+        assert.equal(calls[0][1].headers.Authorization, "Bearer new-test-key");
+      } else {
+        assert.deepEqual(calls, []);
+        assert.deepEqual(service.catalog().channels, []);
+      }
+    });
+  }
+});
+
+test("关闭后的迟到响应不恢复目录，临时渠道及指纹也不写入磁盘缓存", async (t) => {
+  configureTemporaryChannels(t);
+  const dir = await mkdtemp(join(tmpdir(), "imagora-temporary-catalog-"));
+  const cachePath = join(dir, "catalog.json");
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const channel = temporaryChannel();
+  setManagedImageChannels([channel]);
+  let release;
+  let phase = "initial";
+  const delayed = new Promise((resolve) => {
+    release = resolve;
+  });
+  const service = discovery(t, {
+    cachePath,
+    fetch: async () => {
+      if (phase === "late") await delayed;
+      return phase === "failed" ? response({}, 503) : response(directory(["Temporary Image Model"]));
+    }
+  });
+  await service.refresh();
+  assert.equal(service.catalog(channel.name).models[0].label, "Temporary Image Model");
+  assert.deepEqual(JSON.parse(await readFile(cachePath, "utf8")), {});
+  phase = "late";
+  const pending = service.refresh();
+  setManagedImageChannels([]);
+  release();
+  await pending;
+  assert.deepEqual(service.catalog().channels, []);
+  assert.deepEqual(JSON.parse(await readFile(cachePath, "utf8")), {});
+  phase = "failed";
+  setManagedImageChannels([channel]);
+  await service.refresh();
+  assert.equal(
+    service.catalog(channel.name).models.some((model) => model.label === "Temporary Image Model"),
+    false
+  );
+});
+
+test("临时线路的手动型号只在目录暂不可用时兜底，并始终限定在本线路", async (t) => {
+  configureTemporaryChannels(t);
+  const dir = await mkdtemp(join(tmpdir(), "imagora-manual-model-"));
+  const cachePath = join(dir, "catalog.json");
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const channel = temporaryChannel({ manualModel: "gpt-image-2.6" });
+  setManagedImageChannels([channel, temporaryChannel({ name: "other-page-channel" })]);
+  let mode = "http-503";
+  const service = discovery(t, {
+    cachePath,
+    validateBaseUrl: async () => undefined,
+    fetch: async (url) => {
+      if (new URL(url).hostname !== "page.example" || !url.includes("/models")) {
+        return response(directory(["gpt-image-2.6"]));
+      }
+      if (mode === "http-503") return response({ error: "maintenance" }, 503);
+      if (mode === "timeout") throw Object.assign(new Error("timeout"), { name: "TimeoutError" });
+      if (mode === "body-timeout") {
+        return {
+          ok: true,
+          text: async () => {
+            throw Object.assign(new Error("timeout"), { name: "TimeoutError" });
+          }
+        };
+      }
+      if (mode === "html") return new Response("<html>Maintenance</html>");
+      return response(directory(["gpt-image-2.6", "New Image Model"]));
+    }
+  });
+  for (const failure of ["http-503", "timeout", "body-timeout", "html"]) {
+    mode = failure;
+    assert.deepEqual(await service.probeChannel(channel), { modelIds: [], manualModel: channel.manualModel }, failure);
+    await assert.rejects(service.probeChannel({ ...channel, manualModel: undefined }), /模型目录/, failure);
+    await service.refresh();
+    const catalog = service.catalog(channel.name);
+    assert.equal(catalog.manualModel, "gpt-image-2.6");
+    assert.match(catalog.error, /模型目录/);
+    assert.deepEqual(
+      catalog.models.map((model) => model.label),
+      ["gpt-image-2.6"]
+    );
+    const snapshot = service.snapshot(channel.name, catalog.models[0].id);
+    assert.deepEqual(
+      snapshot.channels.map((entry) => entry.name),
+      [channel.name]
+    );
+    assert.equal(snapshot.channels[0].upstreamModel, "gpt-image-2.6");
+    assert.ok(quoteImageGeneration({ ...input, model: catalog.models[0].id, modelSnapshot: snapshot }).creditCost > 0);
+    assert.deepEqual(JSON.parse(await readFile(cachePath, "utf8")), {});
+  }
+  mode = "ok";
+  await service.refresh();
+  assert.equal(service.catalog(channel.name).manualModel, undefined);
+  assert.deepEqual(
+    service.catalog(channel.name).models.map((model) => model.label),
+    ["gpt-image-2.6", "New Image Model"]
+  );
+  assert.deepEqual(JSON.parse(await readFile(cachePath, "utf8")), {});
+});
+
+test("手动型号可在模型目录返回 404 或没有生图型号时用于线路验证和目录展示", async (t) => {
+  configureTemporaryChannels(t);
+  const channel = temporaryChannel({ manualModel: "gpt-image-2.6" });
+  setManagedImageChannels([channel]);
+
+  for (const mode of ["not-found", "empty-directory"]) {
+    const service = discovery(t, {
+      validateBaseUrl: async () => undefined,
+      fetch: async () =>
+        mode === "not-found"
+          ? response({ error: "not found" }, 404)
+          : response({ data: [{ id: "chat-model", supported_endpoint_types: ["openai"] }] })
+    });
+    assert.deepEqual(await service.probeChannel(channel), {
+      modelIds: [],
+      manualModel: channel.manualModel
+    });
+    await service.refresh();
+
+    const catalog = service.catalog(channel.name);
+    assert.equal(catalog.manualModel, channel.manualModel, mode);
+    assert.deepEqual(
+      catalog.models.map((model) => model.label),
+      [channel.manualModel],
+      mode
+    );
+    const snapshot = service.snapshot(channel.name, catalog.models[0].id);
+    assert.equal(snapshot.channels[0].upstreamModel, channel.manualModel, mode);
+    await service.close();
+  }
+});
+
+test("鉴权、重定向、地址校验和无效 JSON 不启用手动型号", async (t) => {
+  configureTemporaryChannels(t);
+  const cases = [
+    { name: "unauthorized", status: 401 },
+    { name: "forbidden", status: 403 },
+    { name: "redirect", reject: Object.assign(new Error("redirect"), { name: "TypeError" }) },
+    { name: "bad-json", body: "broken" },
+    { name: "bad-directory", body: JSON.stringify({ data: "invalid" }) },
+    { name: "unsafe-url", validateError: new Error("unsafe URL") }
+  ];
+  for (const scenario of cases) {
+    const channel = temporaryChannel({ manualModel: "gpt-image-2.6" });
+    setManagedImageChannels([channel]);
+    const service = discovery(t, {
+      validateBaseUrl: async () => undefined,
+      ...(scenario.validateError
+        ? {
+            validateBaseUrl: async () => {
+              throw scenario.validateError;
+            }
+          }
+        : {}),
+      fetch: async () => {
+        if (scenario.reject) throw scenario.reject;
+        if (scenario.body) return new Response(scenario.body);
+        return response({}, scenario.status);
+      }
+    });
+    await assert.rejects(service.probeChannel(channel), undefined, scenario.name);
+    await service.refresh();
+    const catalog = service.catalog(channel.name);
+    assert.equal(catalog.manualModel, undefined, scenario.name);
+    assert.deepEqual(catalog.models, [], scenario.name);
+    assert.match(catalog.error, /模型目录/, scenario.name);
+    assert.throws(() => service.snapshot(channel.name), /暂不可用/, scenario.name);
+    await service.close();
+  }
+});
+
+test("最后一个临时渠道关闭且缓存写入失败时，刷新仍正常结束", async (t) => {
+  configureTemporaryChannels(t);
+  const dir = await mkdtemp(join(tmpdir(), "imagora-unwritable-catalog-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const blocker = join(dir, "file");
+  await writeFile(blocker, "not a directory");
+  setManagedImageChannels([temporaryChannel()]);
+  let release;
+  const delayed = new Promise((resolve) => {
+    release = resolve;
+  });
+  const service = discovery(t, {
+    cachePath: join(blocker, "catalog.json"),
+    fetch: async () => {
+      await delayed;
+      return response(directory(ids));
+    }
+  });
+  const pending = service.refresh();
+  setManagedImageChannels([]);
+  release();
+  await pending;
+  assert.deepEqual(service.status().channels, []);
+});
+
 test("按 API 独立列出目录，备用别名沿用价格和协议且不能改变默认目录", async (t) => {
   configure(t);
   const service = discovery(t, {
@@ -371,6 +805,50 @@ test("按 API 独立列出目录，备用别名沿用价格和协议且不能改
     channels.map((channel) => ({ ...channel, enabled: channel.name !== "backup" }))
   );
   assert.throws(() => service.snapshot("backup", "openai:gpt-image-2"), /已停用/);
+  assert.throws(() => service.catalog("backup"), /不存在或已停用/);
+});
+
+test("公开目录以真实名称和可信来源/角色标注环境、持久与临时线路", async (t) => {
+  configure(t);
+  setManagedImageChannels([
+    {
+      name: "managed-persistent",
+      baseUrl: "https://persistent.example/v1",
+      apiKey: "persistent-channel-secret",
+      priority: 3,
+      enabled: true
+    },
+    {
+      name: "managed-temporary",
+      baseUrl: "https://temporary.example/v1",
+      apiKey: "temporary-channel-secret",
+      priority: 4,
+      enabled: true,
+      expiresAt: Date.now() + 120_000
+    }
+  ]);
+  t.after(() => setManagedImageChannels([]));
+  const service = discovery(t, { fetch: async () => response(directory(ids)) });
+  await service.refresh();
+
+  const catalog = service.catalog();
+  assert.deepEqual(
+    catalog.channels.map(({ id, label, kind, role }) => ({ id, label, kind, role })),
+    [
+      { id: "primary", label: "primary", kind: "environment", role: "primary" },
+      { id: "old-grok", label: "old-grok", kind: "environment", role: "backup" },
+      { id: "backup", label: "backup", kind: "environment", role: "backup" },
+      { id: "managed-persistent", label: "managed-persistent", kind: "persistent", role: "backup" },
+      { id: "managed-temporary", label: "managed-temporary", kind: "temporary", role: "backup" }
+    ]
+  );
+  assert.deepEqual(Object.keys(catalog.channels[0]).sort(), ["id", "kind", "label", "role"]);
+  assert.doesNotMatch(
+    JSON.stringify(catalog),
+    /persistent-channel-secret|temporary-channel-secret|managedSource|baseUrl/
+  );
+  assert.equal(catalog.manualModel, undefined);
+  assert.equal(typeof catalog.updatedAt, "string");
 });
 
 test("备用维护时不混入主目录，有缓存只保留该线路缓存，凭据变化立即失效", async (t) => {

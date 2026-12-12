@@ -9,7 +9,8 @@ import type {
   UserCreditAccount as CreditAccountRow,
   ReferenceImage as ReferenceImageRow,
   SafetyRule as SafetyRuleRow,
-  OperationalIncident as IncidentRow
+  OperationalIncident as IncidentRow,
+  Conversation as ConversationRow
 } from "../generated/client/index.js";
 import { lstat, mkdir, open, readdir, readFile, rename, unlink } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
@@ -19,6 +20,7 @@ import { Prisma, PrismaClient } from "../generated/client/index.js";
 import { generationMetadataFromTask } from "@imagora/shared";
 import type {
   CreditLedgerEntry,
+  Conversation,
   GenerationMetadata,
   GenerationProgress,
   GenerationTask,
@@ -48,6 +50,14 @@ import {
 } from "./store-scope.js";
 
 export type { StoreScope } from "./store-scope.js";
+export { createImageChannelConfigStore } from "./image-channel-config.js";
+export type {
+  ImageChannelConfigStore,
+  ImageChannelMetadata,
+  PersistentImageChannelPatch,
+  PersistentImageChannelRevision,
+  StoredImageChannelConfig
+} from "./image-channel-config.js";
 
 const workspaceRoot = resolve(fileURLToPath(new URL("../../..", import.meta.url)));
 const defaultPath = resolve(workspaceRoot, "data", "imagora-store.json");
@@ -57,6 +67,7 @@ export interface Store {
   read(): Promise<StoreData>;
   readSession(token: string): Promise<SessionIdentity | null>;
   readGenerationTasks(query: GenerationTasksQuery): Promise<GenerationTasksData>;
+  readConversations(query: ConversationsQuery): Promise<{ conversations: Conversation[]; total: number }>;
   readImages(query: ImagesQuery): Promise<ImagesData>;
   readUserRecords(query: UserRecordsQuery): Promise<UserRecordsData>;
   readImageProjects(userId: string): Promise<ImageProjectView[]>;
@@ -101,9 +112,20 @@ export interface GenerationTasksQuery {
   taskId?: string;
   taskIds?: string[];
   status?: StoreData["generationTasks"][number]["status"];
+  conversationId?: string;
+  legacyOnly?: boolean;
   offset: number;
   limit: number;
   includeImages?: boolean;
+}
+
+export interface ConversationsQuery {
+  userId: string;
+  conversationId?: string;
+  search?: string;
+  includeArchived?: boolean;
+  offset: number;
+  limit: number;
 }
 
 export interface GenerationTasksData {
@@ -134,6 +156,9 @@ export interface ImagesQuery {
   imageId?: string;
   projectId?: string;
   favorite?: boolean;
+  ungrouped?: boolean;
+  search?: string;
+  sort?: "newest" | "oldest";
   offset: number;
   limit: number;
 }
@@ -205,6 +230,24 @@ export class JsonStore implements Store {
     return user && session ? structuredClone({ user, expiresAt: session.expiresAt }) : null;
   }
 
+  async readConversations(query: ConversationsQuery): Promise<{ conversations: Conversation[]; total: number }> {
+    const data = await this.readSnapshot();
+    const search = query.search?.toLocaleLowerCase();
+    const matching = data.conversations
+      .filter(
+        (conversation) =>
+          conversation.userId === query.userId &&
+          (!query.conversationId || conversation.id === query.conversationId) &&
+          (query.includeArchived || !conversation.archivedAt) &&
+          (!search || conversation.title.toLocaleLowerCase().includes(search))
+      )
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || b.id.localeCompare(a.id));
+    return structuredClone({
+      conversations: matching.slice(query.offset, query.offset + query.limit),
+      total: matching.length
+    });
+  }
+
   async readGenerationTasks(query: GenerationTasksQuery): Promise<GenerationTasksData> {
     const data = await this.readSnapshot();
     const matching = data.generationTasks
@@ -213,6 +256,8 @@ export class JsonStore implements Store {
           task.userId === query.userId &&
           (!query.taskId || task.id === query.taskId) &&
           (!query.taskIds || query.taskIds.includes(task.id)) &&
+          (!query.conversationId || task.conversationId === query.conversationId) &&
+          (!query.legacyOnly || !task.conversationId) &&
           (!query.status || task.status === query.status)
       )
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id));
@@ -221,9 +266,14 @@ export class JsonStore implements Store {
     return structuredClone({
       generationTasks,
       generatedImages: query.includeImages
-        ? data.generatedImages.filter(
-            (image) => ids.has(image.taskId) && image.userId === query.userId && !image.deletedAt
-          )
+        ? data.generatedImages
+            .filter((image) => ids.has(image.taskId) && image.userId === query.userId && !image.deletedAt)
+            .map((image) => ({
+              ...image,
+              favorite: data.imageFavorites.some(
+                (favorite) => favorite.imageId === image.id && favorite.userId === query.userId
+              )
+            }))
         : [],
       creditLedgerEntries: data.creditLedgerEntries.filter(
         (entry) =>
@@ -292,6 +342,15 @@ export class JsonStore implements Store {
     const favoriteIds = new Set(
       data.imageFavorites.filter((item) => item.userId === query.userId).map((item) => item.imageId)
     );
+    const search = query.search?.trim().toLowerCase();
+    const matchingTaskIds = new Set(
+      search
+        ? data.generationTasks
+            .filter((task) => task.userId === query.userId && task.prompt.toLowerCase().includes(search))
+            .map((task) => task.id)
+        : []
+    );
+    const order = query.sort === "oldest" ? 1 : -1;
     const matching =
       query.projectId && !imageProjects.length
         ? []
@@ -302,9 +361,13 @@ export class JsonStore implements Store {
                 !image.deletedAt &&
                 (query.imageId ? image.id === query.imageId : image.visibility !== "HIDDEN") &&
                 (!query.projectId || image.projectId === query.projectId) &&
-                (query.favorite === undefined || favoriteIds.has(image.id) === query.favorite)
+                (!query.ungrouped || image.projectId === null) &&
+                (query.favorite === undefined || favoriteIds.has(image.id) === query.favorite) &&
+                (!search ||
+                  image.generationMetadata.prompt.toLowerCase().includes(search) ||
+                  matchingTaskIds.has(image.taskId))
             )
-            .sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id));
+            .sort((a, b) => order * (a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id)));
     const generatedImages = matching.slice(query.offset, query.offset + query.limit);
     const imageIds = new Set(generatedImages.map((image) => image.id));
     const taskIds = new Set(query.imageId ? generatedImages.map((image) => image.taskId) : []);
@@ -597,6 +660,10 @@ class DevelopmentFallbackStore implements Store {
     return this.run((store) => store.readGenerationTasks(query));
   }
 
+  async readConversations(query: ConversationsQuery): Promise<{ conversations: Conversation[]; total: number }> {
+    return this.run((store) => store.readConversations(query));
+  }
+
   async readGenerationMaintenanceCandidates(query: GenerationMaintenanceQuery) {
     return this.run((store) => store.readGenerationMaintenanceCandidates(query));
   }
@@ -702,6 +769,11 @@ export class PrismaStore implements Store {
       async (tx) => {
         const where = {
           userId: query.userId,
+          ...(query.conversationId
+            ? { conversationId: query.conversationId }
+            : query.legacyOnly
+              ? { conversationId: null }
+              : {}),
           ...(query.taskId ? { id: query.taskId } : query.taskIds ? { id: { in: query.taskIds } } : {}),
           ...(query.status ? { status: query.status } : {})
         };
@@ -718,7 +790,10 @@ export class PrismaStore implements Store {
         const [images, entries] = ids.length
           ? await Promise.all([
               query.includeImages
-                ? tx.generatedImage.findMany({ where: { userId: query.userId, taskId: { in: ids }, deletedAt: null } })
+                ? tx.generatedImage.findMany({
+                    where: { userId: query.userId, taskId: { in: ids }, deletedAt: null },
+                    include: { favorites: { where: { userId: query.userId }, select: { userId: true } } }
+                  })
                 : [],
               tx.creditLedgerEntry.findMany({
                 where: { userId: query.userId, sourceType: "TASK", sourceId: { in: ids }, type: "REFUND" }
@@ -728,7 +803,10 @@ export class PrismaStore implements Store {
         const generationTasks = rows.map(generationTaskFromRow);
         return {
           generationTasks,
-          generatedImages: images.map((image) => generatedImageFromRow(image, generationTasks)),
+          generatedImages: images.map((image) => ({
+            ...generatedImageFromRow(image, generationTasks),
+            favorite: image.favorites?.some((favorite) => favorite.userId === image.userId) ?? false
+          })),
           creditLedgerEntries: entries.map(creditLedgerEntryFromRow),
           total
         };
@@ -739,6 +817,30 @@ export class PrismaStore implements Store {
 
   async readGenerationMaintenanceCandidates(query: GenerationMaintenanceQuery) {
     return readPrismaGenerationCandidates(this.prisma, query);
+  }
+
+  async readConversations(query: ConversationsQuery): Promise<{ conversations: Conversation[]; total: number }> {
+    return this.prisma.$transaction(
+      async (tx) => {
+        const where: Prisma.ConversationWhereInput = {
+          userId: query.userId,
+          ...(query.conversationId ? { id: query.conversationId } : {}),
+          ...(query.includeArchived ? {} : { archivedAt: null }),
+          ...(query.search ? { title: { contains: query.search, mode: "insensitive" } } : {})
+        };
+        const [rows, total] = await Promise.all([
+          tx.conversation.findMany({
+            where,
+            orderBy: [{ updatedAt: "desc" }, { id: "desc" }],
+            skip: query.offset,
+            take: query.limit
+          }),
+          tx.conversation.count({ where })
+        ]);
+        return { conversations: rows.map(conversationFromRow), total };
+      },
+      { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead, timeout: 5_000 }
+    );
   }
 
   async readCreditExpiryUsers(query: CreditExpiryQuery): Promise<string[]> {
@@ -799,6 +901,9 @@ export class PrismaStore implements Store {
   async readImages(query: ImagesQuery): Promise<ImagesData> {
     return this.prisma.$transaction(
       async (tx) => {
+        // Prisma contains 使用 LIKE；转义通配符，使查询与 JSON 的字面子串匹配一致。
+        const search = query.search?.trim().replace(/[\\%_]/g, "\\$&");
+        const order = query.sort === "oldest" ? "asc" : "desc";
         const projects = query.projectId
           ? await tx.imageProject.findMany({ where: { id: query.projectId, userId: query.userId, archivedAt: null } })
           : [];
@@ -817,7 +922,15 @@ export class PrismaStore implements Store {
           userId: query.userId,
           deletedAt: null,
           ...(query.imageId ? { id: query.imageId } : { visibility: { not: "HIDDEN" } }),
-          ...(query.projectId ? { projectId: query.projectId } : {}),
+          ...(query.projectId ? { projectId: query.projectId } : query.ungrouped ? { projectId: null } : {}),
+          ...(search
+            ? {
+                OR: [
+                  { generationMetadata: { path: ["prompt"], string_contains: search, mode: "insensitive" as const } },
+                  { task: { userId: query.userId, prompt: { contains: search, mode: "insensitive" as const } } }
+                ]
+              }
+            : {}),
           ...(query.favorite === undefined
             ? {}
             : {
@@ -827,7 +940,7 @@ export class PrismaStore implements Store {
         const [rows, total] = await Promise.all([
           tx.generatedImage.findMany({
             where,
-            orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+            orderBy: [{ createdAt: order }, { id: order }],
             skip: query.offset,
             take: query.limit,
             include: { favorites: { where: { userId: query.userId } }, task: true }
@@ -980,7 +1093,8 @@ export class PrismaStore implements Store {
         const [images, entries] = taskIds.length
           ? await Promise.all([
               tx.generatedImage.findMany({
-                where: { taskId: { in: taskIds }, userId: { in: userIds }, deletedAt: null }
+                where: { taskId: { in: taskIds }, userId: { in: userIds }, deletedAt: null },
+                include: { favorites: { where: { userId: { in: userIds } }, select: { userId: true } } }
               }),
               tx.creditLedgerEntry.findMany({
                 where: { userId: { in: userIds }, sourceType: "TASK", sourceId: { in: taskIds }, type: "REFUND" }
@@ -996,7 +1110,10 @@ export class PrismaStore implements Store {
             userStatus: session.user.status
           })),
           generationTasks,
-          generatedImages: images.map((image) => generatedImageFromRow(image, generationTasks)),
+          generatedImages: images.map((image) => ({
+            ...generatedImageFromRow(image, generationTasks),
+            favorite: image.favorites?.some((favorite) => favorite.userId === image.userId) ?? false
+          })),
           creditLedgerEntries: entries.map(creditLedgerEntryFromRow)
         };
       },
@@ -1038,6 +1155,7 @@ export class PrismaStore implements Store {
       creditAccounts,
       creditLedgerEntries,
       generationTasks,
+      conversations,
       referenceImages,
       generatedImages,
       imageFavorites,
@@ -1059,6 +1177,7 @@ export class PrismaStore implements Store {
       client.userCreditAccount.findMany(),
       client.creditLedgerEntry.findMany(),
       client.generationTask.findMany(),
+      client.conversation.findMany(),
       client.referenceImage.findMany(),
       client.generatedImage.findMany(),
       client.imageFavorite.findMany(),
@@ -1115,6 +1234,7 @@ export class PrismaStore implements Store {
       creditAccounts: creditAccounts.map(creditAccountFromRow),
       creditLedgerEntries: creditLedgerEntries.map(creditLedgerEntryFromRow),
       generationTasks: generationTaskViews,
+      conversations: conversations.map(conversationFromRow),
       referenceImages: referenceImages.map(referenceImageFromRow),
       generatedImages: generatedImages.map((image) => generatedImageFromRow(image, generationTaskViews)),
       imageFavorites: imageFavorites.map((favorite) => ({
@@ -1296,6 +1416,39 @@ export class PrismaStore implements Store {
         })
       ).map(generationTaskFromRow);
     }
+    if (taskScope && !("nextPending" in taskScope)) {
+      const conversationIds = new Set(taskScope.activeConversationIds ?? []);
+      if (taskScope.includeConversationActive) {
+        for (const task of data.generationTasks) if (task.conversationId) conversationIds.add(task.conversationId);
+      }
+      if (conversationIds.size) {
+        const active = await tx.generationTask.findMany({
+          where: {
+            ...(taskScope.userId ? { userId: taskScope.userId } : {}),
+            conversationId: { in: [...conversationIds] },
+            status: { in: ["PENDING", "RUNNING"] }
+          }
+        });
+        const loadedIds = new Set(data.generationTasks.map((task) => task.id));
+        data.generationTasks.push(...active.filter((task) => !loadedIds.has(task.id)).map(generationTaskFromRow));
+      }
+    }
+    if (scope.conversations) {
+      const conversationIds = new Set(scope.conversations.ids ?? []);
+      if (scope.conversations.loadedTasks) {
+        for (const task of data.generationTasks) if (task.conversationId) conversationIds.add(task.conversationId);
+      }
+      data.conversations = conversationIds.size
+        ? (
+            await tx.conversation.findMany({
+              where: {
+                userId: scope.conversations.userId,
+                id: { in: [...conversationIds] }
+              }
+            })
+          ).map(conversationFromRow)
+        : [];
+    }
     const taskIds = data.generationTasks.map((task) => task.id);
     const referenceImageIds = scopedReferenceImageIds(scope, data.generationTasks);
     const referenceContent = scope.referenceImages?.content;
@@ -1337,6 +1490,11 @@ export class PrismaStore implements Store {
     data.referenceImages = referenceImages.map(referenceImageFromRow);
     data.safetyRules = safetyRules.map(safetyRuleFromRow);
     data.operationalIncidents = operationalIncidents.map(operationalIncidentFromRow);
+    if (typeof scope.generatedImages === "object" && scope.generatedImages.ids.length) {
+      data.generatedImages = (
+        await tx.generatedImage.findMany({ where: { id: { in: scope.generatedImages.ids } } })
+      ).map((image) => generatedImageFromRow(image, data.generationTasks));
+    }
     return data;
   }
 
@@ -1419,6 +1577,10 @@ function generationTaskFromRow(task: TaskRow): StoreData["generationTasks"][numb
     id: task.id,
     userId: task.userId,
     clientRequestId: task.clientRequestId,
+    conversationId: task.conversationId ?? null,
+    userPrompt: task.userPrompt ?? null,
+    parentTaskId: task.parentTaskId ?? null,
+    retryOfTaskId: task.retryOfTaskId ?? null,
     referenceImageId: task.referenceImageId,
     prompt: task.prompt,
     negativePrompt: task.negativePrompt,
@@ -1441,6 +1603,17 @@ function generationTaskFromRow(task: TaskRow): StoreData["generationTasks"][numb
     completedAt: task.completedAt?.toISOString() ?? null,
     createdAt: task.createdAt.toISOString(),
     updatedAt: task.updatedAt.toISOString()
+  };
+}
+
+function conversationFromRow(conversation: ConversationRow): Conversation {
+  return {
+    id: conversation.id,
+    userId: conversation.userId,
+    title: conversation.title,
+    createdAt: conversation.createdAt.toISOString(),
+    updatedAt: conversation.updatedAt.toISOString(),
+    archivedAt: conversation.archivedAt?.toISOString() ?? null
   };
 }
 
@@ -1580,9 +1753,14 @@ function projectGenerationStream(data: StoreData, query: GenerationStreamQuery):
   return structuredClone({
     sessions,
     generationTasks,
-    generatedImages: data.generatedImages.filter(
-      (image) => taskIds.has(image.taskId) && userIds.has(image.userId) && !image.deletedAt
-    ),
+    generatedImages: data.generatedImages
+      .filter((image) => taskIds.has(image.taskId) && userIds.has(image.userId) && !image.deletedAt)
+      .map((image) => ({
+        ...image,
+        favorite: data.imageFavorites.some(
+          (favorite) => favorite.imageId === image.id && favorite.userId === image.userId
+        )
+      })),
     creditLedgerEntries: data.creditLedgerEntries.filter(
       (entry) =>
         entry.type === "REFUND" &&
@@ -1654,6 +1832,7 @@ export function createSeedData(): StoreData {
       seedLedger(demoId, 1240, "新用户欢迎积分", now)
     ],
     generationTasks: [],
+    conversations: [],
     referenceImages: [],
     generatedImages: [],
     imageFavorites: [],
@@ -1695,6 +1874,7 @@ function createBootstrapAdminData(email: string, password: string): StoreData {
     creditAccounts: [{ userId: adminId, balance: 9999, totalEarned: 9999, totalSpent: 0, updatedAt: now }],
     creditLedgerEntries: [seedLedger(adminId, 9999, "Initial admin credits", now)],
     generationTasks: [],
+    conversations: [],
     referenceImages: [],
     generatedImages: [],
     imageFavorites: [],
@@ -1857,6 +2037,7 @@ function normalizeStoreData(data: Partial<StoreData>): StoreData {
       expiresAt: entry.expiresAt ?? null
     })),
     generationTasks,
+    conversations: data.conversations ?? [],
     referenceImages: data.referenceImages ?? [],
     generatedImages,
     imageFavorites: data.imageFavorites ?? [],

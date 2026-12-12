@@ -7,6 +7,7 @@ import {
   OpenAiImageGenerationProvider,
   createChannelHealthStore,
   createResilientChannelHealthStore,
+  getImageModelConfig,
   hasConfiguredImageChannel,
   parseImageChannels,
   readChannelHealthSettings,
@@ -54,6 +55,18 @@ test("parseImageChannels normalizes priority, enabled flag and rejects bad confi
   assert.throws(
     () => parseImageChannels('[{"name":"a","baseUrl":"http://relay.example.com","apiKey":"k"}]'),
     /must use https/
+  );
+  assert.throws(
+    () => parseImageChannels('[{"name":"a","baseUrl":"https://user:pass@example.com/v1","apiKey":"k"}]'),
+    /must not contain credentials/
+  );
+  assert.throws(
+    () => parseImageChannels('[{"name":"a","baseUrl":"https://example.com/v1?token=x","apiKey":"k"}]'),
+    /must not contain credentials/
+  );
+  assert.throws(
+    () => parseImageChannels('[{"name":"a","baseUrl":"https://192.168.1.10/v1","apiKey":"k"}]'),
+    /private or reserved IP/
   );
   assert.throws(
     () =>
@@ -423,12 +436,139 @@ test("provider construction fails when no channel is configured", () => {
   }
 });
 
+test("a dynamic provider starts without keys in mock mode and uses a later OpenAI task snapshot", async () => {
+  const previous = snapshotEnv([
+    "IMAGE_PROVIDER_DEFAULT",
+    "AI_PROVIDER",
+    "IMAGE_MODEL_DEFAULT",
+    "IMAGE_CHANNELS",
+    "OPENAI_API_KEY"
+  ]);
+  const gateway = await startImageGateway(() => ({ status: 200, body: { data: [{ b64_json: onePixelPngBase64 }] } }));
+  let channels = [];
+  let provider;
+  try {
+    process.env.IMAGE_PROVIDER_DEFAULT = "mock";
+    process.env.AI_PROVIDER = "mock";
+    process.env.IMAGE_MODEL_DEFAULT = "mock:default";
+    delete process.env.IMAGE_CHANNELS;
+    delete process.env.OPENAI_API_KEY;
+    provider = new OpenAiImageGenerationProvider({
+      resolveChannels: () => channels,
+      healthStore: createChannelHealthStore({ provider: "memory" })
+    });
+    const channel = {
+      name: "temporary",
+      baseUrl: gateway.baseUrl,
+      apiKey: "synthetic-page-secret",
+      priority: 50,
+      enabled: true
+    };
+    const input = { ...baseInput, model: "openai:gpt-image-2", modelSnapshot: temporarySnapshot(channel) };
+    await assert.rejects(() => provider.generateImage(input), /暂无可用的生图通道/);
+    channels = [channel];
+    const result = await provider.generateImage(input);
+    assert.equal(result.images.length, 1);
+    assert.equal(gateway.requests[0].authorization, "Bearer synthetic-page-secret");
+    assert.doesNotMatch(JSON.stringify(provider), /synthetic-page-secret/);
+    channels = [];
+    await assert.rejects(() => provider.generateImage(input), /暂无可用的生图通道/);
+    assert.equal(gateway.requests.length, 1);
+    assert.deepEqual((await provider.channelHealth()).channels, []);
+  } finally {
+    await provider?.close();
+    restoreEnv(previous);
+    await gateway.close();
+  }
+});
+
+test("closing a temporary lease allows issued concurrent requests and prevents later generation", async () => {
+  let channels = [];
+  const gateway = await startImageGateway(() => {
+    channels = [];
+    return { status: 200, body: { data: [{ b64_json: onePixelPngBase64 }] } };
+  });
+  const channel = {
+    name: "temporary",
+    baseUrl: gateway.baseUrl,
+    apiKey: "synthetic-page-secret",
+    priority: 50,
+    enabled: true
+  };
+  channels = [channel];
+  const provider = new OpenAiImageGenerationProvider({
+    resolveChannels: () => channels,
+    healthStore: createChannelHealthStore({ provider: "memory" })
+  });
+  try {
+    const result = await provider.generateImage({
+      ...baseInput,
+      quantity: 2,
+      modelSnapshot: temporarySnapshot(channel)
+    });
+    assert.equal(result.images.length, 2);
+    await assert.rejects(
+      () => provider.generateImage({ ...baseInput, modelSnapshot: temporarySnapshot(channel) }),
+      /暂无可用的生图通道/
+    );
+    assert.equal(gateway.requests.length, 2);
+    assert.doesNotMatch(JSON.stringify(provider), /synthetic-page-secret/);
+  } finally {
+    await provider.close();
+    await gateway.close();
+  }
+});
+
+test("closing a temporary lease during a failed request prevents retry with the old key", async () => {
+  const previous = snapshotEnv(["OPENAI_MAX_RETRIES", "OPENAI_RETRY_BASE_MS"]);
+  let channels = [];
+  const gateway = await startImageGateway(() => {
+    channels = [];
+    return { status: 503, body: { error: { message: "retry later" } } };
+  });
+  let provider;
+  try {
+    process.env.OPENAI_MAX_RETRIES = "1";
+    process.env.OPENAI_RETRY_BASE_MS = "1";
+    const channel = {
+      name: "temporary",
+      baseUrl: gateway.baseUrl,
+      apiKey: "synthetic-page-secret",
+      priority: 50,
+      enabled: true
+    };
+    channels = [channel];
+    provider = new OpenAiImageGenerationProvider({
+      resolveChannels: () => channels,
+      healthStore: createChannelHealthStore({ provider: "memory" })
+    });
+    await assert.rejects(
+      () => provider.generateImage({ ...baseInput, modelSnapshot: temporarySnapshot(channel) }),
+      /线路已失效/
+    );
+    assert.equal(gateway.requests.length, 1);
+    assert.doesNotMatch(JSON.stringify(provider), /synthetic-page-secret/);
+  } finally {
+    await provider?.close();
+    restoreEnv(previous);
+    await gateway.close();
+  }
+});
+
+function temporarySnapshot(channel) {
+  return {
+    version: 1,
+    model: getImageModelConfig("openai:gpt-image-2"),
+    channels: [{ name: channel.name, baseUrl: channel.baseUrl, priority: channel.priority }]
+  };
+}
+
 async function startImageGateway(handler) {
   const requests = [];
   const server = createServer((req, res) => {
     const chunks = [];
     req.on("data", (chunk) => chunks.push(chunk));
-    req.on("end", () => {
+    req.on("end", async () => {
       const raw = Buffer.concat(chunks).toString("utf8");
       let body = {};
       try {
@@ -437,7 +577,7 @@ async function startImageGateway(handler) {
         body = {};
       }
       requests.push({ url: req.url, authorization: req.headers.authorization, body });
-      const response = handler(requests.length);
+      const response = await handler(requests.length);
       const send = () => {
         res.writeHead(response.status, { "content-type": "application/json" });
         res.end(JSON.stringify(response.body));
@@ -463,6 +603,120 @@ async function startImageGateway(handler) {
       })
   };
 }
+
+test(
+  "multi-image generation sends all requests together and delivers completed images before the batch finishes",
+  { timeout: 10_000 },
+  async () => {
+    const responses = [];
+    const delivered = [];
+    const progress = [];
+    let allStarted;
+    const started = new Promise((resolve) => {
+      allStarted = resolve;
+    });
+    const gateway = await startImageGateway(
+      (index) =>
+        new Promise((resolve) => {
+          responses[index - 1] = resolve;
+          if (responses.filter(Boolean).length === 4) allStarted();
+        })
+    );
+    const provider = new OpenAiImageGenerationProvider({
+      channels: [
+        { name: "concurrent", baseUrl: gateway.baseUrl, apiKey: "test-key", enabled: true, costCentsPerImage: 4 }
+      ],
+      healthStore: createChannelHealthStore({ provider: "memory" })
+    });
+    const received = Array.from({ length: 4 }, () => {
+      let resolve;
+      const promise = new Promise((value) => {
+        resolve = value;
+      });
+      return { promise, resolve };
+    });
+    let finished = false;
+    const generation = provider
+      .generateImage({
+        ...baseInput,
+        quantity: 4,
+        onProgress: (value) => progress.push(value.completedImages),
+        onImage(image) {
+          delivered.push(image.index);
+          received[delivered.length - 1].resolve();
+        }
+      })
+      .then((result) => {
+        finished = true;
+        return result;
+      });
+    void generation.catch(() => {});
+    try {
+      await started;
+      assert.equal(gateway.requests.length, 4, "Every request must start before any response is released");
+      for (const [step, index] of [3, 0, 2, 1].entries()) {
+        responses[index]({ status: 200, body: { id: `request-${index}`, data: [{ b64_json: onePixelPngBase64 }] } });
+        await received[step].promise;
+        if (index !== 1) assert.equal(finished, false);
+      }
+      const result = await generation;
+      assert.deepEqual([...delivered].sort(), [0, 1, 2, 3]);
+      assert.deepEqual(progress, [1, 2, 3, 4]);
+      assert.deepEqual(
+        result.images.map((image) => image.index),
+        [0, 1, 2, 3]
+      );
+      assert.deepEqual(result.channels, ["concurrent", "concurrent", "concurrent", "concurrent"]);
+      assert.equal(result.providerCostCents, 16);
+    } finally {
+      for (const resolve of responses) resolve?.({ status: 500, body: {} });
+      await provider.close();
+      await gateway.close();
+    }
+  }
+);
+
+test("concurrent generation retains successful images when one request fails", async () => {
+  const previous = snapshotEnv(["OPENAI_MAX_RETRIES"]);
+  const gateway = await startImageGateway((index) =>
+    index === 4
+      ? { status: 503, body: { error: { message: "synthetic failure" } } }
+      : { status: 200, body: { data: [{ b64_json: onePixelPngBase64 }] } }
+  );
+  let provider;
+  try {
+    process.env.OPENAI_MAX_RETRIES = "0";
+    provider = new OpenAiImageGenerationProvider({
+      channels: [
+        { name: "partial", baseUrl: gateway.baseUrl, apiKey: "test-key", enabled: true, costCentsPerImage: 4 }
+      ],
+      healthStore: createChannelHealthStore({ provider: "memory" })
+    });
+    const delivered = [];
+    const result = await provider.generateImage({
+      ...baseInput,
+      quantity: 4,
+      onImage: (image) => {
+        delivered.push(image.index);
+      }
+    });
+    assert.equal(gateway.requests.length, 4);
+    assert.equal(result.images.length, 3);
+    assert.deepEqual(
+      delivered.sort(),
+      result.images.map((image) => image.index)
+    );
+    assert.equal(result.failures.length, 1);
+    assert.equal(result.failures[0].code, "PROVIDER_FAILED");
+    assert.equal(result.failures[0].message, "synthetic failure");
+    assert.ok(!delivered.includes(result.failures[0].index));
+    assert.equal(result.providerCostCents, 12);
+  } finally {
+    await provider?.close();
+    restoreEnv(previous);
+    await gateway.close();
+  }
+});
 
 function snapshotEnv(names) {
   return names.map((name) => [name, process.env[name]]);
