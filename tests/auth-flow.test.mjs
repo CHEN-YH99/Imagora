@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -483,6 +484,152 @@ test("request-password-reset invalidates older unused reset tokens", async () =>
   assert.equal(resetTokens.length, 2);
   assert.equal(resetTokens.filter((token) => token.usedAt === null).length, 1);
   assert.equal(resetTokens.filter((token) => token.usedAt !== null).length, 1);
+});
+
+test("reset-password consumes token atomically under concurrent requests", async () => {
+  const email = "reset-concurrent-user@example.com";
+  const initialPass = "InitialResetPass123";
+  const passA = "ConcurrentPassA123";
+  const passB = "ConcurrentPassB456";
+  await registerUser(email, initialPass);
+
+  const { JsonStore } = await import("../packages/database/dist/index.js");
+  const store = new JsonStore(process.env.IMAGORA_STORE_PATH);
+  const rawToken = crypto.randomUUID();
+  const tokenHash = createHash("sha256").update(rawToken).digest("hex");
+  const now = new Date().toISOString();
+
+  await store.update((data) => {
+    const user = data.users.find((item) => item.email === email);
+    assert.ok(user, "registered user should exist");
+    data.passwordResetTokens.push({
+      id: crypto.randomUUID(),
+      userId: user.id,
+      tokenHash,
+      expiresAt: new Date(Date.now() + 30 * 60 * 1000).toISOString(),
+      usedAt: null,
+      createdAt: now
+    });
+  });
+
+  const [resA, resB] = await Promise.all([
+    inject(makeJar(), {
+      method: "POST",
+      url: "/api/auth/reset-password",
+      payload: { token: rawToken, password: passA }
+    }),
+    inject(makeJar(), {
+      method: "POST",
+      url: "/api/auth/reset-password",
+      payload: { token: rawToken, password: passB }
+    })
+  ]);
+
+  const results = [
+    { res: resA, password: passA },
+    { res: resB, password: passB }
+  ];
+  const succeeded = results.filter((item) => item.res.statusCode === 200);
+  const failed = results.filter((item) => item.res.statusCode === 400);
+
+  assert.equal(succeeded.length, 1, "exactly one concurrent reset-password request should succeed");
+  assert.equal(failed.length, 1, "the other concurrent reset-password request should be rejected");
+  assert.equal(body(failed[0].res).error.code, "INVALID_RESET_TOKEN");
+
+  const storeData = await readStoreData();
+  const tokenRecord = storeData.passwordResetTokens.find((item) => item.tokenHash === tokenHash);
+  assert.ok(tokenRecord?.usedAt, "reset token should be marked as used");
+
+  // 胜出请求的新密码应可登录，被拒请求的密码应不可登录
+  await loginUser(email, succeeded[0].password);
+  const failJar = makeJar();
+  const ids = await solveCaptcha(failJar);
+  const badLogin = await inject(failJar, {
+    method: "POST",
+    url: "/api/auth/login",
+    payload: { email, password: failed[0].password, captchaVerificationIds: ids }
+  });
+  assert.equal(badLogin.statusCode, 401, "rejected concurrent password must not overwrite the winning password");
+});
+
+test("verify-email consumes token atomically under concurrent requests", async () => {
+  const email = "verify-concurrent-user@example.com";
+  await registerUser(email, "VerifyConcurrent123");
+
+  const { JsonStore } = await import("../packages/database/dist/index.js");
+  const store = new JsonStore(process.env.IMAGORA_STORE_PATH);
+  const rawToken = crypto.randomUUID();
+  const tokenHash = createHash("sha256").update(rawToken).digest("hex");
+  const now = new Date().toISOString();
+
+  await store.update((data) => {
+    const user = data.users.find((item) => item.email === email);
+    assert.ok(user, "registered user should exist");
+    data.emailVerificationTokens.push({
+      id: crypto.randomUUID(),
+      userId: user.id,
+      tokenHash,
+      expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(),
+      usedAt: null,
+      createdAt: now
+    });
+  });
+
+  const [resA, resB] = await Promise.all([
+    inject(makeJar(), {
+      method: "POST",
+      url: "/api/auth/verify-email",
+      payload: { token: rawToken }
+    }),
+    inject(makeJar(), {
+      method: "POST",
+      url: "/api/auth/verify-email",
+      payload: { token: rawToken }
+    })
+  ]);
+
+  const statuses = [resA.statusCode, resB.statusCode].sort((a, b) => a - b);
+  assert.deepEqual(statuses, [200, 400], "exactly one concurrent verify-email request should succeed");
+  const failedRes = resA.statusCode === 400 ? resA : resB;
+  assert.equal(body(failedRes).error.code, "INVALID_VERIFY_TOKEN");
+
+  const storeData = await readStoreData();
+  const user = storeData.users.find((item) => item.email === email);
+  const tokenRecord = storeData.emailVerificationTokens.find((item) => item.tokenHash === tokenHash);
+  assert.ok(user?.emailVerifiedAt, "user email should be verified");
+  assert.ok(tokenRecord?.usedAt, "verification token should be marked as used");
+});
+
+test("unauthenticated and non-admin requests to admin endpoints never trigger full Store.read()", async () => {
+  const { JsonStore } = await import("../packages/database/dist/index.js");
+  const email = "non-admin-guard@example.com";
+  const jar = await registerUser(email, "NonAdminGuard123");
+
+  const originalRead = JsonStore.prototype.read;
+  let fullReads = 0;
+  JsonStore.prototype.read = async function (...args) {
+    fullReads += 1;
+    return originalRead.apply(this, args);
+  };
+  try {
+    // 1. 伪造非空会话 Cookie 访问需要 requireAdmin / requireAdminSession 的管理端接口 -> 401，绝不触碰 store.read()
+    for (const url of ["/api/admin/users", "/api/admin/generation/channels"]) {
+      const forgedJar = makeJar();
+      forgedJar.set("imagora_session", "forged-invalid-session-token");
+      const res = await inject(forgedJar, { method: "GET", url });
+      assert.equal(res.statusCode, 401, `forged cookie on ${url} should return 401`);
+    }
+
+    // 2. 已登录但非管理员用户访问 -> 403，同样绝不触碰 store.read()
+    for (const url of ["/api/admin/users", "/api/admin/generation/channels"]) {
+      const res = await inject(jar, { method: "GET", url });
+      assert.equal(res.statusCode, 403, `non-admin user on ${url} should return 403`);
+    }
+
+    assert.equal(fullReads, 0, "unauthorized or non-admin requests must never trigger full Store.read()");
+  } finally {
+    JsonStore.prototype.read = originalRead;
+  }
 });
 
 test("delete-account soft-deletes, frees email, and blocks re-login", async () => {

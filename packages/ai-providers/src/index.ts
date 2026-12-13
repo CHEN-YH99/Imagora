@@ -1,3 +1,9 @@
+import { lookup as dnsLookup } from "node:dns/promises";
+import http from "node:http";
+import https from "node:https";
+import { isIP } from "node:net";
+import type { Readable, Transform } from "node:stream";
+import { createBrotliDecompress, createGunzip, createInflate } from "node:zlib";
 import {
   aspectRatioDimensions,
   buildImageProtocolBody,
@@ -17,7 +23,13 @@ import {
   createResilientChannelHealthStore,
   type ChannelHealthStore
 } from "./channel-health.js";
-import { hasConfiguredImageChannel, resolveImageChannels, type ImageChannelConfig } from "./channels.js";
+import {
+  hasConfiguredImageChannel,
+  isPublicAddress,
+  normalizeHostname,
+  resolveImageChannels,
+  type ImageChannelConfig
+} from "./channels.js";
 import {
   publicImageModel,
   hasDiscoveredImageModels,
@@ -51,6 +63,7 @@ export {
 export {
   assertSafeImageChannelBaseUrl,
   hasConfiguredImageChannel,
+  isPublicAddress,
   parseImageChannels,
   resolveAllImageChannels,
   resolveImageChannels,
@@ -78,6 +91,7 @@ export const MIN_PRODUCTION_OPENAI_TIMEOUT_MS = 300_000 as const;
 export const MAX_PRODUCTION_OPENAI_MAX_RETRIES = 1 as const;
 const DEFAULT_OPENAI_REMOTE_IMAGE_TIMEOUT_MS = 60_000;
 const MAX_OPENAI_REMOTE_IMAGE_BYTES = 20 * 1024 * 1024;
+const MAX_OPENAI_JSON_RESPONSE_BYTES = 64 * 1024 * 1024;
 
 type SupportedImageModel = ModelId;
 type SupportedProviderName = "mock" | "openai";
@@ -879,14 +893,20 @@ export class OpenAiImageGenerationProvider implements ImageGenerationProvider {
       });
     }
 
-    // 先启动正文读取。进度持久化不能占用图片接收的剩余超时预算。
-    const payloadPromise = response.json();
+    // 先启动正文读取。进度持久化不能占用图片接收的剩余超时预算，且按流式字节上限防止 OOM。
+    const maxJsonBytes = resolveMaxOpenAiJsonResponseBytes();
+    const payloadPromise = readWebResponseBytesWithLimit(response, maxJsonBytes, "OpenAI 响应正文过大。", {
+      statusCode: response.status
+    }).then((bytes) => (bytes.length ? (JSON.parse(bytes.toString("utf8")) as unknown) : {}));
     if (response.ok && !channel.protocol?.polling) notifyGenerationProgress(() => onStage?.("RECEIVING"));
     let payload: OpenAiImageResponse;
     try {
       const parsed: unknown = await payloadPromise;
       payload = isRecord(parsed) ? parsed : {};
     } catch (error) {
+      if (error instanceof ProviderError) {
+        throw error;
+      }
       if (signal.aborted || isAbortError(error)) {
         throw openAiTimeoutError(error);
       }
@@ -1474,6 +1494,297 @@ function firstRemoteImageUrl(...values: Array<string | undefined>): string | und
   return undefined;
 }
 
+export interface SafeRemoteImageTarget {
+  url: URL;
+  address: string;
+  family: 4 | 6;
+}
+
+export type RemoteImageDnsLookup = (hostname: string) => Promise<Array<{ address: string; family: number }>>;
+
+export interface SafeRemoteImageValidationOptions {
+  allowInsecureLocalhost?: boolean;
+  allowedHosts?: string[];
+  lookup?: RemoteImageDnsLookup;
+}
+
+function resolveMaxOpenAiJsonResponseBytes(): number {
+  const configured = Number(process.env.OPENAI_MAX_JSON_RESPONSE_BYTES);
+  if (Number.isFinite(configured) && configured > 0) {
+    return Math.trunc(configured);
+  }
+  return MAX_OPENAI_JSON_RESPONSE_BYTES;
+}
+
+function resolveMaxOpenAiRemoteImageBytes(): number {
+  const configured = Number(process.env.OPENAI_MAX_REMOTE_IMAGE_BYTES);
+  if (Number.isFinite(configured) && configured > 0) {
+    return Math.trunc(configured);
+  }
+  return MAX_OPENAI_REMOTE_IMAGE_BYTES;
+}
+
+function readAllowedRemoteImageHosts(): string[] {
+  const raw = process.env.OPENAI_IMAGE_ALLOWED_HOSTS?.trim();
+  if (!raw) return [];
+  return raw
+    .split(",")
+    .map((item) => normalizeHostname(item.trim()))
+    .filter(Boolean);
+}
+
+function matchesAllowedRemoteImageHost(hostname: string, allowedHosts: string[]): boolean {
+  if (!allowedHosts.length) return true;
+  return allowedHosts.some((allowed) => hostname === allowed || hostname.endsWith(`.${allowed}`));
+}
+
+async function readWebResponseBytesWithLimit(
+  response: Response,
+  maxBytes: number,
+  tooLargeMessage: string,
+  extraDetails?: Record<string, unknown>
+): Promise<Buffer> {
+  const contentLength = Number(response.headers.get("content-length"));
+  if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+    await response.body?.cancel().catch(() => undefined);
+    throw new ProviderError("PROVIDER_BAD_RESPONSE", tooLargeMessage, {
+      retryable: false,
+      provider: "openai",
+      details: {
+        ...extraDetails,
+        contentLength,
+        maxBytes
+      }
+    });
+  }
+
+  if (!response.body) {
+    const buffer = Buffer.from(await response.arrayBuffer());
+    if (buffer.byteLength > maxBytes) {
+      throw new ProviderError("PROVIDER_BAD_RESPONSE", tooLargeMessage, {
+        retryable: false,
+        provider: "openai",
+        details: {
+          ...extraDetails,
+          byteLength: buffer.byteLength,
+          maxBytes
+        }
+      });
+    }
+    return buffer;
+  }
+
+  const reader = response.body.getReader();
+  const chunks: Buffer[] = [];
+  let totalBytes = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      totalBytes += value.byteLength;
+      if (totalBytes > maxBytes) {
+        await reader.cancel().catch(() => undefined);
+        throw new ProviderError("PROVIDER_BAD_RESPONSE", tooLargeMessage, {
+          retryable: false,
+          provider: "openai",
+          details: {
+            ...extraDetails,
+            byteLength: totalBytes,
+            maxBytes
+          }
+        });
+      }
+      chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks, totalBytes);
+}
+
+async function readNodeStreamBytesWithLimit(
+  stream: Readable,
+  maxBytes: number,
+  abortStream: () => void,
+  tooLargeMessage: string,
+  extraDetails?: Record<string, unknown>
+): Promise<Buffer> {
+  const chunks: Buffer[] = [];
+  let totalBytes = 0;
+  try {
+    for await (const rawChunk of stream) {
+      const chunk = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk as Uint8Array);
+      totalBytes += chunk.byteLength;
+      if (totalBytes > maxBytes) {
+        abortStream();
+        throw new ProviderError("PROVIDER_BAD_RESPONSE", tooLargeMessage, {
+          retryable: false,
+          provider: "openai",
+          details: {
+            ...extraDetails,
+            byteLength: totalBytes,
+            maxBytes
+          }
+        });
+      }
+      chunks.push(chunk);
+    }
+  } catch (error) {
+    if (error instanceof ProviderError) {
+      throw error;
+    }
+    abortStream();
+    throw error;
+  }
+  return Buffer.concat(chunks, totalBytes);
+}
+
+function wrapDecodedNodeStream(response: http.IncomingMessage): { stream: Readable; destroy: () => void } {
+  const encoding = (response.headers["content-encoding"] ?? "").toLowerCase().trim();
+  if (!encoding || encoding === "identity") {
+    return { stream: response, destroy: () => response.destroy() };
+  }
+  let decoder: Transform;
+  if (encoding === "gzip" || encoding === "x-gzip") {
+    decoder = createGunzip();
+  } else if (encoding === "deflate") {
+    decoder = createInflate();
+  } else if (encoding === "br") {
+    decoder = createBrotliDecompress();
+  } else {
+    throw new ProviderError("PROVIDER_BAD_RESPONSE", "OpenAI-compatible 图像网关返回了不受支持的响应编码。", {
+      retryable: false,
+      provider: "openai",
+      details: { contentEncoding: encoding }
+    });
+  }
+  response.pipe(decoder);
+  response.on("error", (error) => decoder.destroy(error));
+  return {
+    stream: decoder,
+    destroy: () => {
+      response.unpipe(decoder);
+      decoder.on("error", () => undefined);
+      response.on("error", () => undefined);
+      decoder.destroy();
+      response.destroy();
+    }
+  };
+}
+
+export async function assertSafeOpenAiRemoteImageUrl(
+  urlValue: string,
+  options: SafeRemoteImageValidationOptions = {},
+  payload?: OpenAiImageResponse
+): Promise<SafeRemoteImageTarget> {
+  const allowInsecureLocalhost = Boolean(options.allowInsecureLocalhost);
+  const url = normalizeFetchableOpenAiImageUrl(urlValue, allowInsecureLocalhost, options.allowedHosts, payload);
+  const hostname = normalizeHostname(url.hostname);
+  const allowLocalTarget = allowInsecureLocalhost && isLocalHostname(hostname);
+
+  const ipVersion = isIP(hostname);
+  if (ipVersion) {
+    if (!allowLocalTarget && !isPublicAddress(hostname)) {
+      throw new ProviderError("PROVIDER_BAD_RESPONSE", "OpenAI-compatible 图像网关返回了私网或保留图片地址。", {
+        retryable: false,
+        provider: "openai",
+        details: {
+          url: redactImageUrl(url),
+          ...(payload ? { responseShape: summarizeOpenAiImageResponse(payload) } : {})
+        }
+      });
+    }
+    return { url, address: hostname, family: ipVersion as 4 | 6 };
+  }
+
+  let resolved: Array<{ address: string; family: number }>;
+  try {
+    const resolveDns = options.lookup ?? ((host: string) => dnsLookup(host, { all: true, verbatim: true }));
+    resolved = await resolveDns(hostname);
+  } catch (error) {
+    throw new ProviderError("PROVIDER_FAILED", "OpenAI-compatible 图像网关图片域名解析失败。", {
+      retryable: true,
+      provider: "openai",
+      details: {
+        url: redactImageUrl(url),
+        error: error instanceof Error ? error.message : String(error)
+      }
+    });
+  }
+
+  if (
+    !resolved.length ||
+    resolved.some(({ address }) => {
+      const normalizedAddress = normalizeHostname(address);
+      if (allowLocalTarget && isLocalHostname(normalizedAddress)) {
+        return false;
+      }
+      return !isPublicAddress(normalizedAddress);
+    })
+  ) {
+    throw new ProviderError("PROVIDER_BAD_RESPONSE", "OpenAI-compatible 图像网关图片域名解析到了非公网地址。", {
+      retryable: false,
+      provider: "openai",
+      details: {
+        url: redactImageUrl(url),
+        ...(payload ? { responseShape: summarizeOpenAiImageResponse(payload) } : {})
+      }
+    });
+  }
+
+  const primary = resolved[0]!;
+  const address = normalizeHostname(primary.address);
+  const family: 4 | 6 = primary.family === 6 || isIP(address) === 6 ? 6 : 4;
+  return { url, address, family };
+}
+
+async function openPinnedRemoteImageResponse(
+  target: SafeRemoteImageTarget,
+  timeoutMs: number
+): Promise<{ request: http.ClientRequest; response: http.IncomingMessage }> {
+  const { url, address, family } = target;
+  const hostname = normalizeHostname(url.hostname);
+  const transport = url.protocol === "https:" ? https : http;
+  const signal = AbortSignal.timeout(timeoutMs);
+
+  return new Promise((resolve, reject) => {
+    const requestOptions: https.RequestOptions = {
+      protocol: url.protocol,
+      hostname,
+      port: url.port ? Number(url.port) : undefined,
+      path: `${url.pathname}${url.search}`,
+      method: "GET",
+      signal,
+      headers: {
+        Host: url.host,
+        "Accept-Encoding": "identity"
+      },
+      // 绑定本次校验通过的解析 IP，避免建连阶段再次 DNS 解析触发 DNS Rebinding。
+      lookup: (_host, lookupOptions, callback) => {
+        if (typeof lookupOptions === "object" && lookupOptions !== null && lookupOptions.all) {
+          callback(null, [{ address, family }]);
+          return;
+        }
+        callback(null, address, family);
+      },
+      ...(url.protocol === "https:" && !isIP(hostname) ? { servername: hostname } : {})
+    };
+
+    const req = transport.request(requestOptions, (res) => {
+      req.off("error", reject);
+      req.on("error", (error) => {
+        if (!res.destroyed) {
+          res.destroy(error);
+        }
+      });
+      resolve({ request: req, response: res });
+    });
+    req.once("error", reject);
+    req.end();
+  });
+}
+
 async function fetchOpenAiRemoteImage(
   urlValue: string,
   options: OpenAiRemoteImageFetchOptions,
@@ -1482,13 +1793,20 @@ async function fetchOpenAiRemoteImage(
   bytes: string;
   mimeType: ProviderImage["mimeType"];
 }> {
-  const url = normalizeFetchableOpenAiImageUrl(urlValue, options.allowInsecureLocalhost, payload);
-  let response: Response;
+  const target = await assertSafeOpenAiRemoteImageUrl(
+    urlValue,
+    { allowInsecureLocalhost: options.allowInsecureLocalhost },
+    payload
+  );
+  const { url } = target;
+  const maxBytes = resolveMaxOpenAiRemoteImageBytes();
+
+  let clientRequest: http.ClientRequest;
+  let response: http.IncomingMessage;
   try {
-    response = await fetch(url, {
-      signal: AbortSignal.timeout(options.timeoutMs),
-      redirect: "manual"
-    });
+    const opened = await openPinnedRemoteImageResponse(target, options.timeoutMs);
+    clientRequest = opened.request;
+    response = opened.response;
   } catch (error) {
     throw new ProviderError("PROVIDER_FAILED", "OpenAI-compatible 图像网关返回了 URL 图片，但后端下载图片失败。", {
       retryable: true,
@@ -1500,37 +1818,50 @@ async function fetchOpenAiRemoteImage(
     });
   }
 
-  if (!response.ok) {
+  const statusCode = response.statusCode ?? 0;
+  if (statusCode < 200 || statusCode >= 300) {
+    response.destroy();
+    clientRequest.destroy();
     throw new ProviderError(
       "PROVIDER_BAD_RESPONSE",
       "OpenAI-compatible 图像网关返回了 URL 图片，但图片地址不可读取。",
       {
         retryable: false,
         provider: "openai",
-        statusCode: response.status,
+        statusCode,
         details: {
           url: redactImageUrl(url),
-          statusText: response.statusText
+          statusText: response.statusMessage ?? ""
         }
       }
     );
   }
 
-  const contentLength = Number(response.headers.get("content-length"));
-  if (Number.isFinite(contentLength) && contentLength > MAX_OPENAI_REMOTE_IMAGE_BYTES) {
+  const contentLengthHeader = Array.isArray(response.headers["content-length"])
+    ? response.headers["content-length"][0]
+    : response.headers["content-length"];
+  const contentLength = Number(contentLengthHeader);
+  if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+    response.destroy();
+    clientRequest.destroy();
     throw new ProviderError("PROVIDER_BAD_RESPONSE", "OpenAI-compatible 图像网关返回的 URL 图片过大。", {
       retryable: false,
       provider: "openai",
       details: {
         url: redactImageUrl(url),
         contentLength,
-        maxBytes: MAX_OPENAI_REMOTE_IMAGE_BYTES
+        maxBytes
       }
     });
   }
 
-  const mimeType = normalizeGeneratedImageMimeType(response.headers.get("content-type") ?? undefined);
+  const contentTypeHeader = Array.isArray(response.headers["content-type"])
+    ? response.headers["content-type"][0]
+    : response.headers["content-type"];
+  const mimeType = normalizeGeneratedImageMimeType(contentTypeHeader);
   if (!mimeType) {
+    response.destroy();
+    clientRequest.destroy();
     throw new ProviderError(
       "PROVIDER_BAD_RESPONSE",
       "OpenAI-compatible 图像网关返回的 URL 图片不是受支持的图片类型。",
@@ -1539,30 +1870,53 @@ async function fetchOpenAiRemoteImage(
         provider: "openai",
         details: {
           url: redactImageUrl(url),
-          contentType: response.headers.get("content-type")
+          contentType: contentTypeHeader ?? null
         }
       }
     );
   }
 
-  const bytes = Buffer.from(await response.arrayBuffer());
+  let decoded: { stream: Readable; destroy: () => void };
+  try {
+    decoded = wrapDecodedNodeStream(response);
+  } catch (error) {
+    response.destroy();
+    clientRequest.destroy();
+    throw error;
+  }
+
+  let bytes: Buffer;
+  try {
+    bytes = await readNodeStreamBytesWithLimit(
+      decoded.stream,
+      maxBytes,
+      () => {
+        decoded.destroy();
+        clientRequest.destroy();
+      },
+      "OpenAI-compatible 图像网关返回的 URL 图片过大。",
+      { url: redactImageUrl(url) }
+    );
+  } catch (error) {
+    if (error instanceof ProviderError) {
+      throw error;
+    }
+    throw new ProviderError("PROVIDER_FAILED", "OpenAI-compatible 图像网关返回了 URL 图片，但后端下载图片失败。", {
+      retryable: true,
+      provider: "openai",
+      details: {
+        url: redactImageUrl(url),
+        error: error instanceof Error ? error.message : String(error)
+      }
+    });
+  }
+
   if (!bytes.length) {
     throw new ProviderError("PROVIDER_EMPTY_RESULT", "OpenAI-compatible 图像网关返回的 URL 图片为空。", {
       retryable: false,
       provider: "openai",
       details: {
         url: redactImageUrl(url)
-      }
-    });
-  }
-  if (bytes.byteLength > MAX_OPENAI_REMOTE_IMAGE_BYTES) {
-    throw new ProviderError("PROVIDER_BAD_RESPONSE", "OpenAI-compatible 图像网关返回的 URL 图片过大。", {
-      retryable: false,
-      provider: "openai",
-      details: {
-        url: redactImageUrl(url),
-        byteLength: bytes.byteLength,
-        maxBytes: MAX_OPENAI_REMOTE_IMAGE_BYTES
       }
     });
   }
@@ -1576,7 +1930,8 @@ async function fetchOpenAiRemoteImage(
 function normalizeFetchableOpenAiImageUrl(
   urlValue: string,
   allowInsecureLocalhost: boolean,
-  payload: OpenAiImageResponse
+  allowedHosts?: string[],
+  payload?: OpenAiImageResponse
 ): URL {
   let url: URL;
   try {
@@ -1585,23 +1940,7 @@ function normalizeFetchableOpenAiImageUrl(
     throw new ProviderError("PROVIDER_BAD_RESPONSE", "OpenAI-compatible 图像网关返回了无效图片 URL。", {
       retryable: false,
       provider: "openai",
-      details: {
-        responseShape: summarizeOpenAiImageResponse(payload)
-      }
-    });
-  }
-
-  const isLocalTarget = isLocalHostname(url.hostname);
-  const isAllowedHttps = url.protocol === "https:" && (!isLocalTarget || allowInsecureLocalhost);
-  const isAllowedLocalHttp = allowInsecureLocalhost && url.protocol === "http:" && isLocalHostname(url.hostname);
-  if (!isAllowedHttps && !isAllowedLocalHttp) {
-    throw new ProviderError("PROVIDER_BAD_RESPONSE", "OpenAI-compatible 图像网关返回了不可下载的图片 URL。", {
-      retryable: false,
-      provider: "openai",
-      details: {
-        url: redactImageUrl(url),
-        responseShape: summarizeOpenAiImageResponse(payload)
-      }
+      details: payload ? { responseShape: summarizeOpenAiImageResponse(payload) } : undefined
     });
   }
 
@@ -1611,7 +1950,55 @@ function normalizeFetchableOpenAiImageUrl(
       provider: "openai",
       details: {
         url: redactImageUrl(url),
-        responseShape: summarizeOpenAiImageResponse(payload)
+        ...(payload ? { responseShape: summarizeOpenAiImageResponse(payload) } : {})
+      }
+    });
+  }
+
+  const hostname = normalizeHostname(url.hostname);
+  const isLocalTarget = isLocalHostname(hostname);
+  const allowLocalTarget = allowInsecureLocalhost && isLocalTarget;
+
+  if (!allowLocalTarget) {
+    if (isLocalTarget || /\.(?:localhost|local|internal|test)$/i.test(hostname)) {
+      throw new ProviderError("PROVIDER_BAD_RESPONSE", "OpenAI-compatible 图像网关返回了不可下载的本地图片 URL。", {
+        retryable: false,
+        provider: "openai",
+        details: {
+          url: redactImageUrl(url),
+          ...(payload ? { responseShape: summarizeOpenAiImageResponse(payload) } : {})
+        }
+      });
+    }
+    const isAllowedPort = url.port === "" || url.port === "443";
+    if (url.protocol !== "https:" || !isAllowedPort) {
+      throw new ProviderError("PROVIDER_BAD_RESPONSE", "OpenAI-compatible 图像网关返回了不可下载的图片 URL。", {
+        retryable: false,
+        provider: "openai",
+        details: {
+          url: redactImageUrl(url),
+          ...(payload ? { responseShape: summarizeOpenAiImageResponse(payload) } : {})
+        }
+      });
+    }
+    const effectiveAllowedHosts = allowedHosts ?? readAllowedRemoteImageHosts();
+    if (!matchesAllowedRemoteImageHost(hostname, effectiveAllowedHosts)) {
+      throw new ProviderError("PROVIDER_BAD_RESPONSE", "OpenAI-compatible 图像网关返回了未授权域名的图片 URL。", {
+        retryable: false,
+        provider: "openai",
+        details: {
+          url: redactImageUrl(url),
+          ...(payload ? { responseShape: summarizeOpenAiImageResponse(payload) } : {})
+        }
+      });
+    }
+  } else if (url.protocol !== "http:" && url.protocol !== "https:") {
+    throw new ProviderError("PROVIDER_BAD_RESPONSE", "OpenAI-compatible 图像网关返回了不可下载的图片 URL。", {
+      retryable: false,
+      provider: "openai",
+      details: {
+        url: redactImageUrl(url),
+        ...(payload ? { responseShape: summarizeOpenAiImageResponse(payload) } : {})
       }
     });
   }
@@ -1644,7 +2031,8 @@ function isLocalHttpUrl(value: string): boolean {
 }
 
 function isLocalHostname(hostname: string): boolean {
-  return hostname === "localhost" || hostname === "127.0.0.1" || hostname === "::1";
+  const normalized = normalizeHostname(hostname);
+  return normalized === "localhost" || normalized === "127.0.0.1" || normalized === "::1";
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

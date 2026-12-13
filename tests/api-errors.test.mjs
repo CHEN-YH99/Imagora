@@ -1,6 +1,42 @@
 import { execFileSync } from "node:child_process";
 import test from "node:test";
 
+test("captcha client requires an explicit valid mode and never downgrades failed configuration", () => {
+  const script = String.raw`
+    import assert from "node:assert/strict";
+    import { getCaptchaConfig, login } from "./apps/web/lib/api/auth.ts";
+    import { formatApiErrorMessage } from "./apps/web/lib/api/errors.ts";
+    for (const data of [null, {}, { mode: "unknown", turnstile: { enabled: false } },
+      { mode: "turnstile", turnstile: { enabled: false, siteKey: "public-key" } },
+      { mode: "turnstile", turnstile: { enabled: true, siteKey: " " } },
+      { mode: "builtin", turnstile: { enabled: true, siteKey: "public-key" } }]) {
+      globalThis.fetch = async () => new Response(JSON.stringify({ data }), { status: 200 });
+      await assert.rejects(getCaptchaConfig());
+    }
+    for (const data of [{ mode: "builtin", turnstile: { enabled: false, siteKey: "" } },
+      { mode: "turnstile", turnstile: { enabled: true, siteKey: "public-key" } }]) {
+      globalThis.fetch = async () => new Response(JSON.stringify({ data }), { status: 200 });
+      assert.deepEqual(await getCaptchaConfig(), data);
+    }
+    globalThis.fetch = async () => { throw new Error("network unavailable"); };
+    await assert.rejects(getCaptchaConfig());
+    assert.equal(formatApiErrorMessage("CAPTCHA_UNAVAILABLE", "private service response", 503), "人机验证服务暂时不可用，请稍后重试。");
+    let loginBody;
+    globalThis.fetch = async (_url, options) => {
+      loginBody = JSON.parse(options.body);
+      return new Response(JSON.stringify({ data: { user: { id: "retry-user" } } }));
+    };
+    await login("retry@example.test", "SecurePass123", { turnstileToken: "" });
+    assert.equal(Object.hasOwn(loginBody, "turnstileToken"), false);
+    await login("retry@example.test", "SecurePass123", { turnstileToken: "fresh-token" });
+    assert.equal(loginBody.turnstileToken, "fresh-token");
+  `;
+  execFileSync(process.execPath, ["--import", "tsx", "--input-type=module", "--eval", script], {
+    cwd: process.cwd(),
+    stdio: "pipe"
+  });
+});
+
 test("API client preserves validation details and explains prompt length failures", () => {
   const script = String.raw`
     import assert from "node:assert/strict";

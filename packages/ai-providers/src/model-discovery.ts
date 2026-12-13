@@ -41,9 +41,48 @@ function fingerprint(channel: ImageChannelConfig): string {
   return createHash("sha256").update(JSON.stringify(identity)).digest("hex");
 }
 
+const MAX_MODEL_DIRECTORY_BYTES = 2_000_000;
+const MAX_MODEL_DIRECTORY_ERROR_BYTES = 64 * 1024;
+
+async function readResponseTextWithLimit(response: Response, maxBytes: number): Promise<string> {
+  const contentLength = Number(response.headers?.get?.("content-length"));
+  if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+    await response.body?.cancel().catch(() => undefined);
+    throw new ModelDirectoryError("模型目录超过大小限制");
+  }
+  if (!response.body) {
+    const text = await response.text();
+    if (Buffer.byteLength(text, "utf8") > maxBytes) {
+      throw new ModelDirectoryError("模型目录超过大小限制");
+    }
+    return text;
+  }
+  const reader = response.body.getReader();
+  const chunks: Buffer[] = [];
+  let totalBytes = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      totalBytes += value.byteLength;
+      if (totalBytes > maxBytes) {
+        await reader.cancel().catch(() => undefined);
+        throw new ModelDirectoryError("模型目录超过大小限制");
+      }
+      chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks, totalBytes).toString("utf8");
+}
+
 async function modelDirectoryHttpError(response: Response): Promise<ModelDirectoryError> {
   // 只识别已确认的错误码；上游 message、正文及任何凭据都不能进入公开错误。
-  const payload: unknown = await response.json().catch(() => undefined);
+  const payload: unknown = await readResponseTextWithLimit(response, MAX_MODEL_DIRECTORY_ERROR_BYTES)
+    .then((text) => (text ? (JSON.parse(text) as unknown) : undefined))
+    .catch(() => undefined);
   const error = payload && typeof payload === "object" && "error" in payload ? payload.error : undefined;
   if (error && typeof error === "object" && "code" in error && error.code === "key_expired") {
     return new ModelDirectoryError("模型目录鉴权失败：API Key 已过期，请在服务商后台更换有效 Key。");
@@ -238,7 +277,7 @@ export class ImageModelDiscovery {
         }
       );
       if (!response.ok) throw await modelDirectoryHttpError(response);
-      text = await response.text();
+      text = await readResponseTextWithLimit(response, MAX_MODEL_DIRECTORY_BYTES);
     } catch (error) {
       const failure =
         error instanceof ModelDirectoryError
@@ -563,7 +602,7 @@ export class ImageModelDiscovery {
               if (!pending) return;
               const response = await pending;
               if (!response.ok) throw await modelDirectoryHttpError(response);
-              text = await response.text();
+              text = await readResponseTextWithLimit(response, MAX_MODEL_DIRECTORY_BYTES);
             } catch (error) {
               if (error instanceof ModelDirectoryError) throw error;
               throw new ModelDirectoryError(

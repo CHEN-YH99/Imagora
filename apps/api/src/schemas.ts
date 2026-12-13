@@ -44,7 +44,7 @@ export const registerSchema = z
   .object({
     email: emailSchema,
     password: newPasswordSchema,
-    turnstileToken: z.string().min(1).max(4096).optional()
+    turnstileToken: z.string().min(1).max(2048).optional()
   })
   .strict()
   .superRefine((input, context) => {

@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import test from "node:test";
+import { gzipSync } from "node:zlib";
 import {
   DEFAULT_CHANNEL_COOLDOWN_MS,
   DEFAULT_CHANNEL_FAILURE_THRESHOLD,
   OpenAiImageGenerationProvider,
+  assertSafeOpenAiRemoteImageUrl,
   createChannelHealthStore,
   createResilientChannelHealthStore,
   getImageModelConfig,
@@ -806,6 +808,197 @@ test("generic Images gateway requests URLs and delivers four images concurrently
     await gateway.close();
     assetServer.closeAllConnections();
     await new Promise((resolve) => assetServer.close(resolve));
+  }
+});
+
+test("assertSafeOpenAiRemoteImageUrl blocks private IPs, loopback variants, IPv6 mapped addresses, non-443 ports, and private DNS", async () => {
+  const blockedUrls = [
+    "https://localhost/image.png",
+    "https://127.0.0.1/image.png",
+    "https://127.0.0.2/image.png",
+    "https://[::1]/image.png",
+    "https://[::ffff:127.0.0.1]/image.png",
+    "https://[::ffff:7f00:1]/image.png",
+    "https://[::ffff:169.254.169.254]/latest/meta-data",
+    "https://10.0.0.1/image.png",
+    "https://172.16.5.4/image.png",
+    "https://192.168.1.10/image.png",
+    "https://169.254.169.254/latest/meta-data",
+    "https://100.64.0.1/image.png",
+    "https://0.0.0.0/image.png",
+    "https://[fc00::1]/image.png",
+    "https://[fe80::1]/image.png",
+    "https://metadata.internal/image.png",
+    "https://93.184.216.34:8443/image.png",
+    "http://93.184.216.34/image.png",
+    "https://user:pass@93.184.216.34/image.png"
+  ];
+
+  for (const blocked of blockedUrls) {
+    await assert.rejects(
+      () => assertSafeOpenAiRemoteImageUrl(blocked),
+      (error) => error?.code === "PROVIDER_BAD_RESPONSE",
+      `should block ${blocked}`
+    );
+  }
+
+  // DNS 解析返回私网地址或混合公私网地址必须拒绝
+  await assert.rejects(
+    () =>
+      assertSafeOpenAiRemoteImageUrl("https://evil.example.com/a.png", {
+        lookup: async () => [{ address: "127.0.0.2", family: 4 }]
+      }),
+    (error) => error?.code === "PROVIDER_BAD_RESPONSE"
+  );
+  await assert.rejects(
+    () =>
+      assertSafeOpenAiRemoteImageUrl("https://dual.example.com/a.png", {
+        lookup: async () => [
+          { address: "93.184.216.34", family: 4 },
+          { address: "10.0.0.8", family: 4 }
+        ]
+      }),
+    (error) => error?.code === "PROVIDER_BAD_RESPONSE"
+  );
+
+  // 白名单校验：非白名单拒绝，白名单精确/子域放行并返回固定解析 IP
+  await assert.rejects(
+    () =>
+      assertSafeOpenAiRemoteImageUrl("https://other.example.org/a.png", {
+        allowedHosts: ["cdn.example.com"],
+        lookup: async () => [{ address: "93.184.216.34", family: 4 }]
+      }),
+    (error) => error?.code === "PROVIDER_BAD_RESPONSE"
+  );
+  const allowed = await assertSafeOpenAiRemoteImageUrl("https://img.cdn.example.com/a.png", {
+    allowedHosts: ["cdn.example.com"],
+    lookup: async () => [{ address: "93.184.216.34", family: 4 }]
+  });
+  assert.equal(allowed.address, "93.184.216.34");
+  assert.equal(allowed.family, 4);
+});
+
+test("remote image download aborts oversized chunked and gzip streams immediately", { timeout: 10_000 }, async () => {
+  const savedEnv = snapshotEnv(["OPENAI_MAX_REMOTE_IMAGE_BYTES"]);
+  process.env.OPENAI_MAX_REMOTE_IMAGE_BYTES = "4096";
+
+  let chunkedBytesSent = 0;
+  let chunkedAbortedEarly = false;
+  const gzipBomb = gzipSync(Buffer.alloc(32 * 1024, 0x41));
+  assert.ok(gzipBomb.byteLength < 1024, "compressed payload should look smaller than byte limit");
+
+  const assetServer = createServer((request, response) => {
+    if (request.url === "/chunked-huge.png") {
+      response.writeHead(200, { "content-type": "image/png" });
+      let chunks = 0;
+      const timer = setInterval(() => {
+        if (response.destroyed || chunks >= 128) {
+          clearInterval(timer);
+          if (chunks < 128) chunkedAbortedEarly = true;
+          return;
+        }
+        const buf = Buffer.alloc(1024, 0x61);
+        chunkedBytesSent += buf.byteLength;
+        chunks += 1;
+        response.write(buf);
+      }, 5);
+      response.on("close", () => {
+        clearInterval(timer);
+        if (chunks < 128) chunkedAbortedEarly = true;
+      });
+      return;
+    }
+    if (request.url === "/gzip-bomb.png") {
+      response.writeHead(200, { "content-type": "image/png", "content-encoding": "gzip" });
+      response.end(gzipBomb);
+      return;
+    }
+    response.writeHead(404);
+    response.end();
+  });
+  await new Promise((resolve) => assetServer.listen(0, "127.0.0.1", resolve));
+  const assetPort = assetServer.address().port;
+
+  let currentImagePath = "/chunked-huge.png";
+  const gateway = await startImageGateway(() => ({
+    status: 200,
+    body: { data: [{ url: `http://127.0.0.1:${assetPort}${currentImagePath}` }] }
+  }));
+
+  const channel = {
+    name: "limit-test",
+    baseUrl: gateway.baseUrl,
+    apiKey: "synthetic-limit-key",
+    enabled: true,
+    priority: 0,
+    protocol: { version: 1, responseFormat: "url" }
+  };
+  const provider = new OpenAiImageGenerationProvider({
+    channels: [channel],
+    healthStore: createChannelHealthStore({ provider: "memory" })
+  });
+
+  try {
+    await assert.rejects(
+      () => provider.generateImage({ ...baseInput, model: "openai:gpt-image-2" }),
+      (error) => error?.code === "PROVIDER_BAD_RESPONSE"
+    );
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    assert.ok(chunkedAbortedEarly, "oversized chunked download should abort before reading entire stream");
+    assert.ok(chunkedBytesSent < 64 * 1024, `expected early abort, sent ${chunkedBytesSent} bytes`);
+
+    currentImagePath = "/gzip-bomb.png";
+    await assert.rejects(
+      () => provider.generateImage({ ...baseInput, model: "openai:gpt-image-2" }),
+      (error) => error?.code === "PROVIDER_BAD_RESPONSE"
+    );
+  } finally {
+    restoreEnv(savedEnv);
+    await provider.close();
+    await gateway.close();
+    assetServer.closeAllConnections();
+    await new Promise((resolve) => assetServer.close(resolve));
+  }
+});
+
+test("OpenAI JSON response aborts oversized chunked stream immediately", { timeout: 10_000 }, async () => {
+  const savedEnv = snapshotEnv(["OPENAI_MAX_JSON_RESPONSE_BYTES"]);
+  process.env.OPENAI_MAX_JSON_RESPONSE_BYTES = "2048";
+
+  const oversizedServer = createServer((_request, response) => {
+    response.writeHead(200, { "content-type": "application/json" });
+    response.write('{"data":[{"b64_json":"');
+    for (let i = 0; i < 8; i += 1) {
+      response.write("A".repeat(1024));
+    }
+    response.end('"}]}');
+  });
+  await new Promise((resolve) => oversizedServer.listen(0, "127.0.0.1", resolve));
+  const port = oversizedServer.address().port;
+
+  const provider = new OpenAiImageGenerationProvider({
+    channels: [
+      {
+        name: "json-limit-test",
+        baseUrl: `http://127.0.0.1:${port}/v1`,
+        apiKey: "synthetic-json-limit-key",
+        enabled: true,
+        priority: 0
+      }
+    ],
+    healthStore: createChannelHealthStore({ provider: "memory" })
+  });
+
+  try {
+    await assert.rejects(
+      () => provider.generateImage({ ...baseInput, model: "openai:gpt-image-2" }),
+      (error) => error?.code === "PROVIDER_BAD_RESPONSE"
+    );
+  } finally {
+    restoreEnv(savedEnv);
+    await provider.close();
+    oversizedServer.closeAllConnections();
+    await new Promise((resolve) => oversizedServer.close(resolve));
   }
 });
 

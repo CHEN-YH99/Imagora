@@ -180,7 +180,14 @@ docker compose -f infra/docker-compose.yml up -d
 | `DATA_STORE` | 数据存储方式（非 `prisma` 即走 JSON 文件） | `prisma`（开发环境连不上会自动回退 JSON） |
 | `QUEUE_PROVIDER` | 队列 Provider（`inline` / `bullmq`） | `inline` |
 | `SAFETY_PROVIDER` | 安全审核 Provider（`local` / `http`） | `local` |
-| `CAPTCHA_PROVIDER` | 验证码 Provider（`builtin` / `turnstile`） | `builtin` |
+| `CAPTCHA_PROVIDER` | 验证码 Provider；生产环境必须使用 `turnstile` | 本地/测试为 `builtin` |
+| `TURNSTILE_SITE_KEY` | Cloudflare Turnstile 公开 Site Key；生产必填，拒绝测试密钥和占位值 | - |
+| `TURNSTILE_SECRET_KEY` | Turnstile 服务端 Secret Key；生产必填，仅传给 API 容器 | - |
+| `TURNSTILE_TIMEOUT_MS` | Turnstile 校验超时，必须为正整数（毫秒） | `10000` |
+
+生产部署前，在 Cloudflare Turnstile 中添加与 `WEB_ORIGIN` 主机名一致的域名，并在部署环境配置真实的 Site Key 和 Secret Key。生产 Compose 固定使用 `turnstile`，缺少密钥时拒绝启动；API 校验返回的 `hostname` 和 `action=auth`，并通过 Redis 一次性消费 token 摘要。官方测试密钥仅可用于非生产环境。
+
+前端通过 `/api/auth/captcha-config` 获取公开 Site Key，配置加载失败时禁止登录和注册，可点击重新加载；不会退回内置 SVG 验证码。升级后旧登录重试 Cookie 需要重新完成人机验证，通过后仍可在有限次数内重试密码。
 
 兼容说明：旧字段 `AI_PROVIDER`、`OPENAI_IMAGE_MODEL` 仍可识别，但新配置统一建议使用 `IMAGE_PROVIDER_DEFAULT`、`IMAGE_MODEL_DEFAULT`。存在启用的后台持久线路、有效环境通道池或 `OPENAI_API_KEY` 时，系统默认使用 `openai` 兼容接口适配器；否则默认走 `mock`。
 
