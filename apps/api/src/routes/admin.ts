@@ -11,7 +11,11 @@ import {
 } from "../image-model-discovery.js";
 import {
   parseImageChannelProtocol,
+  generationFailure,
+  publicGenerationTask,
   type ImageChannelProtocol,
+  type GenerationTask,
+  type OperationalIncident,
   type Plan,
   type SafetyAppeal,
   type SafetyRule
@@ -106,6 +110,17 @@ const persistentImageChannelPatchSchema = z
   .refine((value) => Object.keys(value).length > 0, "至少修改一项线路配置。");
 
 const persistentImageChannelParamSchema = z.object({ channelName: persistentImageChannelNameSchema }).strict();
+
+function safeAdminGenerationTask(task: GenerationTask): GenerationTask {
+  const { failureCode, failureMessage } = publicGenerationTask(task);
+  return { ...task, failureCode, failureMessage };
+}
+
+function safeAdminGenerationIncident(incident: OperationalIncident): OperationalIncident {
+  if (incident.area !== "generation") return incident;
+  const { code, message } = generationFailure(incident.errorCode);
+  return { ...incident, errorCode: code, message };
+}
 
 export function registerAdminRoutes(app: ApiRouteApp, context: ApiRouteContext): void {
   const {
@@ -695,7 +710,7 @@ export function registerAdminRoutes(app: ApiRouteApp, context: ApiRouteContext):
         domain,
         maintenance,
         alerts,
-        recentIncidents: data.operationalIncidents.sort(descUpdated).slice(0, 12),
+        recentIncidents: data.operationalIncidents.sort(descUpdated).slice(0, 12).map(safeAdminGenerationIncident),
         alertNotifications: data.alertNotifications.sort(descCreated).slice(0, 12)
       });
     });
@@ -787,7 +802,7 @@ export function registerAdminRoutes(app: ApiRouteApp, context: ApiRouteContext):
         totalImages: images
       },
       recentOrders: orders,
-      recentTasks: tasks
+      recentTasks: tasks.map(safeAdminGenerationTask)
     });
   });
 
@@ -878,7 +893,7 @@ export function registerAdminRoutes(app: ApiRouteApp, context: ApiRouteContext):
       .filter((task) => matchesCreatedRange(task.createdAt, query))
       .sort(descCreated)
       .slice(0, query.limit);
-    return envelope(request, { tasks });
+    return envelope(request, { tasks: tasks.map(safeAdminGenerationTask) });
   });
 
   app.get("/api/admin/generation/tasks/:taskId", async (request) => {
@@ -891,7 +906,7 @@ export function registerAdminRoutes(app: ApiRouteApp, context: ApiRouteContext):
       .filter((image) => image.taskId === task.id)
       .sort(descCreated)
       .map(withSignedImageThumbnail);
-    return envelope(request, { task, user: withoutPassword(user), images });
+    return envelope(request, { task: safeAdminGenerationTask(task), user: withoutPassword(user), images });
   });
 
   app.get("/api/admin/images", async (request) => {
@@ -914,7 +929,11 @@ export function registerAdminRoutes(app: ApiRouteApp, context: ApiRouteContext):
     const image = mustFindImage(data, imageId);
     const user = mustFindUser(data, image.userId);
     const task = mustFindTask(data, image.taskId);
-    return envelope(request, { image: withSignedImageThumbnail(image), user: withoutPassword(user), task });
+    return envelope(request, {
+      image: withSignedImageThumbnail(image),
+      user: withoutPassword(user),
+      task: safeAdminGenerationTask(task)
+    });
   });
 
   app.patch("/api/admin/images/:imageId/visibility", async (request) => {

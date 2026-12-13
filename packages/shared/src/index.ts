@@ -548,8 +548,52 @@ function generationChannelFromTask(task: GenerationTask): string | undefined {
   return task.modelSnapshot?.model.primaryChannel ?? task.modelSnapshot?.channels[0]?.name ?? task.channel;
 }
 
+const generationFailureMessages = {
+  PROVIDER_AUTH_FAILED: "图像供应商鉴权失败，请联系管理员检查所用线路的 API Key 与接口地址配置。",
+  PROVIDER_TIMEOUT: "图像供应商响应超时，请稍后重试。",
+  PROVIDER_RATE_LIMITED: "图像供应商请求过于频繁，请稍后重试。",
+  PROVIDER_CONTENT_BLOCKED: "提示词触发供应商内容限制，未生成图片。",
+  PROVIDER_EMPTY_RESULT: "图像供应商未返回可用图片，请稍后重试。",
+  PROVIDER_BAD_RESPONSE: "图像供应商返回异常，请稍后重试或联系管理员。",
+  PROVIDER_FAILED: "图片生成失败，请稍后重试。",
+  NO_IMAGES_DELIVERED: "模型服务未返回可用图片，本次扣除的积分已自动返还。",
+  PARTIAL_IMAGE_FAILURE: "部分图片生成失败，未交付部分的积分已自动返还。",
+  QUEUE_TIMEOUT: "生成任务排队超时，已自动返还本次扣除的积分。",
+  WORKER_TIMEOUT: "生成处理超时，已自动返还本次扣除的积分。",
+  LOCAL_RULE_HIT: "图片内容触发安全限制，未交付图片。",
+  LOCAL_REVIEW_HIT: "图片内容需要人工复核，未交付图片。",
+  UNSUPPORTED_MIME: "仅允许图片内容。",
+  INVALID_IMAGE_BYTES: "图片内容无法识别，请重新上传有效图片。",
+  HTTP_PROVIDER_UNAVAILABLE: "第三方内容安全服务暂不可用，已转人工复核。",
+  HTTP_PROVIDER_INVALID_RESPONSE: "第三方内容安全返回格式异常，已转人工复核。",
+  HTTP_PROVIDER_FLAGGED: "图片内容未通过安全检查，未交付图片。"
+} as const;
+
+/** 上游错误码和原文均不可信；公开响应、任务落库和运维记录共用受控文案。 */
+export function generationFailure(code: string | null | undefined): { code: string; message: string } {
+  const safeCode =
+    code && Object.hasOwn(generationFailureMessages, code)
+      ? (code as keyof typeof generationFailureMessages)
+      : "PROVIDER_FAILED";
+  return { code: safeCode, message: generationFailureMessages[safeCode] };
+}
+
 export function publicGenerationTask(task: GenerationTask): PublicGenerationTask {
   const channel = generationChannelFromTask(task);
+  const failure =
+    task.failureCode || task.failureMessage || task.status === "FAILED" || task.status === "BLOCKED"
+      ? generationFailure(task.failureCode)
+      : null;
+  const savedImages = task.progress?.savedImages;
+  const partialMessage =
+    failure?.code === "PARTIAL_IMAGE_FAILURE" &&
+    typeof savedImages === "number" &&
+    Number.isInteger(savedImages) &&
+    savedImages > 0 &&
+    Number.isInteger(task.quantity) &&
+    savedImages < task.quantity
+      ? `已交付 ${savedImages} / ${task.quantity} 张图片，未交付部分的积分已自动返还。`
+      : null;
   return {
     id: task.id,
     userId: task.userId,
@@ -573,8 +617,8 @@ export function publicGenerationTask(task: GenerationTask): PublicGenerationTask
     status: task.status,
     progress: task.progress,
     creditCost: task.creditCost,
-    failureCode: task.failureCode,
-    failureMessage: task.failureMessage,
+    failureCode: failure?.code ?? null,
+    failureMessage: partialMessage ?? failure?.message ?? null,
     startedAt: task.startedAt,
     completedAt: task.completedAt,
     createdAt: task.createdAt,

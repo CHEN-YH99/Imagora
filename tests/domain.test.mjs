@@ -25,7 +25,14 @@ import {
   resolveDefaultImageProvider,
   resolveProviderModel
 } from "../packages/ai-providers/dist/index.js";
-import { createInitialData, JsonStore, verifyPassword } from "../packages/database/dist/index.js";
+import {
+  createInitialData,
+  createSeedData,
+  createStore,
+  JsonStore,
+  PrismaStore,
+  verifyPassword
+} from "../packages/database/dist/index.js";
 import { SmtpMailer, createMailer } from "../packages/mailer/dist/index.js";
 import { StripePaymentProvider, createPaymentProvider } from "../packages/payments/dist/index.js";
 import { HttpSafetyProvider, createSafetyProvider } from "../packages/safety/dist/index.js";
@@ -481,6 +488,102 @@ test("openai response body errors retain format and HTTP error mappings", async 
   }
 });
 
+test("provider errors retain only safe diagnostics and discard raw exceptions", () => {
+  const secret = "gateway-key-without-prefix";
+  const details = {
+    acceptedTask: true,
+    name: "AbortError",
+    message: secret,
+    headers: { Authorization: `Bearer ${secret}` },
+    cause: new Error(secret)
+  };
+  const error = new ProviderError("PROVIDER_TIMEOUT", `Upstream exposed ${secret}`, {
+    retryable: false,
+    provider: "openai",
+    statusCode: 503,
+    details,
+    apiKey: secret
+  });
+  assert.equal(error.code, "PROVIDER_TIMEOUT");
+  assert.equal(error.retryable, false);
+  assert.equal(error.statusCode, 503);
+  assert.deepEqual(error.details, { acceptedTask: true, name: "AbortError" });
+  assert.ok(!JSON.stringify({ message: error.message, stack: error.stack, options: error.options }).includes(secret));
+  assert.equal(details.message, secret, "Sanitizing must not mutate the original exception");
+});
+
+test("openai failures never expose channel credentials in errors or channel events", async (t) => {
+  const secrets = ["sk-test", "gateway-key-without-prefix"];
+  for (const [status, code, retryable, upstreamCode] of [
+    [401, "PROVIDER_AUTH_FAILED", false],
+    [403, "PROVIDER_AUTH_FAILED", false],
+    [429, "PROVIDER_RATE_LIMITED", true],
+    [503, "PROVIDER_FAILED", true],
+    [400, "PROVIDER_CONTENT_BLOCKED", false, "content_policy_violation"],
+    [400, "PROVIDER_BAD_RESPONSE", false]
+  ]) {
+    await t.test(String(status) + " " + code, async () => {
+      await withOpenAiProgressFixture(
+        [
+          {
+            status,
+            body: {
+              error: { message: `Upstream rejected Bearer ${secrets.join("; ")}`, code: upstreamCode },
+              apiKey: secrets[1]
+            }
+          }
+        ],
+        async ({ provider, server, channelEvents }) => {
+          await assert.rejects(provider.generateImage(fakeOpenAiInput("secret-errors")), (error) => {
+            assert.ok(error instanceof ProviderError);
+            assert.equal(error.code, code);
+            assert.equal(error.statusCode, status);
+            assert.equal(error.retryable, retryable);
+            const serialized = JSON.stringify({
+              message: error.message,
+              stack: error.stack,
+              options: error.options,
+              channelEvents
+            });
+            for (const secret of secrets) assert.ok(!serialized.includes(secret));
+            return true;
+          });
+          assert.equal(server.requests.length, 1);
+          assert.equal(server.requests[0].authorization, `Bearer ${status === 403 ? secrets[1] : secrets[0]}`);
+        },
+        { maxRetries: 0, dynamicChannels: true, apiKey: status === 403 ? secrets[1] : secrets[0] }
+      );
+    });
+  }
+});
+
+test("openai unknown delivery exceptions are normalized without exposing their message", async () => {
+  const secret = "synthetic-unknown-exception-key";
+  await withOpenAiProgressFixture(
+    [{ status: 200, body: { data: [{ b64_json: onePixelPngBase64 }] } }],
+    async ({ provider }) => {
+      await assert.rejects(
+        provider.generateImage({
+          ...fakeOpenAiInput("unknown-delivery"),
+          onImage() {
+            throw new Error(secret);
+          }
+        }),
+        (error) => {
+          assert.ok(error instanceof ProviderError);
+          assert.equal(error.code, "PROVIDER_FAILED");
+          assert.equal(error.retryable, true);
+          assert.ok(
+            !JSON.stringify({ message: error.message, stack: error.stack, options: error.options }).includes(secret)
+          );
+          return true;
+        }
+      );
+    },
+    { maxRetries: 0 }
+  );
+});
+
 test("openai provider accepts non-array and nested image payload variants", async () => {
   const server = createFakeOpenAiServer([
     {
@@ -742,9 +845,8 @@ test("openai provider maps timeout, moderation, auth and empty result errors", a
       (error) => {
         assert.equal(error instanceof ProviderError, true);
         assert.equal(error.code, "PROVIDER_AUTH_FAILED");
-        assert.match(error.message, /OPENAI_API_KEY/);
-        assert.match(error.message, /OPENAI_BASE_URL/);
-        assert.match(error.message, /Bad key/);
+        assert.match(error.message, /鉴权失败/);
+        assert.doesNotMatch(error.message, /Bad key/);
         return true;
       }
     );
@@ -1136,6 +1238,144 @@ function fileError(code) {
   return Object.assign(new Error("simulated " + code), { code });
 }
 
+async function withSeedConfig(run, overrides = {}) {
+  const values = {
+    NODE_ENV: "production",
+    DATA_STORE: "json",
+    DATABASE_URL: undefined,
+    IMAGORA_STORE_PATH: undefined,
+    IMAGORA_SEED_DEMO_DATA: undefined,
+    IMAGORA_BOOTSTRAP_ADMIN_EMAIL: "seed-owner@example.test",
+    IMAGORA_BOOTSTRAP_ADMIN_PASSWORD: "SyntheticBootstrap456!",
+    ...overrides
+  };
+  const previous = snapshotEnv(Object.keys(values));
+  try {
+    restoreEnv(values);
+    return await run();
+  } finally {
+    restoreEnv(previous);
+  }
+}
+
+test("production demo seed guards reject enabled, empty and unknown configuration", async () => {
+  await withSeedConfig(() => {
+    for (const value of ["true", "TRUE", "1", "yes", "on", "enabled", "", " ", "unknown", "synthetic-sensitive-flag"]) {
+      process.env.IMAGORA_SEED_DEMO_DATA = value;
+      const rejected = (error) => {
+        assert.match(error.message, /IMAGORA_SEED_DEMO_DATA.*disabled/);
+        assert.doesNotMatch(error.message, /SyntheticBootstrap456|seed-owner|synthetic-sensitive-flag/);
+        return true;
+      };
+      assert.throws(() => createInitialData(), rejected);
+      for (const provider of ["json", "prisma"]) {
+        process.env.DATA_STORE = provider;
+        assert.throws(() => createStore(), rejected);
+      }
+    }
+  });
+});
+
+test("production demo seed guards accept only unset or explicit disabled configuration", async () => {
+  await withSeedConfig(() => {
+    for (const value of [undefined, "false", "0", "NO", "OFF", "disabled", " FALSE ", "\t off \n"]) {
+      restoreEnv({ IMAGORA_SEED_DEMO_DATA: value });
+      const data = createInitialData();
+      assert.equal(data.users.length, 1);
+      assert.equal(data.users[0].email, "seed-owner@example.test");
+      assert.equal(data.users[0].role, "ADMIN");
+      assert.equal(verifyPassword("SyntheticBootstrap456!", data.users[0].passwordHash), true);
+      assert.equal(createStore() instanceof JsonStore, true);
+    }
+  });
+});
+
+test("production demo seed guards prevent direct use of the exported seed function", async () => {
+  await withSeedConfig(() => {
+    for (const value of [undefined, "false", "true"]) {
+      restoreEnv({ IMAGORA_SEED_DEMO_DATA: value });
+      assert.throws(() => createSeedData(), /demo data.*production/);
+    }
+  });
+});
+
+test("development and test retain their local demo seed behavior", async () => {
+  for (const mode of ["development", "test"]) {
+    await withSeedConfig(
+      () => {
+        for (const value of [undefined, "true"]) {
+          restoreEnv({ IMAGORA_SEED_DEMO_DATA: value });
+          assert.equal(
+            createInitialData().users.some((user) => user.email === "admin@imagora.local"),
+            true
+          );
+          assert.equal(
+            createSeedData().users.some((user) => user.email === "demo@imagora.local"),
+            true
+          );
+        }
+      },
+      { NODE_ENV: mode }
+    );
+  }
+});
+
+test("production demo seed guards leave absent and existing JSON data untouched", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "imagora-demo-seed-"));
+  const storePath = join(dir, "store.json");
+  try {
+    await withSeedConfig(
+      async () => {
+        await assert.rejects(new JsonStore(storePath).initialize(), /IMAGORA_SEED_DEMO_DATA.*disabled/);
+        await assert.rejects(fileSystem.access(storePath), { code: "ENOENT" });
+        process.env.NODE_ENV = "test";
+        await new JsonStore(storePath).write(createInitialData());
+        const before = await fileSystem.readFile(storePath, "utf8");
+        process.env.NODE_ENV = "production";
+        assert.throws(() => createStore(), /IMAGORA_SEED_DEMO_DATA.*disabled/);
+        assert.equal(await fileSystem.readFile(storePath, "utf8"), before);
+      },
+      { IMAGORA_STORE_PATH: storePath, IMAGORA_SEED_DEMO_DATA: "true" }
+    );
+  } finally {
+    assert.equal(dirname(resolve(dir)), resolve(tmpdir()));
+    assert.ok(resolve(dir).startsWith(join(resolve(tmpdir()), "imagora-demo-seed-")));
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("production demo seed guards reject Prisma initialization before any entity write", async () => {
+  await withSeedConfig(
+    async () => {
+      let writes = 0;
+      const table = new Proxy(
+        { count: async () => 0, findMany: async () => [] },
+        {
+          get(target, key) {
+            if (key in target) return target[key];
+            return async () => {
+              writes += 1;
+              throw new Error("Unexpected entity write");
+            };
+          }
+        }
+      );
+      const tx = new Proxy(
+        { $executeRawUnsafe: async () => 0 },
+        {
+          get(target, key) {
+            return key in target ? target[key] : table;
+          }
+        }
+      );
+      const store = new PrismaStore({ $transaction: async (run) => run(tx) });
+      await assert.rejects(store.initialize(), /IMAGORA_SEED_DEMO_DATA.*disabled/);
+      assert.equal(writes, 0);
+    },
+    { IMAGORA_SEED_DEMO_DATA: "true" }
+  );
+});
+
 test("production initial data requires explicit bootstrap admin credentials", () => {
   const previous = snapshotEnv([
     "NODE_ENV",
@@ -1149,7 +1389,14 @@ test("production initial data requires explicit bootstrap admin credentials", ()
     delete process.env.IMAGORA_BOOTSTRAP_ADMIN_EMAIL;
     delete process.env.IMAGORA_BOOTSTRAP_ADMIN_PASSWORD;
 
-    assert.throws(() => createInitialData(), /IMAGORA_BOOTSTRAP_ADMIN_EMAIL/);
+    assert.throws(
+      () => createInitialData(),
+      (error) => {
+        assert.match(error.message, /IMAGORA_BOOTSTRAP_ADMIN_EMAIL/);
+        assert.doesNotMatch(error.message, /IMAGORA_SEED_DEMO_DATA/);
+        return true;
+      }
+    );
   } finally {
     restoreEnv(previous);
   }
@@ -1816,7 +2063,11 @@ function fakeOpenAiInput(taskId) {
   };
 }
 
-async function withOpenAiProgressFixture(responses, run, { includeBackup = false, maxRetries = 2 } = {}) {
+async function withOpenAiProgressFixture(
+  responses,
+  run,
+  { includeBackup = false, maxRetries = 2, dynamicChannels = false, apiKey = "sk-test" } = {}
+) {
   const env = {
     NODE_ENV: "test",
     IMAGE_PROVIDER_DEFAULT: "openai",
@@ -1840,12 +2091,14 @@ async function withOpenAiProgressFixture(responses, run, { includeBackup = false
     const primary = {
       name: "progress-fixture",
       baseUrl: `http://127.0.0.1:${server.port}/v1`,
-      apiKey: "sk-test",
+      apiKey,
       enabled: true,
       priority: 0
     };
     provider = new OpenAiImageGenerationProvider({
-      channels: includeBackup ? [primary, { ...primary, name: "backup", priority: 1 }] : [primary],
+      ...(dynamicChannels
+        ? { resolveChannels: () => [primary] }
+        : { channels: includeBackup ? [primary, { ...primary, name: "backup", priority: 1 }] : [primary] }),
       healthStore: createChannelHealthStore({ provider: "memory" }),
       onChannelEvent: (event) => {
         channelEvents.push(event);

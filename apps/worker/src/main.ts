@@ -28,6 +28,7 @@ import {
   DEFAULT_RUNNING_TASK_TIMEOUT_MS,
   createGenerationProgress,
   advanceGenerationProgress,
+  generationFailure,
   generationMetadataFromTask,
   maxQuantity,
   refundTaskCredits,
@@ -138,7 +139,7 @@ const shutdownController = createWorkerShutdownController({
     process.exitCode = 0;
   },
   onFailed(error, signal) {
-    logger.error({ err: error, signal }, "worker shutdown failed");
+    logger.error({ ...mapProviderFailure(error), signal }, "worker shutdown failed");
     process.exitCode = 1;
   }
 });
@@ -195,7 +196,7 @@ if (queueProvider === "bullmq") {
   if (!shutdownController.isShuttingDown()) {
     inlineTimer = setInterval(() => {
       runInlineTick().catch((error) => {
-        logger.error({ err: error }, "worker tick failed");
+        logger.error(mapProviderFailure(error), "worker tick failed");
       });
     }, pollIntervalMs);
   }
@@ -268,7 +269,10 @@ async function claimTask(taskScope: NonNullable<StoreScope["generationTasks"]>):
 
 async function processClaimedTask(claimedTask: ClaimedTask): Promise<void> {
   const reporter = createGenerationProgressReporter(store, claimedTask.task, (error) => {
-    logger.warn({ err: error, taskId: claimedTask.task.id }, "generation progress persistence failed");
+    logger.warn(
+      { ...mapProviderFailure(error), taskId: claimedTask.task.id },
+      "generation progress persistence failed"
+    );
   });
   let outcome: TaskExecutionResult;
   try {
@@ -327,8 +331,7 @@ async function executeTask(
           if (review.status === "BLOCKED" || review.status === "REVIEW_REQUIRED") {
             imageFailures.push({
               index: image.index,
-              code: review.reasonCode,
-              message: review.reasonMessage,
+              ...generationFailure(review.reasonCode),
               safetyStatus: review.status,
               provider: review.provider
             });
@@ -350,7 +353,8 @@ async function executeTask(
     });
     for (const failure of result.failures ?? []) {
       imageFailures.push({
-        ...failure,
+        index: failure.index,
+        ...generationFailure(failure.code),
         ...(failure.code === "PROVIDER_CONTENT_BLOCKED"
           ? { safetyStatus: "BLOCKED" as const, provider: provider.name }
           : {})
@@ -360,7 +364,6 @@ async function executeTask(
       {
         taskId: task.id,
         provider: provider.name,
-        providerRequestId: result.providerRequestId,
         failedImages: imageFailures
       },
       "provider request completed"
@@ -467,13 +470,7 @@ async function persistTaskOutcome(taskSnapshot: GenerationTask, outcome: TaskExe
 
       if (outcome.kind === "succeeded") {
         for (const failure of outcome.imageFailures) {
-          recordOperationalIncident(
-            data,
-            task,
-            failure.code,
-            `第 ${failure.index + 1} 张图片未交付：${failure.message}`,
-            "warning"
-          );
+          recordOperationalIncident(data, task, failure.code, "warning", failure.index);
           if (failure.safetyStatus) {
             recordSafetyEvent(
               data,
@@ -563,68 +560,66 @@ function recordSafetyEvent(
   imageIndex: number,
   status: "BLOCKED" | "REVIEW_REQUIRED",
   reasonCode: string,
-  reasonMessage: string,
+  _reasonMessage: string,
   providerName: string
 ): void {
+  const failure = generationFailure(reasonCode);
   data.safetyEvents.push({
     id: randomUUID(),
     userId: task.userId,
     targetType: "GENERATED_IMAGE",
     targetId: `${task.id}:${imageIndex}`,
     status,
-    reasonCode,
-    reasonMessage,
+    reasonCode: failure.code,
+    reasonMessage: failure.message,
     provider: providerName,
     createdAt: new Date().toISOString()
   });
 }
 
 function mapProviderFailure(error: unknown): { code: string; message: string } {
-  if (isProviderError(error)) {
-    return {
-      code: error.code,
-      message: error.message
-    };
-  }
-  return {
-    code: "PROVIDER_FAILED",
-    message: error instanceof Error ? error.message : "Provider failed"
-  };
+  return generationFailure(isProviderError(error) ? error.code : "PROVIDER_FAILED");
 }
 
 function failTask(
   data: StoreData,
   task: GenerationTask,
   code: string,
-  message: string,
+  _message: string,
   status: GenerationTask["status"] = "FAILED"
 ): void {
   const now = new Date().toISOString();
+  const failure = generationFailure(code);
   task.status = status;
   if (task.progress) task.progress = { ...task.progress, savedImages: 0, updatedAt: now };
-  task.failureCode = code;
-  task.failureMessage = message;
+  task.failureCode = failure.code;
+  task.failureMessage = failure.message;
   task.completedAt = now;
   task.updatedAt = now;
   refundTaskCredits(data, task, task.creditCost, "Task failed before image delivery");
-  recordOperationalIncident(data, task, code, message, status === "BLOCKED" ? "warning" : "critical");
-  logger.warn({ taskId: task.id, status, code }, "task failed and refunded");
+  recordOperationalIncident(data, task, failure.code, status === "BLOCKED" ? "warning" : "critical");
+  logger.warn({ taskId: task.id, status, code: failure.code }, "task failed and refunded");
 }
 
 function recordOperationalIncident(
   data: StoreData,
   task: GenerationTask,
   errorCode: string,
-  message: string,
-  severity: "warning" | "critical"
+  severity: "warning" | "critical",
+  imageIndex?: number
 ): void {
+  const failure = generationFailure(errorCode);
+  const message =
+    typeof imageIndex === "number" && Number.isInteger(imageIndex) && imageIndex >= 0 && imageIndex < task.quantity
+      ? `第 ${imageIndex + 1} 张图片未交付：${failure.message}`
+      : failure.message;
   data.operationalIncidents ??= [];
   const now = new Date().toISOString();
   const existing = data.operationalIncidents.find(
-    (incident) => incident.status === "OPEN" && incident.taskId === task.id && incident.errorCode === errorCode
+    (incident) => incident.status === "OPEN" && incident.taskId === task.id && incident.errorCode === failure.code
   );
   if (existing) {
-    existing.message = sanitizeOperationalMessage(message);
+    existing.message = message;
     existing.severity = severity;
     existing.updatedAt = now;
     return;
@@ -634,8 +629,8 @@ function recordOperationalIncident(
     severity,
     area: "generation",
     status: "OPEN",
-    message: sanitizeOperationalMessage(message),
-    errorCode,
+    message,
+    errorCode: failure.code,
     requestId: null,
     userId: task.userId,
     taskId: task.id,
@@ -645,12 +640,6 @@ function recordOperationalIncident(
     updatedAt: now,
     resolvedAt: null
   });
-}
-
-function sanitizeOperationalMessage(message: string): string {
-  return message
-    .replace(/(password|passwd|token|captcha|secret|api[_-]?key|authorization)\s*[:=]\s*[^,\s}]+/gi, "$1=[redacted]")
-    .slice(0, 280);
 }
 
 function incidentRetentionMax(): number {
@@ -777,8 +766,8 @@ async function thumbnailObject(task: GenerationTask, body: string, mimeType: str
         mimeType: "image/jpeg",
         extension: "jpg"
       };
-    } catch (error) {
-      logger.error({ err: error, taskId: task.id }, "thumbnail generation failed, using original image");
+    } catch {
+      logger.error({ code: "THUMBNAIL_FAILED", taskId: task.id }, "thumbnail generation failed, using original image");
     }
   }
 
