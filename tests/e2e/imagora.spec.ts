@@ -404,6 +404,145 @@ test("会话三点菜单操作失败保留原会话并支持重试", async ({ pa
   await expect(page.getByRole("link", { name: "原始会话", exact: true })).toHaveCount(0);
 });
 
+for (const path of ["/login", "/register"]) {
+  test(`${path} 验证配置加载失败时禁止提交，重试后保留输入并使用 Turnstile`, async ({ page }) => {
+    await setupApiMocks(page, { initialSessionUser: null });
+    await installTurnstileMock(page);
+    let releaseConfig!: () => void;
+    const configGate = new Promise<void>((resolve) => {
+      releaseConfig = resolve;
+    });
+    let configRequests = 0;
+    let svgRequests = 0;
+    const submissions: Record<string, unknown>[] = [];
+    await page.route("**/api/auth/captcha-config", async (route) => {
+      if (++configRequests === 1) {
+        await configGate;
+        return fulfillError(route, "config temporarily unavailable", 503);
+      }
+      return fulfillData(route, { mode: "turnstile", turnstile: { enabled: true, siteKey: "synthetic-site-key" } });
+    });
+    await page.route("**/api/auth/captcha", async (route) => {
+      svgRequests += 1;
+      return route.abort();
+    });
+    await page.route(`**/api/auth${path}`, async (route) => {
+      submissions.push(route.request().postDataJSON());
+      await route.fulfill({
+        status: 400,
+        contentType: "application/json",
+        body: JSON.stringify({ error: { code: "CAPTCHA_INVALID" } })
+      });
+    });
+    await page.goto(path);
+    const submit = page.getByRole("button", { name: path === "/login" ? "登录" : "创建账号", exact: true });
+    try {
+      await page.getByLabel("邮箱").fill("captcha-user@example.test");
+      await page.getByLabel("密码", { exact: true }).fill("SecurePass123");
+      if (path === "/register") await page.getByLabel("确认密码").fill("SecurePass123");
+      await expect(submit).toBeDisabled();
+    } finally {
+      releaseConfig();
+    }
+    await expect(page.getByRole("button", { name: "重新加载验证配置" })).toBeVisible();
+    await expect(submit).toBeDisabled();
+    expect(svgRequests).toBe(0);
+    expect(submissions).toHaveLength(0);
+    await page.getByRole("button", { name: "重新加载验证配置" }).click();
+    await expect(page.getByText("人机验证已就绪")).toBeVisible();
+    await expect(page.getByLabel("邮箱")).toHaveValue("captcha-user@example.test");
+    await expect(page.getByLabel("密码", { exact: true })).toHaveValue("SecurePass123");
+    expect(await page.evaluate(() => (window as unknown as TurnstileTestWindow).__turnstileTest.options.action)).toBe(
+      "auth"
+    );
+    await completeTurnstileMock(page, "first-token");
+    await expect(submit).toBeEnabled();
+    await page.evaluate(() => (window as unknown as TurnstileTestWindow).__turnstileTest.options["expired-callback"]());
+    await expect(submit).toBeDisabled();
+    await completeTurnstileMock(page, "fresh-token");
+    await submit.click();
+    await expect.poll(() => submissions.length).toBe(1);
+    expect(submissions[0].turnstileToken).toBe("fresh-token");
+    expect(submissions[0].captchaVerificationIds).toBeUndefined();
+    expect(svgRequests).toBe(0);
+  });
+}
+
+test("Turnstile 密码重试不发送空 token，额度耗尽后要求重新验证", async ({ page }) => {
+  await setupApiMocks(page, { initialSessionUser: null });
+  await installTurnstileMock(page);
+  await page.route("**/api/auth/captcha-config", (route) =>
+    fulfillData(route, { mode: "turnstile", turnstile: { enabled: true, siteKey: "synthetic-site-key" } })
+  );
+  const submissions: Record<string, unknown>[] = [];
+  await page.route("**/api/auth/login", async (route) => {
+    submissions.push(route.request().postDataJSON());
+    const exhausted = submissions.length > 3;
+    await route.fulfill({
+      status: exhausted ? 400 : 401,
+      contentType: "application/json",
+      body: JSON.stringify({ error: { code: exhausted ? "CAPTCHA_REQUIRED" : "INVALID_CREDENTIALS" } })
+    });
+  });
+  await page.goto("/login");
+  await page.getByLabel("邮箱").fill("captcha-user@example.test");
+  await page.getByLabel("密码", { exact: true }).fill("WrongPassword123");
+  await expect(page.getByText("人机验证已就绪")).toBeVisible();
+  await completeTurnstileMock(page, "first-token");
+  const submit = page.getByRole("button", { name: "登录", exact: true });
+  await submit.click();
+  await expect(page.locator("form").getByRole("alert")).toContainText("邮箱或密码不正确");
+  expect(submissions[0].turnstileToken).toBe("first-token");
+  for (let index = 2; index <= 3; index += 1) {
+    await expect(submit).toBeEnabled();
+    await submit.click();
+    await expect.poll(() => submissions.length).toBe(index);
+    expect(submissions[index - 1].turnstileToken).toBeUndefined();
+  }
+  await expect(submit).toBeEnabled();
+  await submit.click();
+  await expect.poll(() => submissions.length).toBe(4);
+  await expect(submit).toBeDisabled();
+  await expect
+    .poll(() => page.evaluate(() => (window as unknown as TurnstileTestWindow).__turnstileTest.renders))
+    .toBe(2);
+  await completeTurnstileMock(page, "fresh-token");
+  await expect(submit).toBeEnabled();
+});
+
+test("Turnstile 脚本失败可重新加载，验证服务错误会清除登录 token 并允许重新验证", async ({ page }) => {
+  await setupApiMocks(page, { initialSessionUser: null });
+  const scriptRequests = await installTurnstileMock(page, true);
+  await page.route("**/api/auth/captcha-config", (route) =>
+    fulfillData(route, { mode: "turnstile", turnstile: { enabled: true, siteKey: "synthetic-site-key" } })
+  );
+  await page.route("**/api/auth/login", (route) =>
+    route.fulfill({
+      status: 503,
+      contentType: "application/json",
+      body: JSON.stringify({ error: { code: "CAPTCHA_UNAVAILABLE" } })
+    })
+  );
+  await page.goto("/login");
+  await page.getByLabel("邮箱").fill("captcha-user@example.test");
+  await page.getByLabel("密码", { exact: true }).fill("SecurePass123");
+  const submit = page.getByRole("button", { name: "登录", exact: true });
+  await expect(page.locator("form").getByRole("alert")).toContainText("人机验证加载失败");
+  await expect(submit).toBeDisabled();
+  await page.getByRole("button", { name: "重新验证", exact: true }).click();
+  await expect(page.getByText("人机验证已就绪")).toBeVisible();
+  expect(scriptRequests()).toBe(2);
+  await completeTurnstileMock(page, "initial-token");
+  await submit.click();
+  await expect(page.locator("form").getByRole("alert")).toContainText("人机验证服务暂时不可用");
+  await expect(submit).toBeDisabled();
+  await expect
+    .poll(() => page.evaluate(() => (window as unknown as TurnstileTestWindow).__turnstileTest.renders))
+    .toBe(2);
+  await completeTurnstileMock(page, "retry-token");
+  await expect(submit).toBeEnabled();
+});
+
 test("认证流程覆盖注册、双轮图片验证登录、退出、找回和重置", async ({ page }) => {
   await setupApiMocks(page);
 
@@ -2092,6 +2231,10 @@ async function setupApiMocks(page: Pick<Page, "route">, options: MockOptions = {
       await fulfillData(route, { user: sessionUser });
       return;
     }
+    if (method === "GET" && path === "/api/auth/captcha-config") {
+      await fulfillData(route, { mode: "builtin", turnstile: { enabled: false, siteKey: "" } });
+      return;
+    }
     if (method === "GET" && path === "/api/auth/captcha") {
       await fulfillData(route, {
         captchaId: `captcha-${Date.now()}`,
@@ -2803,6 +2946,37 @@ function readJson(route: Route): Record<string, unknown> {
 function parsePaginationNumber(value: string | null, fallback: number): number {
   const parsed = Number(value);
   return Number.isInteger(parsed) && parsed >= 0 ? parsed : fallback;
+}
+
+type TurnstileTestWindow = {
+  __turnstileTest: {
+    renders: number;
+    options: { action: string; callback: (token: string) => void; "expired-callback": () => void };
+  };
+};
+
+async function installTurnstileMock(page: Page, failFirst = false): Promise<() => number> {
+  let requests = 0;
+  await page.route("https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit", async (route) => {
+    if (++requests === 1 && failFirst) return route.abort();
+    await route.fulfill({
+      status: 200,
+      contentType: "application/javascript",
+      body: `window.__turnstileTest = { renders: 0 }; window.turnstile = {
+        render(container, options) { window.__turnstileTest.renders++; window.__turnstileTest.options = options;
+          container.textContent = "人机验证已就绪"; return "test-widget-" + window.__turnstileTest.renders; },
+        remove() {}, reset() {}
+      };`
+    });
+  });
+  return () => requests;
+}
+
+async function completeTurnstileMock(page: Page, token: string): Promise<void> {
+  await page.evaluate(
+    (value) => (window as unknown as TurnstileTestWindow).__turnstileTest.options.callback(value),
+    token
+  );
 }
 
 async function fulfillData(route: Route, data: unknown): Promise<void> {

@@ -271,14 +271,25 @@ function isLocalHostname(hostname: string): boolean {
   return normalized === "localhost" || normalized === "127.0.0.1" || normalized === "::1";
 }
 
-function normalizeHostname(hostname: string): string {
+export function normalizeHostname(hostname: string): string {
   return hostname.replace(/^\[|\]$/g, "").toLowerCase();
 }
 
-function isPublicAddress(address: string): boolean {
-  const version = isIP(address);
+function parseMappedIpv4FromIpv6(normalized: string): string | null {
+  const dotted = normalized.match(/^(?:::ffff:|0:0:0:0:0:ffff:)(\d+\.\d+\.\d+\.\d+)$/)?.[1];
+  if (dotted) return dotted;
+  const hex = normalized.match(/^(?:::ffff:|0:0:0:0:0:ffff:)([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
+  if (!hex) return null;
+  const hi = Number.parseInt(hex[1], 16);
+  const lo = Number.parseInt(hex[2], 16);
+  return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+}
+
+export function isPublicAddress(address: string): boolean {
+  const normalized = normalizeHostname(address);
+  const version = isIP(normalized);
   if (version === 4) {
-    const [first, second, third] = address.split(".").map(Number);
+    const [first, second, third] = normalized.split(".").map(Number);
     return !(
       first === 0 ||
       first === 10 ||
@@ -293,12 +304,13 @@ function isPublicAddress(address: string): boolean {
     );
   }
   if (version === 6) {
-    const normalized = address.toLowerCase();
-    const mappedV4 = normalized.match(/::ffff:(\d+\.\d+\.\d+\.\d+)$/)?.[1];
+    const mappedV4 = parseMappedIpv4FromIpv6(normalized);
     if (mappedV4) return isPublicAddress(mappedV4);
     return !(
       normalized === "::" ||
       normalized === "::1" ||
+      normalized === "0:0:0:0:0:0:0:0" ||
+      normalized === "0:0:0:0:0:0:0:1" ||
       /^(?:fc|fd|fe[89ab])/.test(normalized) ||
       normalized.startsWith("ff") ||
       normalized.startsWith("2001:db8:")

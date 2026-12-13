@@ -32,6 +32,8 @@ function RegisterForm() {
   const [registered, setRegistered] = useState(false);
   const [emailDelivered, setEmailDelivered] = useState(true);
   const [captchaConfig, setCaptchaConfig] = useState<CaptchaConfig | null>(null);
+  const [captchaConfigLoading, setCaptchaConfigLoading] = useState(true);
+  const [captchaConfigReloadKey, setCaptchaConfigReloadKey] = useState(0);
   const [turnstileToken, setTurnstileToken] = useState("");
   const [turnstileResetKey, setTurnstileResetKey] = useState(0);
 
@@ -47,18 +49,35 @@ function RegisterForm() {
         }
       })
       .catch(() => {
-        // 拉配置失败时按 builtin 处理（不挡注册）；生产环境后端仍会强制校验 token。
         if (!cancelled) {
-          setCaptchaConfig({ mode: "builtin", turnstile: { enabled: false, siteKey: "" } });
+          setCaptchaConfig(null);
+          setMessage("人机验证配置加载失败，请重试。");
+        }
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setCaptchaConfigLoading(false);
         }
       });
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [captchaConfigReloadKey]);
+
+  function reloadCaptchaConfig() {
+    setCaptchaConfig(null);
+    setCaptchaConfigLoading(true);
+    setTurnstileToken("");
+    setMessage("");
+    setCaptchaConfigReloadKey((key) => key + 1);
+  }
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (!captchaConfig || captchaConfigLoading) {
+      setMessage("请先加载人机验证配置。");
+      return;
+    }
     const validationMessage = validateRegisterForm(email, password, confirmPassword);
     if (validationMessage) {
       setMessage(validationMessage);
@@ -183,7 +202,16 @@ function RegisterForm() {
               required
             />
           </label>
-          {turnstileEnabled && captchaConfig ? (
+          {!captchaConfig ? (
+            <div aria-live="polite" className="space-y-2 text-sm text-white/70">
+              <p>{captchaConfigLoading ? "正在加载人机验证..." : "人机验证配置加载失败。"}</p>
+              {!captchaConfigLoading ? (
+                <button className="focus-ring text-mint" onClick={reloadCaptchaConfig} type="button">
+                  重新加载验证配置
+                </button>
+              ) : null}
+            </div>
+          ) : turnstileEnabled ? (
             <div className="flex flex-col gap-2">
               <span className="text-sm text-white/70">人机验证</span>
               <TurnstileWidget
@@ -192,9 +220,21 @@ function RegisterForm() {
                 onToken={(token) => setTurnstileToken(token ?? "")}
                 onError={() => {
                   setTurnstileToken("");
-                  setMessage("人机验证加载失败，请刷新页面重试。");
+                  setMessage("人机验证加载失败，请点击重新验证。");
                 }}
               />
+              <button
+                className="focus-ring self-start text-sm text-mint"
+                disabled={loading}
+                onClick={() => {
+                  setTurnstileToken("");
+                  setMessage("");
+                  setTurnstileResetKey((key) => key + 1);
+                }}
+                type="button"
+              >
+                重新验证
+              </button>
             </div>
           ) : null}
           {message ? (
@@ -210,7 +250,13 @@ function RegisterForm() {
             className="focus-ring inline-flex w-full items-center justify-center gap-2 rounded-full bg-mint px-5 py-3 font-semibold text-ink transition-colors duration-200 hover:bg-volt disabled:opacity-60"
             type="submit"
             disabled={
-              loading || !email.trim() || !password || !confirmPassword || (turnstileEnabled && !turnstileToken)
+              loading ||
+              captchaConfigLoading ||
+              !captchaConfig ||
+              !email.trim() ||
+              !password ||
+              !confirmPassword ||
+              (turnstileEnabled && !turnstileToken)
             }
           >
             <UserPlus className="size-4" aria-hidden="true" />

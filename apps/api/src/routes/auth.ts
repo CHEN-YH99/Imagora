@@ -59,6 +59,9 @@ export function registerAuthRoutes(app: ApiRouteApp, context: ApiRouteContext): 
   });
 
   app.get("/api/auth/captcha", async (request) => {
+    if (captchaMode() !== "builtin") {
+      throw new AppError("CAPTCHA_DISABLED", "Built-in image verification is disabled", 404);
+    }
     const challenge = createCaptchaChallenge();
     const captchaId = randomUUID();
     const ttlMs = envNumber("CAPTCHA_TTL_SECONDS", 180) * 1000;
@@ -85,6 +88,9 @@ export function registerAuthRoutes(app: ApiRouteApp, context: ApiRouteContext): 
   });
 
   app.post("/api/auth/captcha/verify", async (request) => {
+    if (captchaMode() !== "builtin") {
+      throw new AppError("CAPTCHA_DISABLED", "Built-in image verification is disabled", 404);
+    }
     const input = captchaVerifySchema.parse(request.body);
     await verifyCaptchaChallenge(input.captchaId, input.captchaSelections);
     const verificationId = randomUUID();
@@ -173,7 +179,7 @@ export function registerAuthRoutes(app: ApiRouteApp, context: ApiRouteContext): 
   app.post("/api/auth/login", async (request, reply) => {
     const input = loginSchema.parse(request.body);
     // 两条放行路径：① 已有未耗尽的登录尝试令牌 → 扣一次额度直接放行；
-    // ② 无有效令牌 → 必须提交两轮图片验证，验过后签发新令牌。
+    // ② 无有效令牌 → 必须按当前模式完成人机验证，验过后签发新令牌。
     const canReuseLoginAttempt = await consumeLoginAttempt(request);
     const canIssueLoginAttempt = !canReuseLoginAttempt;
     if (canReuseLoginAttempt) {
@@ -451,27 +457,24 @@ export function registerAuthRoutes(app: ApiRouteApp, context: ApiRouteContext): 
 
   app.post("/api/auth/reset-password", async (request) => {
     const input = resetPasswordSchema.parse(request.body);
-
-    const data = await store.read();
     const tokenHash = createHash("sha256").update(input.token).digest("hex");
-    const resetToken = data.passwordResetTokens.find((t) => t.tokenHash === tokenHash && !t.usedAt);
-
-    if (!resetToken || new Date(resetToken.expiresAt) < new Date()) {
-      throw new AppError("INVALID_RESET_TOKEN", "Invalid or expired reset token", 400);
-    }
 
     return store.update(async (data) => {
+      const nowMs = Date.now();
+      const now = new Date(nowMs).toISOString();
+
+      const resetToken = data.passwordResetTokens.find((t) => t.tokenHash === tokenHash && !t.usedAt);
+      if (!resetToken || Date.parse(resetToken.expiresAt) <= nowMs) {
+        throw new AppError("INVALID_RESET_TOKEN", "Invalid or expired reset token", 400);
+      }
+
       const user = mustFindUser(data, resetToken.userId);
-      const now = new Date().toISOString();
 
       user.passwordHash = hashPassword(input.password);
       user.updatedAt = now;
 
-      // Mark token as used
-      const token = data.passwordResetTokens.find((t) => t.tokenHash === tokenHash);
-      if (token) {
-        token.usedAt = now;
-      }
+      // Mark token as used atomically within the same transaction
+      resetToken.usedAt = now;
 
       // Invalidate all existing sessions for security
       data.sessions = data.sessions.filter((s) => s.userId !== user.id);
@@ -488,20 +491,21 @@ export function registerAuthRoutes(app: ApiRouteApp, context: ApiRouteContext): 
   app.post("/api/auth/verify-email", async (request) => {
     const input = z.object({ token: z.string().min(1) }).parse(request.body);
     const tokenHash = createHash("sha256").update(input.token).digest("hex");
-    const data = await store.read();
-    const verifyToken = data.emailVerificationTokens.find((t) => t.tokenHash === tokenHash && !t.usedAt);
-    if (!verifyToken || new Date(verifyToken.expiresAt) < new Date()) {
-      throw new AppError("INVALID_VERIFY_TOKEN", "Invalid or expired verification token", 400);
-    }
+
     return store.update(async (data) => {
+      const nowMs = Date.now();
+      const now = new Date(nowMs).toISOString();
+
+      const verifyToken = data.emailVerificationTokens.find((t) => t.tokenHash === tokenHash && !t.usedAt);
+      if (!verifyToken || Date.parse(verifyToken.expiresAt) <= nowMs) {
+        throw new AppError("INVALID_VERIFY_TOKEN", "Invalid or expired verification token", 400);
+      }
+
       const user = mustFindUser(data, verifyToken.userId);
-      const now = new Date().toISOString();
       user.emailVerifiedAt = now;
       user.updatedAt = now;
-      const token = data.emailVerificationTokens.find((t) => t.tokenHash === tokenHash);
-      if (token) {
-        token.usedAt = now;
-      }
+      verifyToken.usedAt = now;
+
       request.log.info({ userId: user.id }, "Email verified");
       return envelope(request, { ok: true, email: user.email });
     });

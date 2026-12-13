@@ -93,6 +93,7 @@ export class RuntimeState {
   private readonly commandTimeoutMs: number;
   private readonly captchaChallenges = new Map<string, ExpiringValue<CaptchaChallengeState>>();
   private readonly captchaVerifications = new Map<string, ExpiringValue<true>>();
+  private readonly turnstileTokens = new Map<string, ExpiringValue<true>>();
   private readonly loginAttempts = new Map<string, ExpiringValue<number>>();
   private readonly routeMetrics = new Map<string, MutableRouteMetric>();
   private redisClient: Redis | null = null;
@@ -163,6 +164,26 @@ export class RuntimeState {
     const keys = ids.map((id) => this.key("captcha:verification", id));
     const result = await this.withRedis((redis) => redis.eval(consumeCaptchaVerificationsScript, keys.length, ...keys));
     return Number(result) === 1;
+  }
+
+  async consumeTurnstileToken(digest: string, ttlMs: number): Promise<boolean> {
+    if (this.provider === "memory") {
+      const now = Date.now();
+      pruneExpired(this.turnstileTokens, now);
+      if (this.turnstileTokens.has(digest)) {
+        return false;
+      }
+      // Never evict an unexpired token: that would make it replayable.
+      if (this.turnstileTokens.size >= envNumber("TURNSTILE_MAX_TOKENS", 10_000)) {
+        throw new Error("Turnstile token state capacity exceeded");
+      }
+      this.turnstileTokens.set(digest, { value: true, expiresAt: now + ttlMs, createdAt: now });
+      return true;
+    }
+    const result = await this.withRedis((redis) =>
+      redis.set(this.key("turnstile:token", digest), "1", "PX", ttlMs, "NX")
+    );
+    return result === "OK";
   }
 
   async setLoginAttempt(token: string, remaining: number, ttlMs: number): Promise<void> {

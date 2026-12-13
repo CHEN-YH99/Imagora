@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { randomUUID } from "node:crypto";
+import { createServer } from "node:http";
 import {
   buildImageProtocolBody,
   parseImageChannelProtocol,
@@ -52,11 +53,45 @@ function json(value, status = 200) {
 async function fixture(config, fetch, run, currentProtocol, channelBaseUrl = baseUrl) {
   const oldFetch = globalThis.fetch;
   const oldRetries = process.env.OPENAI_MAX_RETRIES;
+  const oldNodeEnv = process.env.NODE_ENV;
+  const downloadErrors = [];
+  // The downloader pins its connection after URL validation, so exercise it with a real local server.
+  const downloads = createServer(async (request, response) => {
+    try {
+      assert.equal(request.headers.authorization, undefined, "image downloads must not forward the provider key");
+      const result = await fetch("https://cdn.example" + request.url, {
+        method: request.method,
+        headers: request.headers
+      });
+      response.writeHead(result.status, Object.fromEntries(result.headers));
+      response.end(Buffer.from(await result.arrayBuffer()));
+    } catch (error) {
+      downloadErrors.push(error);
+      response.writeHead(500);
+      response.end("test image download failed");
+    }
+  });
+  await new Promise((resolve, reject) => {
+    downloads.once("error", reject);
+    downloads.listen(0, "127.0.0.1", resolve);
+  });
+  const localOrigin = "http://127.0.0.1:" + downloads.address().port;
+  const configuredUrl = new URL(channelBaseUrl);
+  const localBaseUrl = localOrigin + configuredUrl.pathname.replace(/\/$/, "");
+  process.env.NODE_ENV = "development";
   process.env.OPENAI_MAX_RETRIES = "2";
-  globalThis.fetch = fetch;
+  globalThis.fetch = async (url, options) => {
+    const logicalUrl = String(url).replace(localOrigin, configuredUrl.origin);
+    const result = await fetch(logicalUrl, options);
+    if (!result.headers.get("content-type")?.includes("application/json")) return result;
+    return new Response((await result.text()).replaceAll("https://cdn.example", localOrigin), {
+      status: result.status,
+      headers: result.headers
+    });
+  };
   const channel = {
     name: "configured",
-    baseUrl: channelBaseUrl,
+    baseUrl: localBaseUrl,
     apiKey: "synthetic-server-only-key",
     enabled: true,
     priority: 0,
@@ -66,7 +101,7 @@ async function fixture(config, fetch, run, currentProtocol, channelBaseUrl = bas
   const snapshot = {
     version: 1,
     model,
-    channels: [{ name: channel.name, baseUrl: channelBaseUrl, priority: 0, protocol: channel.protocol }]
+    channels: [{ name: channel.name, baseUrl: localBaseUrl, priority: 0, protocol: channel.protocol }]
   };
   const provider = new OpenAiImageGenerationProvider({
     channels: currentProtocol ? [{ ...channel, protocol: currentProtocol }] : [channel],
@@ -74,11 +109,16 @@ async function fixture(config, fetch, run, currentProtocol, channelBaseUrl = bas
   });
   try {
     await run(provider, snapshot);
+    if (downloadErrors.length) throw downloadErrors[0];
   } finally {
     globalThis.fetch = oldFetch;
     if (oldRetries === undefined) delete process.env.OPENAI_MAX_RETRIES;
     else process.env.OPENAI_MAX_RETRIES = oldRetries;
     await provider.close();
+    downloads.closeAllConnections();
+    await new Promise((resolve) => downloads.close(resolve));
+    if (oldNodeEnv === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = oldNodeEnv;
   }
 }
 

@@ -7,6 +7,7 @@ import {
 } from "@imagora/ai-providers";
 import { maxQuantity } from "@imagora/shared";
 import { envBool } from "./runtime.js";
+import { assertProductionTurnstileConfig } from "./turnstile-runtime.js";
 
 interface ProductionConfigOptions {
   allowBearerSessionAuth: () => boolean;
@@ -21,6 +22,7 @@ export function validateProductionConfig(options: ProductionConfigOptions): void
 
   requireProductionValue("WEB_ORIGIN");
   rejectLocalhostProductionValue("WEB_ORIGIN");
+  assertProductionTurnstileConfig();
   requireProductionValue("DATABASE_URL");
   requireProductionValue("REDIS_URL");
   requireProductionImageChannelEncryptionKey();

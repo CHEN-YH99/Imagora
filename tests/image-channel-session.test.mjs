@@ -113,6 +113,7 @@ test("temporary image channel API lifecycle", async (t) => {
     await rm(directory, { recursive: true, force: true });
   });
 
+  context.requireAdminSession = context.requireAdmin;
   registerAdminRoutes(app, context);
   registerGenerationRoutes(app, context);
   await app.ready();

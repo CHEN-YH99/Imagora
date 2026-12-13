@@ -1,5 +1,7 @@
+import { createHash } from "node:crypto";
 import { AppError } from "@imagora/shared";
 import { envString } from "./runtime.js";
+import { runtimeState } from "./runtime-state.js";
 
 /**
  * 验证码提供方切换。
@@ -13,25 +15,82 @@ export type CaptchaMode = "builtin" | "turnstile";
 
 export function captchaMode(): CaptchaMode {
   const value = (process.env.CAPTCHA_PROVIDER ?? "builtin").trim().toLowerCase();
+  if (process.env.NODE_ENV === "production" && value !== "turnstile") {
+    throw new Error("Unsafe production config: CAPTCHA_PROVIDER must be turnstile");
+  }
   return value === "turnstile" ? "turnstile" : "builtin";
 }
 
 const SITEVERIFY_URL = "https://challenges.cloudflare.com/turnstile/v0/siteverify";
+const TOKEN_TTL_MS = 300_000;
+const testKeys = new Set([
+  "1x00000000000000000000AA",
+  "2x00000000000000000000AB",
+  "1x00000000000000000000BB",
+  "2x00000000000000000000BB",
+  "3x00000000000000000000FF",
+  "1x0000000000000000000000000000000AA",
+  "2x0000000000000000000000000000000AA",
+  "3x0000000000000000000000000000000AA"
+]);
+
+export function assertProductionTurnstileConfig(): void {
+  if (process.env.CAPTCHA_PROVIDER?.trim().toLowerCase() !== "turnstile") {
+    throw new Error("Unsafe production config: CAPTCHA_PROVIDER must be turnstile");
+  }
+  for (const name of ["TURNSTILE_SITE_KEY", "TURNSTILE_SECRET_KEY"]) {
+    const value = process.env[name]?.trim();
+    if (!value) {
+      throw new Error(`Unsafe production config: ${name} is required`);
+    }
+    if (
+      testKeys.has(value) ||
+      /replace|placeholder|change[_-]?me|your[_-]/i.test(value) ||
+      !/^[A-Za-z0-9_-]{20,256}$/.test(value)
+    ) {
+      throw new Error(`Unsafe production config: ${name} must be a real Turnstile key`);
+    }
+  }
+  turnstileTimeoutMs();
+  productionHostname();
+}
+
+function turnstileTimeoutMs(): number {
+  const value = Number(process.env.TURNSTILE_TIMEOUT_MS ?? 10_000);
+  if (!Number.isSafeInteger(value) || value <= 0 || value > 2_147_483_647) {
+    throw new Error("Unsafe Turnstile config: TURNSTILE_TIMEOUT_MS must be a positive integer at most 2147483647");
+  }
+  return value;
+}
+
+function productionHostname(): string {
+  try {
+    const origin = new URL(process.env.WEB_ORIGIN ?? "");
+    if (origin.protocol === "https:" && origin.hostname && !origin.username && !origin.password) {
+      return origin.hostname;
+    }
+  } catch {
+    // Report the setting name only; never echo configured values.
+  }
+  throw new Error("Unsafe production config: WEB_ORIGIN must be a valid HTTPS origin");
+}
+
+function captchaUnavailable(): AppError {
+  return new AppError("CAPTCHA_UNAVAILABLE", "Human verification is temporarily unavailable. Please try again.", 503);
+}
 
 interface TurnstileVerifyResponse {
   success?: boolean;
   "error-codes"?: string[];
   action?: string;
-  cdata?: string;
   hostname?: string;
 }
 
 /**
  * 向 Cloudflare 校验一个 Turnstile token。
  *
- * 校验失败（token 无效/过期/重放、密钥错、网络异常）一律抛 CAPTCHA_INVALID，
- * 让 auth 路由拒绝这次注册/登录。约定：token 一次性，Cloudflare 侧对同一 token 二次校验会失败，
- * 天然防重放，无需本地额外记账。
+ * 无效/过期/重放返回 CAPTCHA_INVALID；服务不可用返回受控的 CAPTCHA_UNAVAILABLE。
+ * 生产校验 hostname 和 action，成功后在共享状态中一次性消费 token 摘要。
  *
  * @param remoteIp 可选，透传客户端 IP 给 Cloudflare 做风控（拿不到就不传）。
  */
@@ -39,40 +98,62 @@ export async function verifyTurnstileToken(token: string | undefined, remoteIp?:
   if (!token || token.trim().length === 0) {
     throw new AppError("CAPTCHA_REQUIRED", "Turnstile verification is required", 400);
   }
-  const secret = envString("TURNSTILE_SECRET_KEY", "");
+  if (token.length > 2048) {
+    throw new AppError("CAPTCHA_INVALID", "Human verification is invalid or expired", 400);
+  }
+  const secret = envString("TURNSTILE_SECRET_KEY", "").trim();
   if (!secret) {
-    // 配成 turnstile 模式却没给密钥属于部署错配。生产会在启动期被 production-config 拦下；
-    // 这里是非生产误配的兜底，明确报错而不是静默放行。
-    throw new AppError("CAPTCHA_INVALID", "Turnstile secret key is not configured", 500);
+    throw captchaUnavailable();
   }
 
-  const timeoutMs = Number(process.env.TURNSTILE_TIMEOUT_MS ?? 10_000);
   const body = new URLSearchParams({ secret, response: token.trim() });
   if (remoteIp) {
     body.set("remoteip", remoteIp);
   }
 
-  let response: Response;
+  let payload: TurnstileVerifyResponse | null;
   try {
-    response = await fetch(SITEVERIFY_URL, {
+    const response = await fetch(SITEVERIFY_URL, {
       method: "POST",
-      signal: AbortSignal.timeout(Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 10_000),
+      signal: AbortSignal.timeout(turnstileTimeoutMs()),
       headers: { "Content-Type": "application/x-www-form-urlencoded" },
       body
     });
-  } catch (error) {
-    // 校验服务不可达时 fail-closed：宁可拒绝本次登录/注册，也不放行未验证流量。
-    throw new AppError(
-      "CAPTCHA_INVALID",
-      `Turnstile verification failed: ${error instanceof Error ? error.message : "network error"}`,
-      400
-    );
+    if (!response.ok) {
+      throw captchaUnavailable();
+    }
+    payload = (await response.json()) as TurnstileVerifyResponse | null;
+  } catch {
+    throw captchaUnavailable();
   }
 
-  const payload = (await response.json().catch(() => ({}))) as TurnstileVerifyResponse;
-  if (!response.ok || payload.success !== true) {
-    const codes = Array.isArray(payload["error-codes"]) ? payload["error-codes"].join(",") : "unknown";
-    throw new AppError("CAPTCHA_INVALID", `Turnstile verification rejected (${codes})`, 400);
+  if (payload?.success !== true) {
+    if (
+      Array.isArray(payload?.["error-codes"]) &&
+      payload["error-codes"].some((code) =>
+        ["internal-error", "missing-input-secret", "invalid-input-secret"].includes(code)
+      )
+    ) {
+      throw captchaUnavailable();
+    }
+    throw new AppError("CAPTCHA_INVALID", "Human verification is invalid or expired", 400);
+  }
+  if (
+    process.env.NODE_ENV === "production" &&
+    (payload.hostname !== productionHostname() || payload.action !== "auth")
+  ) {
+    throw new AppError("CAPTCHA_INVALID", "Human verification is invalid or expired", 400);
+  }
+
+  let consumed: boolean;
+  try {
+    const digest = createHash("sha256").update(token.trim()).digest("hex");
+    consumed = await runtimeState.consumeTurnstileToken(digest, TOKEN_TTL_MS);
+  } catch {
+    throw captchaUnavailable();
+  }
+  if (!consumed) {
+    throw new AppError("CAPTCHA_INVALID", "Human verification is invalid or expired", 400);
   }
 }
 
@@ -80,11 +161,15 @@ export async function verifyTurnstileToken(token: string | undefined, remoteIp?:
  * 下发给前端的 Turnstile 客户端配置。
  *
  * siteKey 是公开值（本来就要嵌进前端页面），可安全下发；secret 只在服务端用。
- * builtin 模式返回 enabled:false，前端据此回退到内置 SVG 验证码。
+ * builtin 模式返回 enabled:false，仅供非生产环境使用。
  */
 export function turnstileConfigForClient(): { enabled: boolean; siteKey: string } {
   if (captchaMode() !== "turnstile") {
     return { enabled: false, siteKey: "" };
   }
-  return { enabled: true, siteKey: envString("TURNSTILE_SITE_KEY", "") };
+  const siteKey = envString("TURNSTILE_SITE_KEY", "").trim();
+  if (!siteKey) {
+    throw captchaUnavailable();
+  }
+  return { enabled: true, siteKey };
 }

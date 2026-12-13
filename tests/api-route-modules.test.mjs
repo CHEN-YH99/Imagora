@@ -1,21 +1,225 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { relative } from "node:path";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import Fastify from "fastify";
-import { JsonStore } from "../packages/database/dist/index.js";
+import { JsonStore, hashPassword, verifyPassword } from "../packages/database/dist/index.js";
 import { createEmptyStoreData } from "../packages/database/dist/prisma-store-persistence.js";
-import { AppError } from "../packages/shared/dist/index.js";
+import { AppError, publicUser } from "../packages/shared/dist/index.js";
+import { z } from "zod";
 import { addDays, envNumber } from "../apps/api/dist/runtime.js";
 import { referenceUploadSchema } from "../apps/api/dist/schemas.js";
 import { extensionForMime, inspectReferenceUpload } from "../apps/api/dist/image-upload.js";
 import { registerGenerationRoutes } from "../apps/api/dist/routes/generation.js";
+import { registerAuthRoutes } from "../apps/api/dist/routes/auth.js";
+import * as authRuntime from "../apps/api/dist/auth-runtime.js";
+import * as captchaRuntime from "../apps/api/dist/captcha-runtime.js";
+import * as turnstileRuntime from "../apps/api/dist/turnstile-runtime.js";
+import * as schemas from "../apps/api/dist/schemas.js";
+import { envString } from "../apps/api/dist/runtime.js";
+import { runtimeState } from "../apps/api/dist/runtime-state.js";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
 
 const root = process.cwd();
+
+test("production auth hides SVG captcha and rejects proof bypasses before writing accounts or sessions", async (t) => {
+  const fixture = await createTurnstileAuthFixture(t);
+  const config = await fixture.app.inject({ method: "GET", url: "/api/auth/captcha-config" });
+  assert.equal(config.statusCode, 200);
+  assert.deepEqual(config.json().data, {
+    mode: "turnstile",
+    turnstile: { enabled: true, siteKey: "0x4AAAAAAAAAAAAAAAAAAAAA" }
+  });
+  assert.doesNotMatch(config.body, /0x4BBBBBBBB/);
+  for (const request of [
+    { method: "GET", url: "/api/auth/captcha" },
+    { method: "POST", url: "/api/auth/captcha/verify", payload: {} }
+  ]) {
+    const response = await fixture.app.inject(request);
+    assert.equal(response.statusCode, 404);
+    assert.equal(response.json().error.code, "CAPTCHA_DISABLED");
+    assert.doesNotMatch(response.body, /imageSvg|answerHash/);
+  }
+  assert.throws(captchaRuntime.createCaptchaChallenge, { code: "CAPTCHA_DISABLED" });
+  await assert.rejects(captchaRuntime.verifyCaptchaVerifications([randomUUID(), randomUUID()]), {
+    code: "CAPTCHA_DISABLED"
+  });
+  const bypasses = [
+    fixture.register({}),
+    fixture.login({ captchaVerificationIds: [randomUUID(), randomUUID()] }),
+    fixture.register({ turnstileToken: "x".repeat(2049) }),
+    fixture.login({ turnstileToken: "x".repeat(2049) })
+  ];
+  const responses = await Promise.all(bypasses);
+  assert.deepEqual(
+    responses.map((response) => response.statusCode),
+    [400, 400, 400, 400]
+  );
+  assert.deepEqual(
+    responses.map((response) => response.json().error.code),
+    ["CAPTCHA_REQUIRED", "CAPTCHA_REQUIRED", "VALIDATION_ERROR", "VALIDATION_ERROR"]
+  );
+  assert.equal(fixture.writes(), 0);
+  assert.equal(fixture.data.users.length, 0);
+  assert.equal(fixture.data.sessions.length, 0);
+  assert.equal(fixture.data.creditLedgerEntries.length, 0);
+});
+
+test("Turnstile auth rejects upstream failures safely and grants welcome credits once for a concurrent token", async (t) => {
+  const fixture = await createTurnstileAuthFixture(t);
+  const upstreamSecret = "synthetic-secret-never-expose";
+  t.mock.method(globalThis, "fetch", async () => {
+    throw new Error(upstreamSecret);
+  });
+  const failed = await fixture.register({ turnstileToken: randomUUID() });
+  assert.equal(failed.statusCode, 503);
+  assert.equal(failed.json().error.code, "CAPTCHA_UNAVAILABLE");
+  assert.doesNotMatch(failed.body, /synthetic-secret|0x4BBBBBBBB/);
+  assert.equal(fixture.writes(), 0);
+  t.mock.method(
+    globalThis,
+    "fetch",
+    async () => new Response(JSON.stringify({ success: true, hostname: "imagora.example", action: "auth" }))
+  );
+  const token = randomUUID();
+  const responses = await Promise.all(Array.from({ length: 8 }, () => fixture.register({ turnstileToken: token })));
+  assert.equal(responses.filter((response) => response.statusCode === 201).length, 1);
+  assert.equal(responses.filter((response) => response.json().error?.code === "CAPTCHA_INVALID").length, 7);
+  assert.equal(fixture.writes(), 1);
+  assert.equal(fixture.data.users.length, 1);
+  assert.equal(fixture.data.sessions.length, 1);
+  assert.equal(fixture.data.creditAccounts[0].balance, 120);
+  assert.equal(fixture.data.creditLedgerEntries.length, 1);
+  const created = responses.find((response) => response.statusCode === 201);
+  assert.equal(created.json().data.user.passwordHash, undefined);
+  assert.match(created.headers["set-cookie"], /HttpOnly/);
+  assert.match(created.headers["set-cookie"], /Secure/);
+  assert.match(created.headers["set-cookie"], /SameSite=Strict/);
+  const replay = await fixture.login({ turnstileToken: token });
+  assert.equal(replay.statusCode, 400);
+  assert.equal(replay.json().error.code, "CAPTCHA_INVALID");
+  assert.equal(fixture.writes(), 1);
+});
+
+test("old login retry cookies cannot bypass Turnstile and newly verified retries keep a finite allowance", async (t) => {
+  const fixture = await createTurnstileAuthFixture(t);
+  const legacyToken = randomUUID();
+  await runtimeState.setLoginAttempt(legacyToken, 5, 300_000);
+  const oldCookie = "imagora_login_attempt=" + legacyToken;
+  const legacy = await fixture.login({}, oldCookie);
+  assert.equal(legacy.statusCode, 400);
+  assert.equal(legacy.json().error.code, "CAPTCHA_REQUIRED");
+  assert.equal(fixture.writes(), 0);
+  const fetchMock = t.mock.method(
+    globalThis,
+    "fetch",
+    async () => new Response(JSON.stringify({ success: true, hostname: "imagora.example", action: "auth" }))
+  );
+  assert.equal((await fixture.register({ turnstileToken: randomUUID() })).statusCode, 201);
+  const firstFailure = await fixture.login({ password: "WrongPassword123", turnstileToken: randomUUID() });
+  assert.equal(firstFailure.statusCode, 401);
+  assert.equal(firstFailure.json().error.code, "INVALID_CREDENTIALS");
+  const cookie = String(firstFailure.headers["set-cookie"]).split(";")[0];
+  assert.match(cookie, /^imagora_login_attempt=[0-9a-f-]{36}$/);
+  for (let index = 0; index < 2; index += 1) {
+    const retry = await fixture.login({ password: "WrongPassword123" }, cookie);
+    assert.equal(retry.statusCode, 401);
+    assert.equal(retry.json().error.code, "INVALID_CREDENTIALS");
+  }
+  const exhausted = await fixture.login({}, cookie);
+  assert.equal(exhausted.statusCode, 400);
+  assert.equal(exhausted.json().error.code, "CAPTCHA_REQUIRED");
+  assert.equal(
+    fetchMock.mock.callCount(),
+    2,
+    "finite password retries should reuse only the verified server-side allowance"
+  );
+  const sessionCount = fixture.data.sessions.length;
+  const success = await fixture.login({ turnstileToken: randomUUID() }, cookie);
+  assert.equal(success.statusCode, 200);
+  assert.equal(fixture.data.sessions.length, sessionCount + 1);
+  assert.match(String(success.headers["set-cookie"]), /imagora_login_attempt=;/);
+  assert.match(String(success.headers["set-cookie"]), /imagora_session=/);
+  assert.equal(fetchMock.mock.callCount(), 3);
+});
+
+async function createTurnstileAuthFixture(t) {
+  const values = {
+    NODE_ENV: "production",
+    CAPTCHA_PROVIDER: "turnstile",
+    TURNSTILE_SITE_KEY: "0x4AAAAAAAAAAAAAAAAAAAAA",
+    TURNSTILE_SECRET_KEY: "0x4BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+    WEB_ORIGIN: "https://imagora.example",
+    LOGIN_ATTEMPT_MAX_TRIES: "2",
+    LOGIN_ATTEMPT_COOKIE_NAME: "imagora_login_attempt",
+    SESSION_COOKIE_NAME: "imagora_session",
+    SESSION_COOKIE_SAMESITE: "Strict",
+    SESSION_COOKIE_SECURE: "true",
+    EXPOSE_CAPTCHA_ANSWER_FOR_TESTS: "true"
+  };
+  const previous = new Map(Object.keys(values).map((name) => [name, process.env[name]]));
+  Object.assign(process.env, values);
+  t.after(() => {
+    for (const [name, value] of previous) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  });
+  const app = Fastify();
+  t.after(() => app.close());
+  const data = createEmptyStoreData();
+  let writes = 0;
+  const store = {
+    update: async (mutate) => {
+      writes += 1;
+      return mutate(data);
+    }
+  };
+  app.setErrorHandler((error, request, reply) => {
+    const validationError = error instanceof z.ZodError;
+    reply
+      .status(validationError ? 400 : (error.statusCode ?? 500))
+      .send({ error: { code: validationError ? "VALIDATION_ERROR" : error.code, message: error.message } });
+  });
+  registerAuthRoutes(app, {
+    ...authRuntime,
+    ...captchaRuntime,
+    ...turnstileRuntime,
+    ...schemas,
+    AppError,
+    addDays,
+    createHash,
+    envNumber,
+    envString,
+    hashPassword,
+    publicUser,
+    randomUUID,
+    verifyPassword,
+    z,
+    store,
+    envelope: (request, data) => ({ data }),
+    buildVerificationEmail: (input) => input,
+    mailer: { sendEmail: async () => undefined }
+  });
+  const credentials = { email: randomUUID() + "@example.test", password: "SecurePass123" };
+  return {
+    app,
+    data,
+    writes: () => writes,
+    register: (overrides) =>
+      app.inject({ method: "POST", url: "/api/auth/register", payload: { ...credentials, ...overrides } }),
+    login: (overrides, cookie) =>
+      app.inject({
+        method: "POST",
+        url: "/api/auth/login",
+        payload: { ...credentials, ...overrides },
+        headers: cookie ? { cookie } : {}
+      })
+  };
+}
 
 async function readProjectFile(path) {
   return readFile(join(root, path), "utf8");

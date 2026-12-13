@@ -5,6 +5,7 @@ import { appendSetCookie, cookieValue, serializeCookie, sessionCookieSameSite } 
 import { runtimeState, type CaptchaChallengeState } from "./runtime-state.js";
 import { captchaRequiredRounds } from "./schemas.js";
 import { envBool, envNumber } from "./runtime.js";
+import { captchaMode } from "./turnstile-runtime.js";
 
 export interface CaptchaSelection {
   x: number;
@@ -47,6 +48,7 @@ export function createCaptchaChallenge(): {
   imageSvg: string;
   targetLabel: string;
 } {
+  requireBuiltinCaptcha();
   const target = captchaOptions[Math.floor(Math.random() * captchaOptions.length)] ?? captchaOptions[0];
   const targetCount = 2 + Math.floor(Math.random() * 3);
   const targetIndexes = pickUniqueIndexes(captchaColumns * captchaRows, targetCount);
@@ -134,6 +136,7 @@ export async function saveCaptchaChallenge(
 }
 
 export async function verifyCaptchaChallenge(captchaId: string, captchaSelections: CaptchaSelection[]): Promise<void> {
+  requireBuiltinCaptcha();
   const challenge = await withRuntimeState(() => runtimeState.consumeCaptchaChallenge(captchaId));
   if (!challenge || new Date(challenge.expiresAt).getTime() <= Date.now()) {
     throw new AppError("CAPTCHA_INVALID", "Image verification is invalid or expired", 400);
@@ -153,6 +156,7 @@ export async function saveCaptchaVerification(verificationId: string, ttlMs: num
 }
 
 export async function verifyCaptchaVerifications(verificationIds: string[]): Promise<void> {
+  requireBuiltinCaptcha();
   const uniqueIds = new Set(verificationIds);
   if (uniqueIds.size !== captchaRequiredRounds) {
     throw new AppError("CAPTCHA_INVALID", "Image verification is invalid or expired", 400);
@@ -194,6 +198,12 @@ export function exposeCaptchaAnswerForTests(): boolean {
   return process.env.NODE_ENV !== "production" && envBool("EXPOSE_CAPTCHA_ANSWER_FOR_TESTS", false);
 }
 
+function requireBuiltinCaptcha(): void {
+  if (captchaMode() !== "builtin") {
+    throw new AppError("CAPTCHA_DISABLED", "Built-in image verification is disabled", 404);
+  }
+}
+
 // 登录尝试令牌名，随会话 cookie 名派生，避免命名冲突。
 function loginAttemptCookieName(): string {
   return process.env.LOGIN_ATTEMPT_COOKIE_NAME ?? "imagora_login_attempt";
@@ -207,12 +217,17 @@ function loginAttemptTtlMs(): number {
   return envNumber("LOGIN_ATTEMPT_TTL_SECONDS", 300) * 1000;
 }
 
+// Version the server-side ID so cookies issued by the old verification flow cannot bypass Turnstile.
+function loginAttemptStateId(token: string): string {
+  return captchaMode() === "turnstile" ? `turnstile:v2:${token}` : token;
+}
+
 // 验证码验过后签发一个带额度的登录尝试令牌，允许在有效期内多次尝试密码而无需重做图片验证。
 export async function issueLoginAttempt(reply: FastifyReply): Promise<void> {
   const token = randomUUID();
   const ttlMs = loginAttemptTtlMs();
   const expiresAtMs = Date.now() + ttlMs;
-  await withRuntimeState(() => runtimeState.setLoginAttempt(token, loginAttemptMaxTries(), ttlMs));
+  await withRuntimeState(() => runtimeState.setLoginAttempt(loginAttemptStateId(token), loginAttemptMaxTries(), ttlMs));
   appendSetCookie(
     reply,
     serializeCookie(loginAttemptCookieName(), token, {
@@ -231,7 +246,7 @@ export async function consumeLoginAttempt(request: FastifyRequest): Promise<bool
   if (!token) {
     return false;
   }
-  return withRuntimeState(() => runtimeState.consumeLoginAttempt(token));
+  return withRuntimeState(() => runtimeState.consumeLoginAttempt(loginAttemptStateId(token)));
 }
 
 // 登录成功或需要强制重验时，清掉当前尝试令牌及其 cookie。
@@ -240,7 +255,7 @@ export async function clearLoginAttempt(request: FastifyRequest, reply: FastifyR
   if (!token) {
     return;
   }
-  await withRuntimeState(() => runtimeState.deleteLoginAttempt(token));
+  await withRuntimeState(() => runtimeState.deleteLoginAttempt(loginAttemptStateId(token)));
   appendSetCookie(
     reply,
     serializeCookie(loginAttemptCookieName(), "", {

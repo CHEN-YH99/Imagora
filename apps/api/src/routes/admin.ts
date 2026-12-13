@@ -163,6 +163,7 @@ export function registerAdminRoutes(app: ApiRouteApp, context: ApiRouteContext):
     refundOrderWithProvider,
     routeLabel,
     requireAdmin,
+    requireAdminSession,
     requireSession,
     runGenerationMaintenance,
     runOrderMaintenance,
@@ -318,20 +319,20 @@ export function registerAdminRoutes(app: ApiRouteApp, context: ApiRouteContext):
   }
 
   app.get("/api/admin/generation/models", async (request, reply) => {
-    const { user } = await requireAdmin(request);
+    const { user } = await requireAdminSession(request);
     reply.header("Cache-Control", "no-store");
     return envelope(request, await imageModelAdminSnapshot(request, user.id));
   });
 
   app.get("/api/admin/generation/channels", async (request, reply) => {
-    await requireAdmin(request);
+    await requireAdminSession(request);
     reply.header("Cache-Control", "no-store");
     await refreshManagedImageChannels({ syncDiscovery: false });
     return envelope(request, { channels: await persistentImageChannelSnapshot() });
   });
 
   app.post("/api/admin/generation/channels", async (request, reply) => {
-    const { user: admin } = await requireAdmin(request);
+    const { user: admin } = await requireAdminSession(request);
     const input = persistentImageChannelCreateSchema.parse(request.body);
     reply.header("Cache-Control", "no-store");
     await assertPersistentImageChannelNameAvailable(input.name);
@@ -369,7 +370,7 @@ export function registerAdminRoutes(app: ApiRouteApp, context: ApiRouteContext):
   });
 
   app.patch("/api/admin/generation/channels/:channelName", async (request, reply) => {
-    const { user: admin } = await requireAdmin(request);
+    const { user: admin } = await requireAdminSession(request);
     const { channelName } = persistentImageChannelParamSchema.parse(request.params);
     const input = persistentImageChannelPatchSchema.parse(request.body);
     reply.header("Cache-Control", "no-store");
@@ -452,7 +453,7 @@ export function registerAdminRoutes(app: ApiRouteApp, context: ApiRouteContext):
   });
 
   app.post("/api/admin/generation/channels/:channelName/test", async (request, reply) => {
-    const { user: admin } = await requireAdmin(request);
+    const { user: admin } = await requireAdminSession(request);
     const { channelName } = persistentImageChannelParamSchema.parse(request.params);
     reply.header("Cache-Control", "no-store");
     const current = (await imageChannelConfigStore.read()).find(
@@ -503,7 +504,7 @@ export function registerAdminRoutes(app: ApiRouteApp, context: ApiRouteContext):
   });
 
   app.delete("/api/admin/generation/channels/:channelName", async (request, reply) => {
-    const { user: admin } = await requireAdmin(request);
+    const { user: admin } = await requireAdminSession(request);
     const { channelName } = persistentImageChannelParamSchema.parse(request.params);
     reply.header("Cache-Control", "no-store");
     const deleted = await imageChannelConfigStore.deletePersistent(channelName);
@@ -516,7 +517,7 @@ export function registerAdminRoutes(app: ApiRouteApp, context: ApiRouteContext):
   });
 
   app.post("/api/admin/generation/channel", async (request, reply) => {
-    const { user: admin } = await requireAdmin(request);
+    const { user: admin } = await requireAdminSession(request);
     const input = customImageChannelInputSchema.parse(request.body);
     reply.header("Cache-Control", "no-store");
     if (request.headers["x-image-channel-lease"] !== input.leaseId) {
@@ -622,7 +623,7 @@ export function registerAdminRoutes(app: ApiRouteApp, context: ApiRouteContext):
   });
 
   app.post("/api/admin/generation/channel/heartbeat", async (request, reply) => {
-    const { user } = await requireAdmin(request);
+    const { user } = await requireAdminSession(request);
     const { leaseId } = imageChannelLeaseSchema.parse(request.body);
     const active = await imageChannelConfigStore.renewTemporary(
       imageChannelLeaseOwner(user.id, leaseId),
@@ -642,7 +643,7 @@ export function registerAdminRoutes(app: ApiRouteApp, context: ApiRouteContext):
   });
 
   app.post("/api/admin/generation/models/refresh", async (request) => {
-    const { user: admin } = await requireAdmin(request);
+    const { user: admin } = await requireAdminSession(request);
     await refreshManagedImageChannels();
     const discovery = await imageModelDiscovery.refresh();
     const catalog = await imageModelAdminSnapshot(request, admin.id);
@@ -666,7 +667,7 @@ export function registerAdminRoutes(app: ApiRouteApp, context: ApiRouteContext):
   });
 
   app.get("/api/admin/dashboard", async (request) => {
-    await requireAdmin(request);
+    await requireAdminSession(request);
     return store.update((data) => {
       runOrderMaintenance(data);
       const paidRevenueCents = data.orders
@@ -693,7 +694,7 @@ export function registerAdminRoutes(app: ApiRouteApp, context: ApiRouteContext):
   });
 
   app.get("/api/admin/metrics", async (request) => {
-    await requireAdmin(request);
+    await requireAdminSession(request);
     const http = await httpMetricsSnapshot();
     return store.update((data) => {
       const maintenance = runOrderMaintenance(data);
@@ -717,7 +718,7 @@ export function registerAdminRoutes(app: ApiRouteApp, context: ApiRouteContext):
   });
 
   app.post("/api/admin/maintenance/reconcile", async (request) => {
-    const { user: admin } = await requireAdmin(request);
+    const { user: admin } = await requireAdminSession(request);
     const input = adminReasonSchema.parse(request.body ?? {});
     return store.update((data) => {
       const maintenance = runOrderMaintenance(data);
@@ -737,7 +738,7 @@ export function registerAdminRoutes(app: ApiRouteApp, context: ApiRouteContext):
   });
 
   app.post("/api/admin/maintenance/reconcile-generation", async (request) => {
-    const { user: admin } = await requireAdmin(request);
+    const { user: admin } = await requireAdminSession(request);
     const input = adminReasonSchema.parse(request.body ?? {});
     return store.update((data) => {
       const maintenance = runGenerationMaintenance(data, generationMaintenanceOptions());
@@ -776,7 +777,7 @@ export function registerAdminRoutes(app: ApiRouteApp, context: ApiRouteContext):
   });
 
   app.get("/api/admin/users/:userId", async (request) => {
-    await requireAdmin(request);
+    await requireAdminSession(request);
     const { userId } = userParamSchema.parse(request.params);
     const data = await store.read();
     const user = mustFindUser(data, userId);
@@ -807,7 +808,7 @@ export function registerAdminRoutes(app: ApiRouteApp, context: ApiRouteContext):
   });
 
   app.patch("/api/admin/users/:userId/status", async (request) => {
-    const { user: admin } = await requireAdmin(request);
+    const { user: admin } = await requireAdminSession(request);
     const { userId } = userParamSchema.parse(request.params);
     const input = adminStatusSchema.parse(request.body);
     return store.update((data) => {
@@ -842,7 +843,7 @@ export function registerAdminRoutes(app: ApiRouteApp, context: ApiRouteContext):
   });
 
   app.post("/api/admin/users/:userId/credits/adjust", async (request) => {
-    const { user: admin } = await requireAdmin(request);
+    const { user: admin } = await requireAdminSession(request);
     const { userId } = userParamSchema.parse(request.params);
     const input = adjustCreditSchema.parse(request.body);
     // 大额人工调整必须显式二次确认，防止误触多敲一个零就发出去
@@ -897,7 +898,7 @@ export function registerAdminRoutes(app: ApiRouteApp, context: ApiRouteContext):
   });
 
   app.get("/api/admin/generation/tasks/:taskId", async (request) => {
-    await requireAdmin(request);
+    await requireAdminSession(request);
     const { taskId } = idParamSchema.parse(request.params);
     const data = await store.read();
     const task = mustFindTask(data, taskId);
@@ -923,7 +924,7 @@ export function registerAdminRoutes(app: ApiRouteApp, context: ApiRouteContext):
   });
 
   app.get("/api/admin/images/:imageId", async (request) => {
-    await requireAdmin(request);
+    await requireAdminSession(request);
     const { imageId } = imageParamSchema.parse(request.params);
     const data = await store.read();
     const image = mustFindImage(data, imageId);
@@ -937,7 +938,7 @@ export function registerAdminRoutes(app: ApiRouteApp, context: ApiRouteContext):
   });
 
   app.patch("/api/admin/images/:imageId/visibility", async (request) => {
-    const { user: admin } = await requireAdmin(request);
+    const { user: admin } = await requireAdminSession(request);
     const { imageId } = imageParamSchema.parse(request.params);
     const input = adminVisibilitySchema.parse(request.body);
     return store.update((data) => {
@@ -976,7 +977,7 @@ export function registerAdminRoutes(app: ApiRouteApp, context: ApiRouteContext):
   });
 
   app.get("/api/admin/orders/:orderId", async (request) => {
-    await requireAdmin(request);
+    await requireAdminSession(request);
     const { orderId } = orderParamSchema.parse(request.params);
     const data = await store.read();
     const order = mustFindOrder(data, orderId);
@@ -992,7 +993,7 @@ export function registerAdminRoutes(app: ApiRouteApp, context: ApiRouteContext):
   // 管理员发起退款：先在事务外调支付方真退款，成功后才落 REFUNDED + 回收积分。
   // 大额（>= 阈值）退款需 confirm 二次确认，避免误点把整笔退出去。
   app.post("/api/admin/orders/:orderId/refund", async (request) => {
-    const { user: admin } = await requireAdmin(request);
+    const { user: admin } = await requireAdminSession(request);
     const { orderId } = orderParamSchema.parse(request.params);
     const input = refundOrderSchema.parse(request.body);
 
@@ -1057,7 +1058,7 @@ export function registerAdminRoutes(app: ApiRouteApp, context: ApiRouteContext):
   });
 
   app.post("/api/admin/plans", async (request, reply) => {
-    const { user: admin } = await requireAdmin(request);
+    const { user: admin } = await requireAdminSession(request);
     const input = adminPlanSchema.parse(request.body);
     return store.update((data) => {
       const now = new Date().toISOString();
@@ -1080,7 +1081,7 @@ export function registerAdminRoutes(app: ApiRouteApp, context: ApiRouteContext):
   });
 
   app.patch("/api/admin/plans/:planId", async (request) => {
-    const { user: admin } = await requireAdmin(request);
+    const { user: admin } = await requireAdminSession(request);
     const { planId } = planParamSchema.parse(request.params);
     const input = adminPlanPatchSchema.parse(request.body);
     return store.update((data) => {
@@ -1124,7 +1125,7 @@ export function registerAdminRoutes(app: ApiRouteApp, context: ApiRouteContext):
   });
 
   app.post("/api/admin/safety-rules", async (request, reply) => {
-    const { user: admin } = await requireAdmin(request);
+    const { user: admin } = await requireAdminSession(request);
     const input = safetyRuleSchema.parse(request.body);
     return store.update((data) => {
       const now = new Date().toISOString();
@@ -1142,7 +1143,7 @@ export function registerAdminRoutes(app: ApiRouteApp, context: ApiRouteContext):
   });
 
   app.patch("/api/admin/safety-rules/:ruleId", async (request) => {
-    const { user: admin } = await requireAdmin(request);
+    const { user: admin } = await requireAdminSession(request);
     const { ruleId } = safetyRuleParamSchema.parse(request.params);
     const input = safetyRulePatchSchema.parse(request.body);
     return store.update((data) => {
@@ -1168,7 +1169,7 @@ export function registerAdminRoutes(app: ApiRouteApp, context: ApiRouteContext):
   });
 
   app.patch("/api/admin/safety-events/:eventId", async (request) => {
-    const { user: admin } = await requireAdmin(request);
+    const { user: admin } = await requireAdminSession(request);
     const { eventId } = safetyEventParamSchema.parse(request.params);
     const input = safetyEventReviewSchema.parse(request.body);
     return store.update((data) => {
@@ -1247,7 +1248,7 @@ export function registerAdminRoutes(app: ApiRouteApp, context: ApiRouteContext):
   });
 
   app.patch("/api/admin/safety-appeals/:appealId", async (request) => {
-    const { user: admin } = await requireAdmin(request);
+    const { user: admin } = await requireAdminSession(request);
     const { appealId } = safetyAppealParamSchema.parse(request.params);
     const input = safetyAppealReviewSchema.parse(request.body);
     return store.update((data) => {

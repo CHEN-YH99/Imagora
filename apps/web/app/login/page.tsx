@@ -50,6 +50,8 @@ function LoginForm() {
   const [captchaLoading, setCaptchaLoading] = useState(true);
   const [loading, setLoading] = useState(false);
   const [captchaConfig, setCaptchaConfig] = useState<CaptchaConfig | null>(null);
+  const [captchaConfigLoading, setCaptchaConfigLoading] = useState(true);
+  const [captchaConfigReloadKey, setCaptchaConfigReloadKey] = useState(0);
   const [turnstileToken, setTurnstileToken] = useState("");
   const [turnstileResetKey, setTurnstileResetKey] = useState(0);
   const [loginRetryAvailable, setLoginRetryAvailable] = useState(false);
@@ -86,15 +88,32 @@ function LoginForm() {
         }
       })
       .catch(() => {
-        // config 拉取失败：退回内置图片验证码兜底。
         if (!cancelled) {
-          void refreshCaptcha();
+          setCaptchaConfig(null);
+          setCaptchaLoading(false);
+          setMessage("人机验证配置加载失败，请重试。");
+        }
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setCaptchaConfigLoading(false);
         }
       });
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [captchaConfigReloadKey]);
+
+  function reloadCaptchaConfig() {
+    setCaptchaConfig(null);
+    setCaptchaConfigLoading(true);
+    setCaptchaPanelOpen(false);
+    setCaptchaVerificationIds([]);
+    setLoginRetryAvailable(false);
+    setTurnstileToken("");
+    setMessage("");
+    setCaptchaConfigReloadKey((key) => key + 1);
+  }
 
   async function refreshCaptcha() {
     setLoginRetryAvailable(false);
@@ -112,6 +131,10 @@ function LoginForm() {
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (!captchaConfig || captchaConfigLoading) {
+      setMessage("请先加载人机验证配置。");
+      return;
+    }
     const validationMessage = validateLoginForm(email, password, {
       turnstileEnabled,
       turnstileToken,
@@ -141,7 +164,7 @@ function LoginForm() {
         setMessage(error.message);
       } else if (
         error instanceof ApiRequestError &&
-        (error.code === "CAPTCHA_REQUIRED" || error.code === "CAPTCHA_INVALID")
+        (error.code === "CAPTCHA_REQUIRED" || error.code === "CAPTCHA_INVALID" || error.code === "CAPTCHA_UNAVAILABLE")
       ) {
         setLoginRetryAvailable(false);
         setCaptchaVerificationIds([]);
@@ -248,7 +271,16 @@ function LoginForm() {
               required
             />
           </label>
-          {turnstileEnabled && captchaConfig ? (
+          {!captchaConfig ? (
+            <div aria-live="polite" className="space-y-2 text-sm text-white/70">
+              <p>{captchaConfigLoading ? "正在加载人机验证..." : "人机验证配置加载失败。"}</p>
+              {!captchaConfigLoading ? (
+                <button className="focus-ring text-mint" onClick={reloadCaptchaConfig} type="button">
+                  重新加载验证配置
+                </button>
+              ) : null}
+            </div>
+          ) : turnstileEnabled ? (
             <div className="flex flex-col gap-2 rounded-2xl border border-white/12 bg-black/18 p-4">
               <span className="text-sm text-white/70">人机验证</span>
               <TurnstileWidget
@@ -257,9 +289,22 @@ function LoginForm() {
                 onToken={(token) => setTurnstileToken(token ?? "")}
                 onError={() => {
                   setTurnstileToken("");
-                  setMessage("人机验证加载失败，请刷新重试。");
+                  setMessage("人机验证加载失败，请点击重新验证。");
                 }}
               />
+              <button
+                className="focus-ring self-start text-sm text-mint"
+                disabled={loading}
+                onClick={() => {
+                  setLoginRetryAvailable(false);
+                  setTurnstileToken("");
+                  setMessage("");
+                  setTurnstileResetKey((key) => key + 1);
+                }}
+                type="button"
+              >
+                重新验证
+              </button>
             </div>
           ) : (
             <div className="space-y-3 rounded-2xl border border-white/12 bg-black/18 p-4 text-sm text-white/70">
@@ -401,6 +446,8 @@ function LoginForm() {
             type="submit"
             disabled={
               loading ||
+              captchaConfigLoading ||
+              !captchaConfig ||
               !email.trim() ||
               !password ||
               (turnstileEnabled

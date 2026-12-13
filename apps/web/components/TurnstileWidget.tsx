@@ -8,6 +8,7 @@ interface TurnstileApi {
     container: HTMLElement,
     options: {
       sitekey: string;
+      action: "auth";
       callback: (token: string) => void;
       "expired-callback"?: () => void;
       "error-callback"?: () => void;
@@ -38,22 +39,45 @@ function loadTurnstileScript(): Promise<void> {
   if (window.__imagoraTurnstileLoading) {
     return window.__imagoraTurnstileLoading;
   }
-  window.__imagoraTurnstileLoading = new Promise<void>((resolve, reject) => {
+  const scriptLoading = new Promise<void>((resolve, reject) => {
     const existing = document.querySelector<HTMLScriptElement>(`script[src="${SCRIPT_SRC}"]`);
-    if (existing) {
-      existing.addEventListener("load", () => resolve());
-      existing.addEventListener("error", () => reject(new Error("Turnstile script failed to load")));
-      return;
-    }
-    const script = document.createElement("script");
+    const script = existing ?? document.createElement("script");
+    const cleanup = () => {
+      window.clearTimeout(timeout);
+      script.removeEventListener("load", onLoad);
+      script.removeEventListener("error", onError);
+    };
+    const onError = () => {
+      cleanup();
+      script.remove();
+      reject(new Error("Turnstile script failed to load"));
+    };
+    const onLoad = () => {
+      if (!window.turnstile) {
+        onError();
+        return;
+      }
+      cleanup();
+      resolve();
+    };
+    const timeout = window.setTimeout(onError, 15_000);
     script.src = SCRIPT_SRC;
     script.async = true;
     script.defer = true;
-    script.addEventListener("load", () => resolve());
-    script.addEventListener("error", () => reject(new Error("Turnstile script failed to load")));
-    document.head.appendChild(script);
+    script.addEventListener("load", onLoad);
+    script.addEventListener("error", onError);
+    if (!existing) {
+      document.head.appendChild(script);
+    }
   });
-  return window.__imagoraTurnstileLoading;
+  const loading = scriptLoading.catch((error) => {
+    if (window.__imagoraTurnstileLoading === loading) {
+      window.__imagoraTurnstileLoading = undefined;
+    }
+    throw error;
+  });
+  window.__imagoraTurnstileLoading = loading;
+  return loading;
 }
 
 interface TurnstileWidgetProps {
@@ -81,17 +105,25 @@ export function TurnstileWidget({ siteKey, onToken, onError }: TurnstileWidgetPr
         }
         widgetIdRef.current = window.turnstile.render(containerRef.current, {
           sitekey: siteKey,
+          action: "auth",
           theme: "auto",
-          callback: (token: string) => onTokenRef.current(token),
-          "expired-callback": () => onTokenRef.current(null),
+          callback: (token: string) => {
+            if (!cancelled) onTokenRef.current(token);
+          },
+          "expired-callback": () => {
+            if (!cancelled) onTokenRef.current(null);
+          },
           "error-callback": () => {
-            onTokenRef.current(null);
-            onErrorRef.current?.("人机验证加载失败，请刷新后重试。");
+            if (!cancelled) {
+              onTokenRef.current(null);
+              onErrorRef.current?.("人机验证加载失败，请重新验证。");
+            }
           }
         });
       })
       .catch(() => {
         if (!cancelled) {
+          onTokenRef.current(null);
           onErrorRef.current?.("人机验证脚本加载失败，请检查网络后重试。");
         }
       });

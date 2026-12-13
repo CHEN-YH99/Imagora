@@ -43,6 +43,75 @@ test("api rejects bearer session auth in production config", async () => {
   assert.match(result.stderr, /bearer session auth must be disabled/);
 });
 
+test("api rejects unsafe production captcha config before connecting to storage", async (t) => {
+  const port = await reserveUnusedPort();
+  for (const scenario of [
+    {
+      name: "missing provider",
+      overrides: { CAPTCHA_PROVIDER: undefined },
+      expected: /CAPTCHA_PROVIDER must be turnstile/
+    },
+    {
+      name: "builtin provider",
+      overrides: { CAPTCHA_PROVIDER: "builtin" },
+      expected: /CAPTCHA_PROVIDER must be turnstile/
+    },
+    {
+      name: "unknown provider",
+      overrides: { CAPTCHA_PROVIDER: "synthetic-sensitive-provider" },
+      expected: /CAPTCHA_PROVIDER must be turnstile/
+    },
+    {
+      name: "missing site key",
+      overrides: { TURNSTILE_SITE_KEY: undefined },
+      expected: /TURNSTILE_SITE_KEY is required/
+    },
+    {
+      name: "missing secret",
+      overrides: { TURNSTILE_SECRET_KEY: undefined },
+      expected: /TURNSTILE_SECRET_KEY is required/
+    },
+    {
+      name: "public test site key",
+      overrides: { TURNSTILE_SITE_KEY: "1x00000000000000000000AA" },
+      expected: /TURNSTILE_SITE_KEY must be a real/
+    },
+    {
+      name: "public test secret",
+      overrides: { TURNSTILE_SECRET_KEY: "1x0000000000000000000000000000000AA" },
+      expected: /TURNSTILE_SECRET_KEY must be a real/
+    },
+    {
+      name: "placeholder",
+      overrides: { TURNSTILE_SECRET_KEY: "0x4AAAAAAA-replace-secret-key" },
+      expected: /TURNSTILE_SECRET_KEY must be a real/
+    },
+    {
+      name: "invalid timeout",
+      overrides: { TURNSTILE_TIMEOUT_MS: "0" },
+      expected: /TURNSTILE_TIMEOUT_MS must be a positive integer/
+    }
+  ]) {
+    await t.test(scenario.name, async () => {
+      const env = productionApiEnv({
+        DATABASE_URL: `postgresql://captcha:captcha@127.0.0.1:${port}/captcha`,
+        REDIS_URL: `redis://127.0.0.1:${port}`,
+        ...scenario.overrides
+      });
+      for (const [name, value] of Object.entries(scenario.overrides)) {
+        if (value === undefined) delete env[name];
+      }
+      const result = await runProcess(process.execPath, ["apps/api/dist/main.js"], env);
+      assert.notEqual(result.code, 0);
+      assert.match(result.stderr, scenario.expected);
+      assert.doesNotMatch(
+        result.stderr,
+        /synthetic-sensitive-provider|0x4BBBBBBBB|replace-secret-key|1x0000000000000000000000000000000AA/
+      );
+    });
+  }
+});
+
 test("api rejects in-memory runtime state in production config", async () => {
   const env = productionApiEnv({ RUNTIME_STATE_PROVIDER: "memory" });
 
@@ -3412,6 +3481,10 @@ function productionApiEnv(overrides = {}) {
     ...process.env,
     NODE_ENV: "production",
     WEB_ORIGIN: "https://imagora.example",
+    CAPTCHA_PROVIDER: "turnstile",
+    TURNSTILE_SITE_KEY: "0x4AAAAAAAAAAAAAAAAAAAAA",
+    TURNSTILE_SECRET_KEY: "0x4BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+    TURNSTILE_TIMEOUT_MS: "10000",
     DATABASE_URL: "postgresql://imagora:imagora@db.example:5432/imagora",
     REDIS_URL: "redis://redis.example:6379",
     OPENAI_API_KEY: "sk-test",

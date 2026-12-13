@@ -13,6 +13,7 @@ type SameSitePolicy = "Strict" | "Lax" | "None";
 export function createAuthRuntime(store: AuthStore): {
   readRequestSession: (request: FastifyRequest) => Promise<SessionIdentity | null>;
   requireSession: (request: FastifyRequest) => Promise<{ user: User }>;
+  requireAdminSession: (request: FastifyRequest) => Promise<{ user: User }>;
   requireAuth: (request: FastifyRequest) => Promise<{ data: StoreData; user: User }>;
   requireAdmin: (request: FastifyRequest) => Promise<{ data: StoreData; user: User }>;
 } {
@@ -39,31 +40,27 @@ export function createAuthRuntime(store: AuthStore): {
     return { user: session.user };
   }
 
+  async function requireAdminSession(request: FastifyRequest): Promise<{ user: User }> {
+    const { user } = await requireSession(request);
+    if (user.role !== "ADMIN") {
+      throw new AppError("FORBIDDEN", "Admin role is required", 403);
+    }
+    return { user };
+  }
+
   async function requireAuth(request: FastifyRequest): Promise<{ data: StoreData; user: User }> {
-    const token = sessionToken(request);
+    const { user } = await requireSession(request);
     const data = await store.read();
-    const now = new Date();
-    data.sessions = data.sessions.filter((session) => new Date(session.expiresAt) > now);
-    const session = data.sessions.find((item) => item.token === token);
-    if (!session) {
-      throw new AppError("UNAUTHORIZED", "Invalid or expired session", 401);
-    }
-    const user = data.users.find((item) => item.id === session.userId);
-    if (!user || user.status !== "ACTIVE") {
-      throw new AppError("FORBIDDEN", "User is not active", 403);
-    }
     return { data, user };
   }
 
   async function requireAdmin(request: FastifyRequest): Promise<{ data: StoreData; user: User }> {
-    const session = await requireAuth(request);
-    if (session.user.role !== "ADMIN") {
-      throw new AppError("FORBIDDEN", "Admin role is required", 403);
-    }
-    return session;
+    const { user } = await requireAdminSession(request);
+    const data = await store.read();
+    return { data, user };
   }
 
-  return { requireAuth, requireAdmin, requireSession, readRequestSession };
+  return { requireAuth, requireAdmin, requireAdminSession, requireSession, readRequestSession };
 }
 
 export function sessionToken(request: FastifyRequest, optional = false): string {

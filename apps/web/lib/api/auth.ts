@@ -49,7 +49,17 @@ export async function getCurrentUser(options: { force?: boolean } = {}): Promise
 }
 
 export async function getCaptchaConfig(): Promise<CaptchaConfig> {
-  return apiFetch<CaptchaConfig>("/api/auth/captcha-config");
+  const config = await apiFetch<CaptchaConfig>("/api/auth/captcha-config");
+  if (
+    (config?.mode === "builtin" && config.turnstile?.enabled === false) ||
+    (config?.mode === "turnstile" &&
+      config.turnstile?.enabled === true &&
+      typeof config.turnstile.siteKey === "string" &&
+      config.turnstile.siteKey.trim())
+  ) {
+    return config;
+  }
+  throw new Error("人机验证配置加载失败，请重试。");
 }
 
 export async function getLoginCaptcha(): Promise<CaptchaChallenge> {
@@ -77,7 +87,7 @@ export async function login(
       email,
       password,
       captchaVerificationIds: options.captchaVerificationIds,
-      turnstileToken: options.turnstileToken
+      turnstileToken: options.turnstileToken || undefined
     }
   });
   setCurrentUser(result.user);

@@ -150,7 +150,7 @@ validateProductionConfig({ allowBearerSessionAuth, isProduction, requireEmailVer
 
 const store = createStore();
 await store.initialize();
-const { requireAuth, requireAdmin, requireSession, readRequestSession } = createAuthRuntime(store);
+const { requireAuth, requireAdmin, requireAdminSession, requireSession, readRequestSession } = createAuthRuntime(store);
 const { enforceRateLimit } = createRateLimitRuntime(store);
 const mailer = createMailer();
 const alertNotifier = createAlertNotifier({ mailer });
@@ -1887,6 +1887,7 @@ function createRouteContext(): ApiRouteContext {
     registerSchema,
     requestPasswordResetSchema,
     requireAdmin,
+    requireAdminSession,
     requireAuth,
     requireSession,
     resetPasswordSchema,
