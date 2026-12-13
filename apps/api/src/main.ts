@@ -1855,6 +1855,7 @@ function createRouteContext(): ApiRouteContext {
     imageProjectPatchSchema,
     imageQuerySchema,
     imageParamSchema,
+    grantCredits,
     inspectReferenceUpload,
     issueLoginAttempt,
     loginSchema,

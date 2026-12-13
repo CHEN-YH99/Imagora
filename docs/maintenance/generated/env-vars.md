@@ -28,15 +28,15 @@
 | `ALLOW_BEARER_SESSION_AUTH` | `apps/api/src/auth-runtime.ts:85` |
 | `API_BASE_URL` | `infra/scripts/load-smoke.mjs:10`<br>`infra/scripts/load-smoke.mjs:17`<br>`infra/scripts/smoke-test.mjs:9` |
 | `API_BODY_LIMIT_BYTES` | `apps/api/src/main.ts:202`<br>`apps/api/src/main.ts:420` |
-| `API_HOST` | `apps/api/src/main.ts:1956` |
-| `API_NO_LISTEN` | `apps/api/src/main.ts:1945` |
-| `API_PORT` | `apps/api/src/main.ts:1955` |
+| `API_HOST` | `apps/api/src/main.ts:1957` |
+| `API_NO_LISTEN` | `apps/api/src/main.ts:1946` |
+| `API_PORT` | `apps/api/src/main.ts:1956` |
 | `BACKUP_DIR` | `infra/scripts/backup-json-store.mjs:6` |
 | `CAPTCHA_MAX_CHALLENGES` | `apps/api/src/runtime-state.ts:117` |
 | `CAPTCHA_MAX_VERIFICATIONS` | `apps/api/src/runtime-state.ts:138` |
 | `CAPTCHA_PROVIDER` | `apps/api/src/turnstile-runtime.ts:17`<br>`apps/api/src/turnstile-runtime.ts:38` |
-| `CAPTCHA_TTL_SECONDS` | `apps/api/src/routes/auth.ts:67` |
-| `CAPTCHA_VERIFICATION_TTL_SECONDS` | `apps/api/src/routes/auth.ts:97` |
+| `CAPTCHA_TTL_SECONDS` | `apps/api/src/routes/auth.ts:87` |
+| `CAPTCHA_VERIFICATION_TTL_SECONDS` | `apps/api/src/routes/auth.ts:117` |
 | `CREDIT_EXPIRING_SOON_DAYS` | `apps/api/src/main.ts:1704` |
 | `CSRF_ALLOWED_ORIGINS` | `apps/api/src/main.ts:1321` |
 | `DATA_STORE` | `apps/api/src/production-config.ts:50`<br>`apps/worker/src/main.ts:819`<br>`infra/scripts/rotate-image-channel-credentials.mjs:8`<br>`packages/database/src/image-channel-config.ts:98`<br>`packages/database/src/index.ts:191` |
@@ -44,7 +44,7 @@
 | `DEPLOY_ENV_FILE` | `infra/scripts/deploy-local-prod.mjs:6` |
 | `DISABLE_PRISMA_DEV_FALLBACK` | `packages/database/src/index.ts:2157` |
 | `DOWNLOAD_URL_TTL_MINUTES` | `apps/api/src/routes/images.ts:62`<br>`apps/api/src/routes/images.ts:137` |
-| `EMAIL_VERIFICATION_TOKEN_TTL_HOURS` | `apps/api/src/routes/auth.ts:132`<br>`apps/api/src/routes/auth.ts:296`<br>`apps/api/src/routes/auth.ts:543` |
+| `EMAIL_VERIFICATION_TOKEN_TTL_HOURS` | `apps/api/src/routes/auth.ts:152`<br>`apps/api/src/routes/auth.ts:316`<br>`apps/api/src/routes/auth.ts:563` |
 | `EXPOSE_CAPTCHA_ANSWER_FOR_TESTS` | `apps/api/src/captcha-runtime.ts:198` |
 | `FEATURE_DOWNLOADS_ENABLED` | `apps/api/src/main.ts:1265` |
 | `FEATURE_GENERATION_ENABLED` | `apps/api/src/main.ts:1262` |
@@ -111,7 +111,7 @@
 | `ORDER_PENDING_TTL_MINUTES` | `apps/api/src/main.ts:574`<br>`apps/api/src/order-maintenance.ts:168`<br>`apps/api/src/routes/orders.ts:35` |
 | `ORDER_PROVIDER_RECONCILE_INTERVAL_MS` | `apps/api/src/order-maintenance.ts:252` |
 | `P0_EXTERNAL_SMOKE_EVIDENCE` | `infra/scripts/p0-readiness.mjs:60` |
-| `PASSWORD_RESET_TOKEN_TTL_MINUTES` | `apps/api/src/routes/auth.ts:412` |
+| `PASSWORD_RESET_TOKEN_TTL_MINUTES` | `apps/api/src/routes/auth.ts:432` |
 | `PAYMENT_PROVIDER` | `apps/api/src/production-config.ts:57`<br>`packages/payments/src/index.ts:531` |
 | `PG_DUMP_BIN` | `infra/scripts/backup-postgres.mjs:8` |
 | `PG_RESTORE_BIN` | `infra/scripts/restore-postgres.mjs:13` |
@@ -134,7 +134,7 @@
 | `RELEASE_DRILL_ARTIFACT_ROOT` | `infra/scripts/release-drill.mjs:8` |
 | `RELEASE_DRILL_STRICT` | `infra/scripts/release-drill.mjs:9` |
 | `REQUIRE_EMAIL_VERIFICATION` | `apps/api/src/auth-runtime.ts:92`<br>`infra/scripts/release-drill.mjs:92` |
-| `RESEND_VERIFICATION_COOLDOWN_SECONDS` | `apps/api/src/routes/auth.ts:522` |
+| `RESEND_VERIFICATION_COOLDOWN_SECONDS` | `apps/api/src/routes/auth.ts:542` |
 | `RUNTIME_STATE_KEY_PREFIX` | `apps/api/src/runtime-state.ts:107`<br>`packages/ai-providers/src/channel-health.ts:161` |
 | `RUNTIME_STATE_PROVIDER` | `apps/api/src/production-config.ts:178`<br>`apps/api/src/runtime-state.ts:390` |
 | `RUNTIME_STATE_REDIS_COMMAND_TIMEOUT_MS` | `apps/api/src/runtime-state.ts:112`<br>`packages/ai-providers/src/channel-health.ts:168` |
@@ -186,7 +186,7 @@
 | `UPLOAD_MAX_DIMENSION` | `apps/api/src/image-upload.ts:42` |
 | `UPLOAD_REFERENCE_TTL_DAYS` | `apps/api/src/routes/generation.ts:569` |
 | `WEB_BASE_URL` | `infra/scripts/smoke-test.mjs:10` |
-| `WEB_ORIGIN` | `apps/api/src/main.ts:1321`<br>`apps/api/src/routes/auth.ts:163`<br>`apps/api/src/routes/auth.ts:310`<br>`apps/api/src/routes/auth.ts:434`<br>`apps/api/src/routes/auth.ts:554`<br>`apps/api/src/turnstile-runtime.ts:68`<br>`infra/scripts/load-smoke.mjs:137` |
+| `WEB_ORIGIN` | `apps/api/src/main.ts:1321`<br>`apps/api/src/routes/auth.ts:183`<br>`apps/api/src/routes/auth.ts:330`<br>`apps/api/src/routes/auth.ts:454`<br>`apps/api/src/routes/auth.ts:574`<br>`apps/api/src/turnstile-runtime.ts:68`<br>`infra/scripts/load-smoke.mjs:137` |
 | `WECHAT_PAY_API_VERSION` | `packages/payments/src/index.ts:450` |
 | `WORKER_MAINTENANCE_INTERVAL_MS` | `apps/worker/src/main.ts:107` |
 | `WORKER_POLL_INTERVAL_MS` | `apps/worker/src/main.ts:106` |
