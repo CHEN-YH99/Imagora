@@ -492,7 +492,7 @@ test(
   "postgres expiry SQL and scoped writes preserve complete FIFO ledger semantics and idempotency",
   enabled,
   async () => {
-    await fixture(async ({ prisma, store, queries }) => {
+    await fixture(async ({ prisma, store }) => {
       const { selectCreditExpiryUsers } = await import("../packages/database/dist/maintenance-queries.js");
       const { expireCredits } = await import("../packages/shared/dist/index.js");
       const owner = await createUser(prisma);
@@ -531,11 +531,20 @@ test(
       assert.ok(!candidates.includes(other.id));
       assert.deepEqual(candidates, selectCreditExpiryUsers(await store.read(), query));
       const cursor = "cursor' UNION SELECT password_hash FROM users; --";
-      queries.length = 0;
       const cursorQuery = { ...query, afterUserId: cursor, limit: 1 };
-      const result = await store.readCreditExpiryUsers(cursorQuery);
-      assert.ok(!queries[0].query.includes(cursor));
-      assert.ok(queries[0].params.includes(cursor));
+      let queryTimeout;
+      // Prisma query events may arrive after earlier reads have completed.
+      const observedQuery = new Promise((resolve, reject) => {
+        queryTimeout = setTimeout(() => reject(new Error("Cursor query event was not observed")), 5000);
+        prisma.$on("query", (event) => {
+          if (event.params.includes(cursor) || event.query.includes(cursor)) resolve(event);
+        });
+      });
+      const [result, cursorSql] = await Promise.all([store.readCreditExpiryUsers(cursorQuery), observedQuery]).finally(
+        () => clearTimeout(queryTimeout)
+      );
+      assert.ok(!cursorSql.query.includes(cursor));
+      assert.ok(cursorSql.params.includes(cursor));
       assert.deepEqual(result, selectCreditExpiryUsers(await store.read(), cursorQuery));
       const scope = { creditAccounts: { userIds: [owner.id] }, creditLedgerEntries: { userIds: [owner.id] } };
       assert.equal(
