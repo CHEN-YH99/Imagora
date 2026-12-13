@@ -686,7 +686,7 @@ test("generation retries preserve the selected channel and use current model ava
   assert.equal(task.channel, "backup", "Retries must preserve the original channel instead of the current default");
   assert.equal(task.modelName, selectedModel.id);
   assert.equal(task.creditCost, quote.data.creditCost);
-  assert.notEqual(task.creditCost, source.creditCost);
+  assert.equal(task.creditCost, 10);
   assertPublicGenerationTask(task);
   const stored = await readStore(fixture.storePath);
   const persisted = stored.generationTasks.find((entry) => entry.id === task.id);
@@ -2238,7 +2238,7 @@ test("api and worker complete generation and enforce admin safety rules", async 
   }
 });
 
-test("动态目录任务跨进程固化计费与路由，4K 扣双倍且错误分辨率全额退款", async () => {
+test("动态目录任务跨进程固化计费与路由，按张数固定 10 积分且错误分辨率全额退款", async () => {
   const dir = await mkdtemp(join(tmpdir(), "imagora-api-discovery-"));
   const port = await reserveUnusedPort();
   const { createRequire } = await import("node:module");
@@ -2349,7 +2349,7 @@ test("动态目录任务跨进程固化计费与路由，4K 扣双倍且错误�
     const before = await get(baseUrl, "/api/users/me/credits", session);
     const tasks = [];
     for (const model of catalog.data.models) {
-      const expected = model.id.includes("4k") ? 14 : model.id.startsWith("xai:") ? 3 : 7;
+      const expected = 10;
       const input = {
         clientRequestId: randomUUID(),
         prompt: "A quiet coast with warm natural light",
@@ -2404,7 +2404,7 @@ test("动态目录任务跨进程固化计费与路由，4K 扣双倍且错误�
       }
     }
     const backupQuote = await post(baseUrl, "/api/generation/quote", backupInput, session);
-    assert.equal(backupQuote.data.creditCost, 9);
+    assert.equal(backupQuote.data.creditCost, 10);
     const backupCreated = await post(baseUrl, "/api/generation/tasks", backupInput, session);
     assert.equal(backupCreated.data.task.channel, "backup");
     assert.equal(backupCreated.data.task.style, "none");
@@ -2447,7 +2447,7 @@ test("动态目录任务跨进程固化计费与路由，4K 扣双倍且错误�
           },
           session
         );
-        assert.equal(reusedQuote.data.creditCost, 9, "Backup-only models must remain reusable from image metadata");
+        assert.equal(reusedQuote.data.creditCost, 10, "Backup-only models must remain reusable from image metadata");
         const stream = await fetch(baseUrl + "/api/generation/tasks/" + task.id + "/events", {
           headers: sessionHeaders(session),
           signal: AbortSignal.timeout(2000)
@@ -2461,7 +2461,7 @@ test("动态目录任务跨进程固化计费与路由，4K 扣双倍且错误�
     const listed = await get(baseUrl, "/api/generation/tasks?limit=20", session);
     for (const task of listed.data.tasks) assertPublicGenerationTask(task);
     const after = await get(baseUrl, "/api/users/me/credits", session);
-    assert.equal(before.data.account.balance - after.data.account.balance, 57);
+    assert.equal(before.data.account.balance - after.data.account.balance, 80);
     assert.deepEqual(gateway.requests.map((request) => JSON.parse(request.body).model).sort(), [...modelNames].sort());
     assert.equal(backupGateway.requests.length, 1);
     const backupRequest = JSON.parse(backupGateway.requests[0].body);
@@ -2490,7 +2490,7 @@ test("动态目录任务跨进程固化计费与路由，4K 扣双倍且错误�
     );
     const failed = await waitForTask(baseUrl, session, wrongResolution.data.task.id);
     assert.equal(failed.data.task.status, "FAILED");
-    assert.equal(failed.data.task.refundedCredits, 14);
+    assert.equal(failed.data.task.refundedCredits, 10);
     assert.equal(failed.data.task.failureMessage, "图片生成失败，请稍后重试。");
     const refunded = await get(baseUrl, "/api/users/me/credits", session);
     assert.equal(refunded.data.account.balance, after.data.account.balance);
@@ -2588,8 +2588,8 @@ test("api and worker route multiple selected models to their own image gateways"
     const { session } = await login(baseUrl, "demo@imagora.local", "Demo123!");
     const before = await get(baseUrl, "/api/users/me/credits", session);
     for (const choice of [
-      { id: "openai:gpt-image-2", credits: 7, channel: "gpt" },
-      { id: "xai:grok-imagine-image", credits: 3, channel: "grok" }
+      { id: "openai:gpt-image-2", credits: 10, channel: "gpt" },
+      { id: "xai:grok-imagine-image", credits: 10, channel: "grok" }
     ]) {
       const input = {
         clientRequestId: randomUUID(),
@@ -2615,7 +2615,7 @@ test("api and worker route multiple selected models to their own image gateways"
       assert.equal(completed.data.images[0].generationMetadata.channel, choice.channel);
     }
     const after = await get(baseUrl, "/api/users/me/credits", session);
-    assert.equal(before.data.account.balance - after.data.account.balance, 10);
+    assert.equal(before.data.account.balance - after.data.account.balance, 20);
     assert.equal(gptGateway.requests.length, 1);
     assert.equal(grokGateway.requests.length, 1);
     assert.equal(gptGateway.requests[0].authorization, "Bearer fake-gpt-key");

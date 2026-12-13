@@ -46,7 +46,7 @@ import {
 const onePixelPngBase64 =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/p9sAAAAASUVORK5CYII=";
 
-test("provider quote resolves active mock provider model and charges by quality, size, quantity", () => {
+test("provider quote resolves active mock provider model and charges fixed 10 credits per image", () => {
   const previous = snapshotEnv(["IMAGE_PROVIDER_DEFAULT", "IMAGE_MODEL_DEFAULT", "AI_PROVIDER", "OPENAI_IMAGE_MODEL"]);
   try {
     process.env.IMAGE_PROVIDER_DEFAULT = "mock";
@@ -68,7 +68,7 @@ test("provider quote resolves active mock provider model and charges by quality,
     assert.equal(quote.size, "1536x864");
     assert.equal(quote.width, 1536);
     assert.equal(quote.height, 864);
-    assert.equal(quote.creditCost, 14);
+    assert.equal(quote.creditCost, 30);
   } finally {
     restoreEnv(previous);
   }

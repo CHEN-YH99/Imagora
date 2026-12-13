@@ -87,8 +87,13 @@ export const MOCK_MODEL_ID = "mock:default" as const;
 export const SUPPORTED_IMAGE_MODELS = [DEFAULT_OPENAI_MODEL_ID, MOCK_MODEL_ID] as const;
 export const DEFAULT_OPENAI_TIMEOUT_MS = 300_000 as const;
 export const DEFAULT_OPENAI_MAX_RETRIES = 1 as const;
+export const DEFAULT_OPENAI_IMAGE_CONCURRENCY = 4 as const;
+export const DEFAULT_OPENAI_IMAGE_STAGGER_MS = 0 as const;
+const MAX_OPENAI_RATE_LIMIT_RETRIES = 2;
+const MAX_RETRY_AFTER_MS = 15_000;
 export const MIN_PRODUCTION_OPENAI_TIMEOUT_MS = 300_000 as const;
 export const MAX_PRODUCTION_OPENAI_MAX_RETRIES = 1 as const;
+export const FIXED_CREDITS_PER_IMAGE = 10 as const;
 const DEFAULT_OPENAI_REMOTE_IMAGE_TIMEOUT_MS = 60_000;
 const MAX_OPENAI_REMOTE_IMAGE_BYTES = 20 * 1024 * 1024;
 const MAX_OPENAI_JSON_RESPONSE_BYTES = 64 * 1024 * 1024;
@@ -153,6 +158,10 @@ export interface OpenAiImageGenerationProviderOptions {
    * 换渠道重发会双份计费、双份出图。
    */
   failoverOnTimeout?: boolean;
+  /** 单次多图任务允许同时在飞的上游生图请求数（默认 2，防打爆上游并发限流）。 */
+  maxConcurrency?: number;
+  /** 多图并发启动时的错峰间隔（毫秒，默认 350ms）。 */
+  staggerDelayMs?: number;
   onChannelEvent?: (event: ImageChannelEvent) => void;
 }
 
@@ -444,6 +453,8 @@ export class OpenAiImageGenerationProvider implements ImageGenerationProvider {
   private readonly timeoutMs = this.runtimeConfig.timeoutMs;
   private readonly maxRetries = this.runtimeConfig.maxRetries;
   private readonly initialBackoffMs = this.runtimeConfig.initialBackoffMs;
+  private readonly maxConcurrency: number;
+  private readonly staggerDelayMs: number;
 
   constructor(options: OpenAiImageGenerationProviderOptions = {}) {
     this.resolveChannels = options.resolveChannels;
@@ -454,6 +465,14 @@ export class OpenAiImageGenerationProvider implements ImageGenerationProvider {
       throw new Error("OPENAI_API_KEY is required (or configure IMAGE_CHANNELS with at least one enabled channel)");
     }
     this.failoverOnTimeout = options.failoverOnTimeout ?? envBool("IMAGE_CHANNEL_FAILOVER_ON_TIMEOUT", false);
+    this.maxConcurrency = Math.max(
+      1,
+      Math.trunc(options.maxConcurrency ?? envNumber("OPENAI_IMAGE_CONCURRENCY", DEFAULT_OPENAI_IMAGE_CONCURRENCY))
+    );
+    this.staggerDelayMs = Math.max(
+      0,
+      Math.trunc(options.staggerDelayMs ?? envNumber("OPENAI_IMAGE_STAGGER_MS", DEFAULT_OPENAI_IMAGE_STAGGER_MS, true))
+    );
     this.onChannelEvent = options.onChannelEvent;
     this.healthStore =
       options.healthStore ??
@@ -497,31 +516,47 @@ export class OpenAiImageGenerationProvider implements ImageGenerationProvider {
     let providerCostCents = 0;
     let completedImages = 0;
 
-    // 每张独立并发请求与渠道重试，成功图片立即交付；数量由模型上限约束。
-    const outcomes = await Promise.allSettled(
-      Array.from({ length: input.quantity }, async (_, index) => {
-        const attempt = await this.generateSingleImage(input, index, modelConfig, size, quality);
-        if (attempt.requestId) {
-          requestIds.add(attempt.requestId);
+    // 受控并发 + 错峰启动：避免多张图同一毫秒齐射打爆上游单 Key 并发限流，成功图片立即交付。
+    const outcomes: Array<PromiseSettledResult<void>> = new Array(input.quantity);
+    const workerCount = Math.min(input.quantity, this.maxConcurrency);
+    let nextIndex = 0;
+
+    await Promise.all(
+      Array.from({ length: workerCount }, async (_, slot) => {
+        if (slot > 0 && this.staggerDelayMs > 0) {
+          await sleep(slot * this.staggerDelayMs);
         }
-        usedChannels[index] = attempt.channel.name;
-        providerCostCents += channelCostCentsPerImage(
-          attempt.channel,
-          modelConfig,
-          input.quality,
-          openAiSize(input.width, input.height)
-        );
-        const image: ProviderImage = {
-          bytes: attempt.image.bytes,
-          mimeType: attempt.image.mimeType,
-          width: input.width,
-          height: input.height,
-          index
-        };
-        completedImages += 1;
-        notifyGenerationProgress(() => input.onProgress?.({ completedImages, totalImages: input.quantity }));
-        await input.onImage?.(image);
-        images.push(image);
+        while (nextIndex < input.quantity) {
+          const index = nextIndex;
+          nextIndex += 1;
+          try {
+            const attempt = await this.generateSingleImage(input, index, modelConfig, size, quality);
+            if (attempt.requestId) {
+              requestIds.add(attempt.requestId);
+            }
+            usedChannels[index] = attempt.channel.name;
+            providerCostCents += channelCostCentsPerImage(
+              attempt.channel,
+              modelConfig,
+              input.quality,
+              openAiSize(input.width, input.height)
+            );
+            const image: ProviderImage = {
+              bytes: attempt.image.bytes,
+              mimeType: attempt.image.mimeType,
+              width: input.width,
+              height: input.height,
+              index
+            };
+            completedImages += 1;
+            notifyGenerationProgress(() => input.onProgress?.({ completedImages, totalImages: input.quantity }));
+            await input.onImage?.(image);
+            images.push(image);
+            outcomes[index] = { status: "fulfilled", value: undefined };
+          } catch (reason) {
+            outcomes[index] = { status: "rejected", reason };
+          }
+        }
       })
     );
 
@@ -825,13 +860,33 @@ export class OpenAiImageGenerationProvider implements ImageGenerationProvider {
         return await this.performRequest(channel, body, quantity, onStage, signal);
       } catch (error) {
         const providerError = normalizeProviderError(error, this.name);
-        if (channel.protocol?.polling || !shouldRetryOpenAiRequest(providerError) || attempt >= this.maxRetries) {
+        const allowedRetries =
+          providerError.code === "PROVIDER_RATE_LIMITED" && this.maxRetries > 0
+            ? Math.max(this.maxRetries, MAX_OPENAI_RATE_LIMIT_RETRIES)
+            : this.maxRetries;
+        if (channel.protocol?.polling || !shouldRetryOpenAiRequest(providerError) || attempt >= allowedRetries) {
           throw providerError;
         }
         attempt += 1;
-        await sleep(this.initialBackoffMs * 2 ** (attempt - 1));
+        await sleep(this.resolveRetryDelayMs(providerError, attempt));
       }
     }
+  }
+
+  private resolveRetryDelayMs(error: ProviderError, attempt: number): number {
+    if (error.code === "PROVIDER_RATE_LIMITED") {
+      const retryAfterMs =
+        isRecord(error.details) && typeof error.details.retryAfterMs === "number"
+          ? error.details.retryAfterMs
+          : undefined;
+      if (retryAfterMs !== undefined && Number.isFinite(retryAfterMs) && retryAfterMs >= 0) {
+        return Math.min(retryAfterMs, MAX_RETRY_AFTER_MS);
+      }
+      const baseMs = this.initialBackoffMs >= 100 ? Math.max(this.initialBackoffMs, 1500) : this.initialBackoffMs;
+      const jitterMs = this.initialBackoffMs >= 100 ? Math.floor(Math.random() * 400) : 0;
+      return Math.min(baseMs * 2 ** (attempt - 1) + jitterMs, MAX_RETRY_AFTER_MS);
+    }
+    return this.initialBackoffMs * 2 ** (attempt - 1);
   }
 
   private async performRequest(
@@ -922,7 +977,7 @@ export class OpenAiImageGenerationProvider implements ImageGenerationProvider {
       payload = {};
     }
     if (!response.ok) {
-      throw mapOpenAiError(response.status, payload, this.name);
+      throw mapOpenAiError(response.status, payload, this.name, parseRetryAfterMs(response.headers.get("retry-after")));
     }
 
     return payload;
@@ -1120,12 +1175,10 @@ export function quoteImageGeneration(input: QuoteImageGenerationInput): ImageGen
   const dimension = aspectRatioDimensions[input.aspectRatio];
   const size = openAiSize(dimension.width, dimension.height);
   const quality = openAiQuality(input.quality);
-  const modelUnitCost =
-    config.quantityMultiplier * config.qualityMultiplier[input.quality] * config.sizeMultiplier[size];
-  // 供应商成本随质量/尺寸缩放，与计费口径一致，便于后续毛利核算
+  // 供应商成本随质量/尺寸缩放，便于后续毛利核算；用户积分统一按张数固定 10 积分/张计费。
   const providerCostPerImage =
     config.costCentsPerImage * config.qualityMultiplier[input.quality] * config.sizeMultiplier[size];
-  const creditCost = Math.ceil(modelUnitCost * input.quantity) * (config.creditMultiplier ?? 1);
+  const creditCost = input.quantity * FIXED_CREDITS_PER_IMAGE;
   const providerCostCents = Math.round(providerCostPerImage * input.quantity);
   if (!Number.isSafeInteger(creditCost) || creditCost < 1 || !Number.isSafeInteger(providerCostCents)) {
     throw new ProviderError("PROVIDER_BAD_RESPONSE", "所选模型的计费配置无效，请联系管理员。", {
@@ -2039,7 +2092,27 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
 }
 
-function mapOpenAiError(status: number, payload: OpenAiImageResponse, provider: SupportedProviderName): ProviderError {
+function parseRetryAfterMs(headerValue: string | null): number | undefined {
+  if (!headerValue) return undefined;
+  const trimmed = headerValue.trim();
+  if (!trimmed) return undefined;
+  const seconds = Number(trimmed);
+  if (Number.isFinite(seconds) && seconds >= 0) {
+    return Math.min(Math.round(seconds * 1000), MAX_RETRY_AFTER_MS);
+  }
+  const timestamp = Date.parse(trimmed);
+  if (Number.isFinite(timestamp)) {
+    return Math.min(Math.max(0, timestamp - Date.now()), MAX_RETRY_AFTER_MS);
+  }
+  return undefined;
+}
+
+function mapOpenAiError(
+  status: number,
+  payload: OpenAiImageResponse,
+  provider: SupportedProviderName,
+  retryAfterMs?: number
+): ProviderError {
   const code = typeof payload.error?.code === "string" ? payload.error.code.toLowerCase() : "";
   const type = typeof payload.error?.type === "string" ? payload.error.type.toLowerCase() : "";
   const statusCode = status;
@@ -2070,7 +2143,8 @@ function mapOpenAiError(status: number, payload: OpenAiImageResponse, provider: 
     return new ProviderError("PROVIDER_RATE_LIMITED", "图像供应商请求过于频繁。", {
       retryable: true,
       provider,
-      statusCode
+      statusCode,
+      ...(retryAfterMs !== undefined ? { details: { retryAfterMs } } : {})
     });
   }
 
