@@ -500,7 +500,9 @@ test("closing a temporary lease allows issued concurrent requests and prevents l
   channels = [channel];
   const provider = new OpenAiImageGenerationProvider({
     resolveChannels: () => channels,
-    healthStore: createChannelHealthStore({ provider: "memory" })
+    healthStore: createChannelHealthStore({ provider: "memory" }),
+    maxConcurrency: 4,
+    staggerDelayMs: 0
   });
   try {
     const result = await provider.generateImage({
@@ -628,7 +630,9 @@ test(
       channels: [
         { name: "concurrent", baseUrl: gateway.baseUrl, apiKey: "test-key", enabled: true, costCentsPerImage: 4 }
       ],
-      healthStore: createChannelHealthStore({ provider: "memory" })
+      healthStore: createChannelHealthStore({ provider: "memory" }),
+      maxConcurrency: 4,
+      staggerDelayMs: 0
     });
     const received = Array.from({ length: 4 }, () => {
       let resolve;
@@ -760,7 +764,9 @@ test("generic Images gateway requests URLs and delivers four images concurrently
   };
   const provider = new OpenAiImageGenerationProvider({
     channels: [channel],
-    healthStore: createChannelHealthStore({ provider: "memory" })
+    healthStore: createChannelHealthStore({ provider: "memory" }),
+    maxConcurrency: 4,
+    staggerDelayMs: 0
   });
   try {
     const delivered = [];
@@ -935,7 +941,9 @@ test("remote image download aborts oversized chunked and gzip streams immediatel
   };
   const provider = new OpenAiImageGenerationProvider({
     channels: [channel],
-    healthStore: createChannelHealthStore({ provider: "memory" })
+    healthStore: createChannelHealthStore({ provider: "memory" }),
+    maxConcurrency: 4,
+    staggerDelayMs: 0
   });
 
   try {
@@ -999,6 +1007,81 @@ test("OpenAI JSON response aborts oversized chunked stream immediately", { timeo
     await provider.close();
     oversizedServer.closeAllConnections();
     await new Promise((resolve) => oversizedServer.close(resolve));
+  }
+});
+
+test("multi-image generation respects maxConcurrency limit and delivers all images", { timeout: 10_000 }, async () => {
+  let inFlight = 0;
+  let maxInFlight = 0;
+  const gateway = await startImageGateway(async () => {
+    inFlight += 1;
+    maxInFlight = Math.max(maxInFlight, inFlight);
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    inFlight -= 1;
+    return { status: 200, body: { data: [{ b64_json: onePixelPngBase64 }] } };
+  });
+
+  const provider = new OpenAiImageGenerationProvider({
+    channels: [
+      { name: "pool-test", baseUrl: gateway.baseUrl, apiKey: "synthetic-pool-key", enabled: true, priority: 0 }
+    ],
+    healthStore: createChannelHealthStore({ provider: "memory" }),
+    maxConcurrency: 2,
+    staggerDelayMs: 10
+  });
+
+  try {
+    const result = await provider.generateImage({ ...baseInput, quantity: 4, model: "openai:gpt-image-2" });
+    assert.equal(result.images.length, 4);
+    assert.ok(maxInFlight <= 2, `expected at most 2 concurrent requests, saw ${maxInFlight}`);
+    assert.equal(gateway.requests.length, 4);
+  } finally {
+    await provider.close();
+    await gateway.close();
+  }
+});
+
+test("rate-limited (429) image requests honor Retry-After and retry up to twice", { timeout: 10_000 }, async () => {
+  const savedEnv = snapshotEnv(["OPENAI_MAX_RETRIES", "OPENAI_RETRY_BASE_MS"]);
+  process.env.OPENAI_MAX_RETRIES = "1";
+  process.env.OPENAI_RETRY_BASE_MS = "10";
+
+  let attempts = 0;
+  const server = createServer((_request, response) => {
+    attempts += 1;
+    if (attempts <= 2) {
+      response.writeHead(429, { "content-type": "application/json", "retry-after": "0" });
+      response.end(JSON.stringify({ error: { message: "rate limited" } }));
+      return;
+    }
+    response.writeHead(200, { "content-type": "application/json" });
+    response.end(JSON.stringify({ data: [{ b64_json: onePixelPngBase64 }] }));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = server.address().port;
+
+  const provider = new OpenAiImageGenerationProvider({
+    channels: [
+      {
+        name: "retry-429",
+        baseUrl: `http://127.0.0.1:${port}/v1`,
+        apiKey: "synthetic-429-key",
+        enabled: true,
+        priority: 0
+      }
+    ],
+    healthStore: createChannelHealthStore({ provider: "memory" })
+  });
+
+  try {
+    const result = await provider.generateImage({ ...baseInput, quantity: 1, model: "openai:gpt-image-2" });
+    assert.equal(result.images.length, 1);
+    assert.equal(attempts, 3, "should succeed on the 3rd attempt after 2 rate-limit retries");
+  } finally {
+    restoreEnv(savedEnv);
+    await provider.close();
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
   }
 });
 

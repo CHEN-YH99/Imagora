@@ -632,6 +632,42 @@ test("unauthenticated and non-admin requests to admin endpoints never trigger fu
   }
 });
 
+test("daily check-in grants 30-80 random credits once per Beijing day and prevents concurrent duplicates", async () => {
+  const email = "daily-checkin-user@example.com";
+  const jar = await registerUser(email, "DailyCheckin123");
+
+  const beforeCredits = body(await inject(jar, { method: "GET", url: "/api/users/me/credits" })).data.account.balance;
+  const statusBefore = await inject(jar, { method: "GET", url: "/api/users/me/checkin" });
+  assert.equal(statusBefore.statusCode, 200);
+  const beforeData = body(statusBefore).data;
+  assert.equal(beforeData.checkedInToday, false);
+  assert.equal(beforeData.todayCredits, null);
+  assert.equal(beforeData.minCredits, 30);
+  assert.equal(beforeData.maxCredits, 80);
+  assert.match(beforeData.date, /^\d{4}-\d{2}-\d{2}$/);
+  assert.ok(Date.parse(beforeData.nextResetAt) > Date.now(), "nextResetAt should be in the future");
+
+  // 并发两次签到：恰好 1 次成功、1 次 409 CONFLICT
+  const [resA, resB] = await Promise.all([
+    inject(jar, { method: "POST", url: "/api/users/me/checkin", payload: {} }),
+    inject(jar, { method: "POST", url: "/api/users/me/checkin", payload: {} })
+  ]);
+  const succeeded = [resA, resB].filter((res) => res.statusCode === 200);
+  const rejected = [resA, resB].filter((res) => res.statusCode === 409);
+  assert.equal(succeeded.length, 1, "exactly one concurrent check-in should succeed");
+  assert.equal(rejected.length, 1, "the duplicate concurrent check-in should return 409");
+  assert.equal(body(rejected[0]).error.code, "CONFLICT");
+
+  const reward = body(succeeded[0]).data;
+  assert.ok(reward.credits >= 30 && reward.credits <= 80, `credits ${reward.credits} must be within 30-80`);
+  assert.equal(reward.balance, beforeCredits + reward.credits);
+
+  const statusAfter = await inject(jar, { method: "GET", url: "/api/users/me/checkin" });
+  assert.equal(statusAfter.statusCode, 200);
+  assert.equal(body(statusAfter).data.checkedInToday, true);
+  assert.equal(body(statusAfter).data.todayCredits, reward.credits);
+});
+
 test("delete-account soft-deletes, frees email, and blocks re-login", async () => {
   // 用共享账号收尾：注销 TEST_EMAIL，验证软删+邮箱释放。
   const jar = await loginUser(TEST_EMAIL, PASSWORD_1);

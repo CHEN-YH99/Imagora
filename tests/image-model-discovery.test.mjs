@@ -135,11 +135,11 @@ test("自动目录保留全部七个精确型号，主线路优先且旧默认�
     models.filter((model) => model.upstreamModel !== "gpt-image-2").every((model) => model.channels.length === 1)
   );
   assert.doesNotMatch(JSON.stringify(getImageModelCatalog()), /secret|example|apiKey|channels|costCents|upstreamModel/);
-  assert.equal(quoteImageGeneration({ ...input, model: "xai:grok-imagine-image-pro" }).creditCost, 3);
-  assert.equal(quoteImageGeneration({ ...input, model: models[0].modelId }).creditCost, 7);
+  assert.equal(quoteImageGeneration({ ...input, model: "xai:grok-imagine-image-pro" }).creditCost, 10);
+  assert.equal(quoteImageGeneration({ ...input, model: models[0].modelId }).creditCost, 10);
 });
 
-test("GPT 4K 在三种画质全部比例四种张数下均为原积分精确两倍，成本不翻倍", async (t) => {
+test("GPT 4K 与普通型号在所有画质比例下均按张数固定 10 积分计费，成本不翻倍", async (t) => {
   configure(t);
   await discovery(t).refresh();
   for (const quality of ["draft", "standard", "high"]) {
@@ -153,7 +153,8 @@ test("GPT 4K 在三种画质全部比例四种张数下均为原积分精确两�
           quantity,
           model: "openai:gpt-image-2-4k"
         });
-        assert.equal(fourK.creditCost, plain.creditCost * 2);
+        assert.equal(plain.creditCost, quantity * 10);
+        assert.equal(fourK.creditCost, quantity * 10);
         assert.equal(fourK.providerCostCents, plain.providerCostCents);
         assert.equal(Math.max(fourK.width, fourK.height), 4096);
       }
@@ -796,7 +797,7 @@ test("按 API 独立列出目录，备用别名沿用价格和协议且不能改
     ["backup"]
   );
   assert.equal(snapshot.channels[0].upstreamModel, "same-gpt-alias");
-  assert.equal(quoteImageGeneration({ ...input, model: "openai:gpt-image-2", modelSnapshot: snapshot }).creditCost, 7);
+  assert.equal(quoteImageGeneration({ ...input, model: "openai:gpt-image-2", modelSnapshot: snapshot }).creditCost, 10);
   assert.throws(() => service.snapshot("backup", "openai:gpt-image-2-4k"), /不支持/);
   assert.throws(() => service.catalog("missing"), /不存在/);
   assert.deepEqual(service.catalog(), main);
@@ -961,7 +962,7 @@ test("新增比例传入真实请求尺寸，4K 正确缩放且无预设不附�
         assert.equal(Math.max(quote.width, quote.height), 4096);
         assert.equal(quote.width % 16, 0);
         assert.equal(quote.height % 16, 0);
-        assert.equal(quote.creditCost, aspectRatio === "1:1" ? 14 : 18);
+        assert.equal(quote.creditCost, 10);
       } else {
         assert.deepEqual({ width: quote.width, height: quote.height }, aspectRatioDimensions[aspectRatio]);
       }

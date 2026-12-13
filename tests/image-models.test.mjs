@@ -240,7 +240,7 @@ test("动态模型目录只发布当前 API 的模型，并保留同型号备用
   );
 });
 
-test("静态 GPT Image 4K 型号按原始积分双倍计费，普通型号不加倍", async () => {
+test("静态 GPT Image 4K 型号与普通型号均按张数固定 10 积分计费，4K 仍输出 4096 尺寸", async () => {
   const fourK = {
     id: "openai:gpt-image-2-4k",
     label: "GPT Image 2 4K",
@@ -253,9 +253,9 @@ test("静态 GPT Image 4K 型号按原始积分双倍计费，普通型号不加
   };
   await withConfig(
     () => {
-      assert.equal(quoteImageGeneration({ ...input, model: models[0].id }).creditCost, 7);
-      assert.equal(quoteImageGeneration({ ...input, model: fourK.id }).creditCost, 14);
-      assert.equal(quoteImageGeneration({ ...input, model: fourK.id, quantity: 2 }).creditCost, 28);
+      assert.equal(quoteImageGeneration({ ...input, model: models[0].id }).creditCost, 10);
+      assert.equal(quoteImageGeneration({ ...input, model: fourK.id }).creditCost, 10);
+      assert.equal(quoteImageGeneration({ ...input, model: fourK.id, quantity: 2 }).creditCost, 20);
       assert.equal(quoteImageGeneration({ ...input, model: fourK.id }).size, "4096x4096");
     },
     { IMAGE_MODELS: JSON.stringify([...models.slice(0, 2), fourK]) }
@@ -371,11 +371,11 @@ test("an empty explicit model catalog never falls back to legacy GPT routing", a
   );
 });
 
-test("model quotes enforce individual pricing and supported capabilities", async () => {
+test("model quotes enforce fixed per-image pricing and supported capabilities", async () => {
   await withConfig(() => {
-    assert.equal(quoteImageGeneration({ ...input, model: models[0].id }).creditCost, 7);
+    assert.equal(quoteImageGeneration({ ...input, model: models[0].id }).creditCost, 10);
     const grokQuote = quoteImageGeneration({ ...input, model: models[1].id, quantity: 2, aspectRatio: "16:9" });
-    assert.equal(grokQuote.creditCost, 6);
+    assert.equal(grokQuote.creditCost, 20);
     assert.equal(grokQuote.providerCostCents, 4);
     assert.throws(() => quoteImageGeneration({ ...input, model: models[1].id, quality: "high" }), /画质/);
     assert.throws(() => quoteImageGeneration({ ...input, model: models[1].id, quantity: 3 }), /最多生成 2/);
@@ -389,7 +389,7 @@ test("overflowing model prices are rejected before credit accounting", async () 
     () => {
       assert.throws(() => quoteImageGeneration({ ...input, model: models[1].id, quantity: 2 }), /计费配置无效/);
     },
-    { IMAGE_MODELS: JSON.stringify([{ ...models[1], creditsPerImage: Number.MAX_VALUE }]) }
+    { IMAGE_MODELS: JSON.stringify([{ ...models[1], costCentsPerImage: Number.MAX_VALUE }]) }
   );
 });
 
@@ -399,7 +399,7 @@ test("API resolves the selected model and rejects unavailable choices before cha
     const selection = runtime.resolveGenerationProviderSelection(models[1].id);
     assert.equal(selection.model, models[1].id);
     assert.equal(selection.providerMetadata.modelName, models[1].id);
-    assert.equal(runtime.quote({ ...input, model: models[1].id }), 3);
+    assert.equal(runtime.quote({ ...input, model: models[1].id }), 10);
     for (const request of [
       { model: "xai:unknown" },
       { model: models[2].id },
@@ -567,7 +567,7 @@ test("legacy single-model configurations preserve existing quote and channel beh
         getImageModelCatalog().models.map((model) => model.id),
         ["openai:gpt-image-2"]
       );
-      assert.equal(quoteImageGeneration({ ...input, quality: "high", aspectRatio: "16:9" }).creditCost, 15);
+      assert.equal(quoteImageGeneration({ ...input, quality: "high", aspectRatio: "16:9" }).creditCost, 10);
     },
     { IMAGE_MODELS: undefined }
   );
