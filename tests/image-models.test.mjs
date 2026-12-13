@@ -379,7 +379,7 @@ test("model quotes enforce individual pricing and supported capabilities", async
     assert.equal(grokQuote.providerCostCents, 4);
     assert.throws(() => quoteImageGeneration({ ...input, model: models[1].id, quality: "high" }), /画质/);
     assert.throws(() => quoteImageGeneration({ ...input, model: models[1].id, quantity: 3 }), /最多生成 2/);
-    assert.throws(() => quoteImageGeneration({ ...input, model: models[2].id }), /does not support/);
+    assert.throws(() => quoteImageGeneration({ ...input, model: models[2].id }), /不支持所选模型/);
     assert.throws(() => quoteImageGeneration({ ...input, model: models[3].id }), /暂无可用/);
   });
 });

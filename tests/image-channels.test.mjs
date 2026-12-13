@@ -708,7 +708,7 @@ test("concurrent generation retains successful images when one request fails", a
     );
     assert.equal(result.failures.length, 1);
     assert.equal(result.failures[0].code, "PROVIDER_FAILED");
-    assert.equal(result.failures[0].message, "synthetic failure");
+    assert.equal(result.failures[0].message, "图片生成失败，请稍后重试。");
     assert.ok(!delivered.includes(result.failures[0].index));
     assert.equal(result.providerCostCents, 12);
   } finally {

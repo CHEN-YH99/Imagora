@@ -14,6 +14,27 @@ const onePixelPngBase64 =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAACXBIWXMAAAPoAAAD6AG1e1JrAAAADElEQVQImWP4//8/AAX+Av5Y8msOAAAAAElFTkSuQmCC";
 const defaultWriteOrigin = "http://127.0.0.1:3100";
 
+test("api and worker reject production demo seeding before connecting to storage", async (t) => {
+  const port = await reserveUnusedPort();
+  for (const entry of ["apps/api/dist/main.js", "apps/worker/dist/main.js"]) {
+    for (const value of ["true", "1", "", " ", "synthetic-sensitive-flag"]) {
+      await t.test(entry + " " + JSON.stringify(value), async () => {
+        const env = productionApiEnv({
+          IMAGORA_SEED_DEMO_DATA: value,
+          IMAGORA_BOOTSTRAP_ADMIN_EMAIL: "seed-owner@example.test",
+          IMAGORA_BOOTSTRAP_ADMIN_PASSWORD: "SyntheticBootstrap456!",
+          DATABASE_URL: `postgresql://seed-test:seed-test@127.0.0.1:${port}/seed-test`,
+          REDIS_URL: `redis://127.0.0.1:${port}`
+        });
+        const result = await runProcess(process.execPath, [entry], env);
+        assert.notEqual(result.code, 0);
+        assert.match(result.stderr, /IMAGORA_SEED_DEMO_DATA.*disabled/);
+        assert.doesNotMatch(result.stderr, /SyntheticBootstrap456|seed-owner|synthetic-sensitive-flag/);
+      });
+    }
+  }
+});
+
 test("api rejects bearer session auth in production config", async () => {
   const env = productionApiEnv({ ALLOW_BEARER_SESSION_AUTH: "true" });
 
@@ -2401,7 +2422,7 @@ test("动态目录任务跨进程固化计费与路由，4K 扣双倍且错误�
     const failed = await waitForTask(baseUrl, session, wrongResolution.data.task.id);
     assert.equal(failed.data.task.status, "FAILED");
     assert.equal(failed.data.task.refundedCredits, 14);
-    assert.match(failed.data.task.failureMessage, /4K/);
+    assert.equal(failed.data.task.failureMessage, "图片生成失败，请稍后重试。");
     const refunded = await get(baseUrl, "/api/users/me/credits", session);
     assert.equal(refunded.data.account.balance, after.data.account.balance);
     const forbidden = await fetch(baseUrl + "/api/admin/generation/models/refresh", {
@@ -2549,6 +2570,190 @@ test("api and worker route multiple selected models to their own image gateways"
     await rm(resolvedTarget, { recursive: true, force: true });
   }
 });
+
+test(
+  "api and worker keep upstream secrets out of failed tasks, partial delivery, logs and legacy responses",
+  { timeout: 30_000 },
+  async () => {
+    const dir = await mkdtemp(join(tmpdir(), "imagora-error-secrets-"));
+    const port = await reserveUnusedPort();
+    const storePath = join(dir, "store.json");
+    const secrets = ["gateway-credential-without-prefix", "sk-synthetic-other-channel-key"];
+    const rawMessage = `Upstream rejected Bearer ${secrets.join("; ")}`;
+    const gateway = createFakeOpenAiServer([
+      { status: 401, body: { error: { message: rawMessage }, headers: { Authorization: `Bearer ${secrets[0]}` } } },
+      { status: 200, body: { id: secrets[0], data: [{ b64_json: onePixelPngBase64 }] } },
+      { status: 503, body: { error: { message: rawMessage }, apiKey: secrets[1] } }
+    ]);
+    await gateway.listen();
+    const env = {
+      ...process.env,
+      NODE_ENV: "test",
+      DATA_STORE: "json",
+      API_HOST: "127.0.0.1",
+      API_PORT: String(port),
+      IMAGORA_STORE_PATH: storePath,
+      IMAGORA_SEED_DEMO_DATA: "true",
+      EXPOSE_CAPTCHA_ANSWER_FOR_TESTS: "true",
+      ALLOW_BEARER_SESSION_AUTH: "false",
+      QUEUE_PROVIDER: "inline",
+      WORKER_POLL_INTERVAL_MS: "50",
+      RATE_LIMIT_PROVIDER: "memory",
+      RUNTIME_STATE_PROVIDER: "memory",
+      IMAGE_CHANNEL_HEALTH_PROVIDER: "memory",
+      STORAGE_PROVIDER: "inline",
+      MAILER_PROVIDER: "console",
+      PAYMENT_PROVIDER: "mock",
+      SAFETY_PROVIDER: "local",
+      IMAGE_PROVIDER_DEFAULT: "openai",
+      IMAGE_MODEL_DEFAULT: "openai:gpt-image-2",
+      IMAGE_MODEL_DISCOVERY: "false",
+      IMAGE_MODELS: "",
+      OPENAI_API_KEY: "",
+      OPENAI_TIMEOUT_MS: "1000",
+      OPENAI_MAX_RETRIES: "0",
+      IMAGE_CHANNEL_CONFIG_KEY: "synthetic-test-config-key-with-32-characters",
+      IMAGE_CHANNELS: JSON.stringify([
+        {
+          name: "test-channel",
+          baseUrl: `http://127.0.0.1:${gateway.port}/v1`,
+          apiKey: secrets[0],
+          enabled: true,
+          priority: 0
+        }
+      ])
+    };
+    for (const key of [
+      "DATABASE_URL",
+      "REDIS_URL",
+      "ALERT_WEBHOOK_URL",
+      "ALERT_EMAIL_TO",
+      "OPENAI_IMAGE_MODEL",
+      "AI_PROVIDER"
+    ])
+      delete env[key];
+    const children = ["apps/api/dist/main.js", "apps/worker/dist/main.js"].map((entry) =>
+      spawn(process.execPath, [entry], { env, stdio: ["ignore", "pipe", "pipe"] })
+    );
+    const closed = children.map((child) => new Promise((resolve) => child.once("close", resolve)));
+    let logs = "";
+    for (const child of children) {
+      child.stdout.on("data", (chunk) => {
+        logs += chunk.toString();
+      });
+      child.stderr.on("data", (chunk) => {
+        logs += chunk.toString();
+      });
+    }
+    const assertSafe = (value) => {
+      const serialized = typeof value === "string" ? value : JSON.stringify(value);
+      for (const secret of secrets) assert.ok(!serialized.includes(secret), "Synthetic upstream credential leaked");
+      assert.ok(!serialized.includes("Upstream rejected"));
+    };
+    try {
+      const baseUrl = `http://127.0.0.1:${port}`;
+      await waitForHealth(baseUrl).catch((error) => {
+        throw new Error(`${error.message}\n${logs}`, { cause: error });
+      });
+      const { session } = await login(baseUrl, "demo@imagora.local", "Demo123!");
+      const before = await get(baseUrl, "/api/users/me/credits", session);
+      const input = {
+        prompt: "A quiet harbour in natural light",
+        style: "none",
+        aspectRatio: "1:1",
+        quality: "standard"
+      };
+      const failed = await post(
+        baseUrl,
+        "/api/generation/tasks",
+        { ...input, quantity: 1, clientRequestId: randomUUID() },
+        session
+      );
+      const failedId = failed.data.task.id;
+      const failedResult = await waitForTask(baseUrl, session, failedId);
+      assert.equal(failedResult.data.task.status, "FAILED");
+      assert.equal(failedResult.data.task.failureCode, "PROVIDER_AUTH_FAILED");
+      assert.match(failedResult.data.task.failureMessage, /鉴权失败/);
+      assert.equal(failedResult.data.task.refundedCredits, failed.data.task.creditCost);
+      assertSafe(failedResult);
+
+      const partial = await post(
+        baseUrl,
+        "/api/generation/tasks",
+        { ...input, quantity: 2, clientRequestId: randomUUID() },
+        session
+      );
+      const partialResult = await waitForTask(baseUrl, session, partial.data.task.id);
+      const deliveredQuote = await post(baseUrl, "/api/generation/quote", { ...input, quantity: 1 }, session);
+      assert.equal(partialResult.data.task.status, "SUCCEEDED");
+      assert.equal(partialResult.data.task.failureCode, "PARTIAL_IMAGE_FAILURE");
+      assert.equal(partialResult.data.images.length, 1);
+      assert.equal(
+        partialResult.data.task.refundedCredits,
+        partial.data.task.creditCost - deliveredQuote.data.creditCost
+      );
+      assert.match(partialResult.data.task.failureMessage, /已交付 1 \/ 2/);
+      assertSafe(partialResult);
+      const after = await get(baseUrl, "/api/users/me/credits", session);
+      assert.equal(before.data.account.balance - after.data.account.balance, deliveredQuote.data.creditCost);
+      const stored = await readStore(storePath);
+      assertSafe({
+        tasks: stored.generationTasks,
+        incidents: stored.operationalIncidents,
+        safetyEvents: stored.safetyEvents
+      });
+      assert.equal(gateway.requests.length, 3);
+      for (const request of gateway.requests) assert.equal(request.authorization, `Bearer ${secrets[0]}`);
+
+      await updateStoreJson(storePath, (data) => {
+        const task = data.generationTasks.find((item) => item.id === failedId);
+        task.failureCode = secrets[1];
+        task.failureMessage = rawMessage;
+        data.generationTasks.find((item) => item.id === partial.data.task.id).failureMessage = rawMessage;
+        const incident = data.operationalIncidents.find((item) => item.taskId === failedId);
+        assert.ok(incident);
+        incident.errorCode = secrets[1];
+        incident.message = rawMessage;
+      });
+      const admin = await login(baseUrl, "admin@imagora.local", "Admin123!");
+      for (const [path, cookie] of [
+        [`/api/generation/tasks/${failedId}`, session],
+        ["/api/generation/tasks", session],
+        [`/api/generation/tasks/batch?ids=${failedId},${partial.data.task.id}`, session],
+        ["/api/admin/generation/tasks", admin.session],
+        [`/api/admin/generation/tasks/${failedId}`, admin.session],
+        [`/api/admin/users/${failedResult.data.task.userId}`, admin.session],
+        [`/api/admin/images/${partialResult.data.images[0].id}`, admin.session],
+        ["/api/admin/metrics", admin.session]
+      ])
+        assertSafe(await get(baseUrl, path, cookie));
+      const detail = await get(baseUrl, `/api/generation/tasks/${failedId}`, session);
+      assert.equal(detail.data.task.failureCode, "PROVIDER_FAILED");
+      const stream = await fetch(baseUrl + `/api/generation/tasks/${failedId}/events`, {
+        headers: sessionHeaders(session),
+        signal: AbortSignal.timeout(3_000)
+      });
+      assert.equal(stream.status, 200);
+      const streamText = await stream.text();
+      assertSafe(streamText);
+      assert.match(streamText, /PROVIDER_FAILED/);
+      const oldRecord = (await readStore(storePath)).generationTasks.find((item) => item.id === failedId);
+      assert.equal(
+        oldRecord.failureMessage,
+        rawMessage,
+        "API responses must protect old records without rewriting them"
+      );
+    } finally {
+      for (const child of children) child.kill();
+      await Promise.all(closed);
+      await gateway.close();
+      assert.equal(dirname(resolve(dir)), resolve(tmpdir()));
+      assert.match(basename(dir), /^imagora-error-secrets-/);
+      await rm(dir, { recursive: true, force: true });
+    }
+    assertSafe(logs);
+  }
+);
 
 test("api and worker complete generation with openai provider flow", async () => {
   const dir = await mkdtemp(join(tmpdir(), "imagora-api-openai-"));

@@ -1,6 +1,7 @@
 import {
   aspectRatioDimensions,
   buildImageProtocolBody,
+  generationFailure,
   readImageProtocolValues,
   resolveImageProtocolUrl,
   type ImageChannelProtocol,
@@ -199,20 +200,50 @@ export type ProviderErrorCode =
   | "PROVIDER_AUTH_FAILED"
   | "PROVIDER_FAILED";
 
+// 本地能力校验只允许这些固定文案；任意上游或异常原文仍按错误码降级。
+const safeProviderValidationMessages = new Set([
+  "该型号的可用画面比例尚未确认，请选择其他模型。",
+  "所选模型不支持当前画质，请重新选择。",
+  "所选模型不支持当前画面比例，请重新选择。",
+  ...[1, 2, 3, 4].map((quantity) => `所选模型每次最多生成 ${quantity} 张图片。`),
+  "当前供应商不支持所选模型。",
+  "所选模型暂无可用的生图通道，请联系管理员。",
+  "所选模型的计费配置无效，请联系管理员。",
+  "所选 API 线路已失效，请重新连接后重试。",
+  "图生图暂未接入已验证的 OpenAI images edits 端点，不能把参考图 URL 当文本提示词伪装成图生图。"
+]);
+
 export class ProviderError extends Error {
   readonly name = "ProviderError";
+  readonly code: ProviderErrorCode;
+  readonly options: {
+    retryable: boolean;
+    provider: SupportedProviderName;
+    statusCode?: number;
+    details?: unknown;
+  };
 
-  constructor(
-    readonly code: ProviderErrorCode,
-    message: string,
-    readonly options: {
-      retryable: boolean;
-      provider: SupportedProviderName;
-      statusCode?: number;
-      details?: unknown;
-    }
-  ) {
-    super(message);
+  constructor(code: ProviderErrorCode, message: string, options: ProviderError["options"]) {
+    const failure = generationFailure(code);
+    super(safeProviderValidationMessages.has(message) ? message : failure.message);
+    this.code = failure.code as ProviderErrorCode;
+    // 不保留上游正文、headers、URL、cause 或原始异常；只复制控制流程所需的安全标志。
+    const details = isRecord(options.details) ? options.details : undefined;
+    const safeDetails = {
+      ...(details?.acceptedTask === true ? { acceptedTask: true } : {}),
+      ...(details?.name === "AbortError" || details?.name === "TimeoutError" ? { name: details.name } : {})
+    };
+    this.options = {
+      retryable: options.retryable === true,
+      provider: options.provider === "mock" ? "mock" : "openai",
+      ...(typeof options.statusCode === "number" &&
+      Number.isInteger(options.statusCode) &&
+      options.statusCode >= 100 &&
+      options.statusCode <= 599
+        ? { statusCode: options.statusCode }
+        : {}),
+      ...(Object.keys(safeDetails).length ? { details: safeDetails } : {})
+    };
   }
 
   get retryable(): boolean {
@@ -412,11 +443,11 @@ export class OpenAiImageGenerationProvider implements ImageGenerationProvider {
     this.onChannelEvent = options.onChannelEvent;
     this.healthStore =
       options.healthStore ??
-      createResilientChannelHealthStore(createChannelHealthStore(), (error, operation) => {
+      createResilientChannelHealthStore(createChannelHealthStore(), (_error, operation) => {
         this.onChannelEvent?.({
           type: "health_store_degraded",
           operation,
-          message: error instanceof Error ? error.message : String(error)
+          message: "渠道健康状态存储暂不可用，已切换到备用存储。"
         });
       });
   }
@@ -488,7 +519,7 @@ export class OpenAiImageGenerationProvider implements ImageGenerationProvider {
 
     if (!images.length) {
       const failure = outcomes.find((outcome) => outcome.status === "rejected");
-      if (failure?.status === "rejected") throw failure.reason;
+      if (failure?.status === "rejected") throw normalizeProviderError(failure.reason, this.name);
       throw new ProviderError("PROVIDER_EMPTY_RESULT", "OpenAI 未返回任何图片。", {
         retryable: false,
         provider: this.name
@@ -1041,14 +1072,10 @@ export function resolveProviderModel(
 
   const config = readImageModelConfigs().find((model) => model.modelId === requestedModel);
   if (!config || !config.enabled || config.provider !== provider) {
-    throw new ProviderError(
-      "PROVIDER_BAD_RESPONSE",
-      `Provider "${provider}" does not support model "${requestedModel}".`,
-      {
-        retryable: false,
-        provider
-      }
-    );
+    throw new ProviderError("PROVIDER_BAD_RESPONSE", "当前供应商不支持所选模型。", {
+      retryable: false,
+      provider
+    });
   }
 
   if (config.channels && !resolveModelChannels(config, resolveImageChannels()).length) {
@@ -1185,10 +1212,9 @@ function normalizeProviderError(error: unknown, provider: SupportedProviderName)
       provider
     });
   }
-  return new ProviderError("PROVIDER_FAILED", error instanceof Error ? error.message : "供应商请求失败。", {
+  return new ProviderError("PROVIDER_FAILED", "供应商请求失败。", {
     retryable: true,
-    provider,
-    details: error
+    provider
   });
 }
 
@@ -1626,17 +1652,15 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 function mapOpenAiError(status: number, payload: OpenAiImageResponse, provider: SupportedProviderName): ProviderError {
-  const message = payload.error?.message ?? `OpenAI returned ${status}`;
-  const code = payload.error?.code?.toLowerCase() ?? "";
-  const type = payload.error?.type?.toLowerCase() ?? "";
+  const code = typeof payload.error?.code === "string" ? payload.error.code.toLowerCase() : "";
+  const type = typeof payload.error?.type === "string" ? payload.error.type.toLowerCase() : "";
   const statusCode = status;
 
   if (status === 401 || status === 403) {
-    return new ProviderError("PROVIDER_AUTH_FAILED", formatOpenAiAuthFailureMessage(message), {
+    return new ProviderError("PROVIDER_AUTH_FAILED", "图像供应商鉴权失败。", {
       retryable: false,
       provider,
-      statusCode,
-      details: payload
+      statusCode
     });
   }
 
@@ -1647,43 +1671,34 @@ function mapOpenAiError(status: number, payload: OpenAiImageResponse, provider: 
       code.includes("moderation") ||
       type.includes("content_policy"))
   ) {
-    return new ProviderError("PROVIDER_CONTENT_BLOCKED", message, {
+    return new ProviderError("PROVIDER_CONTENT_BLOCKED", "提示词触发供应商内容限制。", {
       retryable: false,
       provider,
-      statusCode,
-      details: payload
+      statusCode
     });
   }
 
   if (status === 429) {
-    return new ProviderError("PROVIDER_RATE_LIMITED", message, {
+    return new ProviderError("PROVIDER_RATE_LIMITED", "图像供应商请求过于频繁。", {
       retryable: true,
       provider,
-      statusCode,
-      details: payload
+      statusCode
     });
   }
 
   if (status >= 500) {
-    return new ProviderError("PROVIDER_FAILED", message, {
+    return new ProviderError("PROVIDER_FAILED", "图像供应商请求失败。", {
       retryable: true,
       provider,
-      statusCode,
-      details: payload
+      statusCode
     });
   }
 
-  return new ProviderError("PROVIDER_BAD_RESPONSE", message, {
+  return new ProviderError("PROVIDER_BAD_RESPONSE", "图像供应商返回异常。", {
     retryable: false,
     provider,
-    statusCode,
-    details: payload
+    statusCode
   });
-}
-
-function formatOpenAiAuthFailureMessage(message: string): string {
-  const normalized = message.trim() || "上游返回未授权。";
-  return `图像供应商鉴权失败，请检查 OPENAI_API_KEY 与 OPENAI_BASE_URL 配置。上游返回：${normalized}`;
 }
 
 function buildPrompt(input: GenerateImageInput): string {

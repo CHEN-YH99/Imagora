@@ -187,6 +187,7 @@ export interface GenerationProgressWrite {
 }
 
 export function createStore(): Store {
+  assertProductionDemoDataDisabled();
   if (process.env.DATA_STORE !== "prisma") {
     return new JsonStore();
   }
@@ -1772,6 +1773,7 @@ function projectGenerationStream(data: StoreData, query: GenerationStreamQuery):
 }
 
 export function createInitialData(): StoreData {
+  assertProductionDemoDataDisabled();
   if (shouldSeedDemoData()) {
     return createSeedData();
   }
@@ -1779,8 +1781,10 @@ export function createInitialData(): StoreData {
   const email = process.env.IMAGORA_BOOTSTRAP_ADMIN_EMAIL?.trim().toLowerCase();
   const password = process.env.IMAGORA_BOOTSTRAP_ADMIN_PASSWORD;
   if (!email || !password) {
+    const demoHint =
+      process.env.NODE_ENV === "production" ? "" : ", or set IMAGORA_SEED_DEMO_DATA=true for local demos";
     throw new Error(
-      "Store is empty. Set IMAGORA_BOOTSTRAP_ADMIN_EMAIL and IMAGORA_BOOTSTRAP_ADMIN_PASSWORD, or set IMAGORA_SEED_DEMO_DATA=true for local demos."
+      `Store is empty. Set IMAGORA_BOOTSTRAP_ADMIN_EMAIL and IMAGORA_BOOTSTRAP_ADMIN_PASSWORD${demoHint}.`
     );
   }
 
@@ -1788,6 +1792,9 @@ export function createInitialData(): StoreData {
 }
 
 export function createSeedData(): StoreData {
+  if (process.env.NODE_ENV === "production") {
+    throw new Error("Unsafe production config: demo data is forbidden in production");
+  }
   const now = new Date().toISOString();
   const adminId = randomUUID();
   const demoId = randomUUID();
@@ -2127,12 +2134,20 @@ function isGenerationMetadata(value: unknown): value is GenerationMetadata {
   );
 }
 
+function assertProductionDemoDataDisabled(): void {
+  if (process.env.NODE_ENV !== "production") return;
+  const value = process.env.IMAGORA_SEED_DEMO_DATA;
+  if (value === undefined || ["0", "false", "no", "off", "disabled"].includes(value.trim().toLowerCase())) return;
+  throw new Error("Unsafe production config: IMAGORA_SEED_DEMO_DATA must be disabled in production");
+}
+
 function shouldSeedDemoData(): boolean {
+  if (process.env.NODE_ENV === "production") return false;
   const value = process.env.IMAGORA_SEED_DEMO_DATA;
   if (value !== undefined) {
     return envFlag(value);
   }
-  return process.env.NODE_ENV !== "production";
+  return true;
 }
 
 function allowPrismaDevelopmentFallback(): boolean {

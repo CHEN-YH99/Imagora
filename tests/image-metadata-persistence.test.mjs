@@ -133,6 +133,48 @@ test("public generation tasks expose only allowed fields and preserve reusable p
   assert.equal(shared.publicGenerationTask(task).channel, "legacy-channel");
 });
 
+test("public generation tasks replace untrusted failure fields without rewriting stored records", async () => {
+  const { data } = await createMetadataFixture();
+  const secrets = ["sk-synthetic-regression-key", "gateway-key-without-prefix"];
+  const rawMessage = `Upstream rejected Bearer ${secrets.join("; ")}`;
+  for (const code of [
+    "PROVIDER_AUTH_FAILED",
+    "PROVIDER_TIMEOUT",
+    "PROVIDER_RATE_LIMITED",
+    "PROVIDER_CONTENT_BLOCKED",
+    "PROVIDER_EMPTY_RESULT",
+    "PROVIDER_BAD_RESPONSE",
+    "PROVIDER_FAILED",
+    "PARTIAL_IMAGE_FAILURE",
+    "QUEUE_TIMEOUT",
+    "WORKER_TIMEOUT",
+    secrets[1],
+    "UNKNOWN_UPSTREAM_ERROR",
+    null
+  ]) {
+    const task = {
+      ...data.generationTasks[0],
+      status: code === "PARTIAL_IMAGE_FAILURE" ? "SUCCEEDED" : "FAILED",
+      failureCode: code,
+      failureMessage: rawMessage
+    };
+    const before = globalThis.structuredClone(task);
+    const projected = shared.publicGenerationTask(task);
+    assert.equal(
+      projected.failureCode,
+      code && !secrets.includes(code) && code !== "UNKNOWN_UPSTREAM_ERROR" ? code : "PROVIDER_FAILED"
+    );
+    assert.ok(projected.failureMessage);
+    for (const secret of secrets) assert.ok(!JSON.stringify(projected).includes(secret));
+    assert.ok(!projected.failureMessage.includes("Upstream rejected"));
+    if (code === "PARTIAL_IMAGE_FAILURE") assert.match(projected.failureMessage, /未交付部分.*返还/);
+    assert.deepEqual(task, before, "Serializing old failures must not rewrite stored records");
+  }
+  const healthy = shared.publicGenerationTask(data.generationTasks[0]);
+  assert.equal(healthy.failureCode, null);
+  assert.equal(healthy.failureMessage, null);
+});
+
 async function createMetadataFixture() {
   const now = "2026-09-27T00:00:00.000Z";
   const data = createEmptyStoreData();
