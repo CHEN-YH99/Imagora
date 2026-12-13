@@ -398,6 +398,98 @@
   justify-content: flex-end;
   padding: 4px 0 28px;
 }
+.chat-prompt-message {
+  position: relative;
+  padding-top: 46px;
+}
+.chat-prompt-actions {
+  position: absolute;
+  top: 4px;
+  right: 0;
+  display: flex;
+  gap: 8px;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 120ms ease;
+}
+.chat-prompt-message:hover .chat-prompt-actions,
+.chat-prompt-message:focus-within .chat-prompt-actions,
+.chat-prompt-message.is-editing .chat-prompt-actions {
+  opacity: 1;
+  pointer-events: auto;
+}
+.chat-prompt-actions .chat-icon {
+  width: 36px;
+  height: 36px;
+  border: 1px solid #ffffff1a;
+  border-radius: 50%;
+  color: #b5beb8;
+}
+.chat-prompt-actions .chat-icon:hover {
+  color: #dbe5dd;
+}
+.chat-prompt-actions .chat-icon:focus-visible,
+.chat-prompt-editor textarea:focus-visible,
+.chat-prompt-edit-actions button:focus-visible {
+  outline: 2px solid #afcbb9;
+  outline-offset: 3px;
+}
+.chat-prompt-editor {
+  width: 80%;
+  padding: 12px 18px;
+  background: #222b26;
+  color: #dbe5dd;
+  border: 1px solid #ffffff12;
+  border-radius: 14px 14px 4px 14px;
+}
+.chat-prompt-editor textarea {
+  width: 100%;
+  min-height: 128px;
+  max-height: 360px;
+  resize: vertical;
+  padding: 8px;
+  background: transparent;
+  color: inherit;
+  border: 1px solid #ffffff1a;
+  border-radius: 6px;
+  font: inherit;
+  line-height: 1.7;
+}
+.chat-prompt-edit-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 12px;
+}
+.chat-prompt-edit-actions button {
+  padding: 7px 12px;
+  border: 1px solid #ffffff1a;
+  border-radius: 6px;
+  font-size: 12px;
+}
+.chat-prompt-edit-actions .chat-prompt-confirm {
+  background: #afcbb9;
+  color: #19241d;
+}
+@media (hover: none), (pointer: coarse) {
+  .chat-prompt-message {
+    padding-top: 54px;
+  }
+  .chat-prompt-actions {
+    opacity: 1;
+    pointer-events: auto;
+    gap: 6px;
+  }
+  .chat-prompt-actions .chat-icon {
+    width: 44px;
+    height: 44px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .chat-prompt-actions {
+    transition: none;
+  }
+}
 .chat-user-message p {
   max-width: 80%;
   white-space: pre-wrap;
@@ -956,6 +1048,10 @@
   }
   .chat-user-message p {
     max-width: 90%;
+    padding: 10px 14px;
+  }
+  .chat-prompt-editor {
+    width: 90%;
     padding: 10px 14px;
   }
   .chat-starters {

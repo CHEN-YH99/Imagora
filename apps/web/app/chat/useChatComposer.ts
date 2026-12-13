@@ -178,19 +178,47 @@ export function useChatComposer(
     };
   }, [quoteKey, promptError, modelError, session.user, quoteRevision]);
 
-  async function submit(retryTask?: Task) {
-    if (submittingRef.current || active || session.loading) return;
+  async function submit(retryTask?: Task, source?: { task: Task; prompt: string }) {
+    if (submittingRef.current || active || session.loading || !draftReady) return false;
+    const requestOptions = source
+      ? {
+          ...options,
+          prompt: source.prompt.trim(),
+          userPrompt: source.prompt.trim(),
+          parentTaskId: source.task.parentTaskId ?? null
+        }
+      : options;
     if (!session.user) {
-      saveGenerationDraft({ prompt, aspectRatio, quantity, model, quality, channel: catalogState.selectedChannel });
+      saveGenerationDraft({
+        prompt: source ? source.prompt : prompt,
+        aspectRatio,
+        quantity,
+        model,
+        quality,
+        channel: catalogState.selectedChannel
+      });
       router.push(`/login?next=${encodeURIComponent(window.location.pathname + window.location.search)}`);
-      return;
+      return false;
     }
-    if (!retryTask && (!prompt.trim() || promptError || modelError || quotedCost === null)) return;
-    if (!retryTask && session.account && quotedCost! > session.account.balance) {
+    const requestPromptError = source
+      ? requestOptions.prompt.length > 7000
+        ? "描述不能超过 7000 个字符。"
+        : !requestOptions.parentTaskId && requestOptions.prompt.length < 6
+          ? "首次生成请至少输入 6 个字符，描述清楚画面内容。"
+          : ""
+      : promptError;
+    if (
+      !retryTask &&
+      (!requestOptions.prompt || requestPromptError || modelError || (!source && quotedCost === null))
+    ) {
+      if (source) session.setError(requestPromptError || modelError || "请输入图片描述。");
+      return false;
+    }
+    if (!retryTask && !source && session.account && quotedCost! > session.account.balance) {
       session.setError("积分不足，请补充积分后再生成。");
-      return;
+      return false;
     }
-    const body = retryTask ? {} : options;
+    const body = retryTask ? {} : requestOptions;
     const path = retryTask
       ? `/api/generation/tasks/${encodeURIComponent(retryTask.id)}/retry`
       : "/api/generation/tasks";
@@ -206,19 +234,29 @@ export function useChatComposer(
     saveChatDraft(pendingKey, JSON.stringify({ fingerprint, id: clientRequestId }));
     submittingRef.current = true;
     setSubmitting(true);
-    setPendingText(retryTask?.userPrompt ?? retryTask?.prompt ?? prompt);
+    setPendingText(retryTask?.userPrompt ?? retryTask?.prompt ?? requestOptions.userPrompt);
     session.setError("");
     setBlocked(false);
     try {
+      if (source) {
+        const freshQuote = await apiFetch<{ creditCost: number }>("/api/generation/quote", {
+          method: "POST",
+          body: requestOptions
+        });
+        if (session.account && freshQuote.creditCost > session.account.balance)
+          throw new Error("积分不足，请补充积分后再生成。");
+      }
       const result = await apiFetch<{ task: Task; balanceAfter: number }>(path, {
         method: "POST",
         body: { ...body, clientRequestId }
       });
       saveChatDraft(pendingKey, "");
-      saveChatDraft(draftKey, "");
-      if (!mounted.current) return;
-      setPrompt("");
-      setParentOverride(undefined);
+      if (!source) saveChatDraft(draftKey, "");
+      if (!mounted.current) return false;
+      if (!source) {
+        setPrompt("");
+        setParentOverride(undefined);
+      }
       session.applyTask({ task: result.task, images: [] });
       if (!isActiveChatTask(result.task)) {
         const snapshot = await apiFetch<{ task: Task; images: import("../../lib/api").GeneratedImage[] }>(
@@ -227,14 +265,22 @@ export function useChatComposer(
         if (mounted.current && snapshot) session.applyTask(snapshot);
       }
       session.setAccount((value) => (value ? { ...value, balance: result.balanceAfter } : value));
-      if (result.task.conversationId !== conversationId)
+      if (result.task.conversationId !== conversationId) {
+        if (source)
+          saveChatDraft(
+            `imagora:chat-draft:${session.user.id}:${result.task.conversationId}`,
+            readChatDraft(draftKey) ?? ""
+          );
         router.replace(chatPath(result.task.conversationId), { scroll: false });
+      }
+      return true;
     } catch (cause) {
       if (cause instanceof ApiRequestError && ["CONTENT_BLOCKED", "CONTENT_REVIEW_REQUIRED"].includes(cause.code ?? ""))
         setBlocked(true);
       // 未确认是否接纳的请求保留同一个 key，网络重试不会再次扣费。
       if (cause instanceof ApiRequestError && cause.status >= 400 && cause.status < 500) saveChatDraft(pendingKey, "");
       if (mounted.current) session.setError(cause instanceof Error ? cause.message : "发送失败，请重试。");
+      return false;
     } finally {
       submittingRef.current = false;
       if (mounted.current) {
@@ -242,6 +288,15 @@ export function useChatComposer(
         setPendingText("");
       }
     }
+  }
+
+  function fillPrompt(value: string) {
+    setPrompt(value);
+    document.getElementById("chat-prompt")?.focus();
+  }
+
+  function resend(task: Task, value = task.userPrompt || task.prompt) {
+    return submit(undefined, { task, prompt: value });
   }
 
   function reuse(task: Task) {
@@ -285,6 +340,8 @@ export function useChatComposer(
     blocked,
     draftReady,
     submit,
+    fillPrompt,
+    resend,
     reuse
   };
 }

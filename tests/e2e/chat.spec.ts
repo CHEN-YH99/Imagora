@@ -49,7 +49,10 @@ function image(value: Task): GeneratedImage {
   };
 }
 
-async function setup(page: Page, options: { lostResponse?: boolean; active?: boolean; blocked?: boolean } = {}) {
+async function setup(
+  page: Page,
+  options: { lostResponse?: boolean; active?: boolean; blocked?: boolean; configuredCatalog?: boolean } = {}
+) {
   const conversations: Conversation[] = [
     {
       id: "conversation-existing",
@@ -71,6 +74,7 @@ async function setup(page: Page, options: { lostResponse?: boolean; active?: boo
     images.shift();
   }
   const submitted: Record<string, unknown>[] = [];
+  const quotes: Record<string, unknown>[] = [];
   let lose = options.lostResponse;
   let polls = 0;
   const pageInfo = (total: number) => ({ offset: 0, limit: 30, total, hasMore: false });
@@ -105,13 +109,33 @@ async function setup(page: Page, options: { lostResponse?: boolean; active?: boo
             qualities: ["standard"],
             aspectRatios: ["1:1", "16:9"],
             maxQuantity: 4
-          }
+          },
+          ...(options.configuredCatalog
+            ? [
+                {
+                  id: "mock:alternate",
+                  label: "备用图像模型",
+                  qualities: ["standard"],
+                  aspectRatios: ["1:1", "16:9"],
+                  maxQuantity: 4
+                }
+              ]
+            : [])
         ],
         defaultModel: "mock:default",
-        channels: [],
-        defaultChannel: null
+        channel: options.configuredCatalog ? (url.searchParams.get("channel") ?? "primary") : null,
+        channels: options.configuredCatalog
+          ? [
+              { id: "primary", label: "主线路", kind: "persistent", role: "primary" },
+              { id: "backup", label: "备用线路", kind: "persistent", role: "backup" }
+            ]
+          : [],
+        defaultChannel: options.configuredCatalog ? "primary" : null
       });
-    if (path === "/api/generation/quote") return ok({ creditCost: 6 * body.quantity });
+    if (path === "/api/generation/quote") {
+      quotes.push(body);
+      return ok({ creditCost: 6 * body.quantity });
+    }
     if (path === "/api/conversations" && method === "GET") {
       const list = conversations.filter(
         (item) => !item.archivedAt && item.title.includes(url.searchParams.get("search") ?? "")
@@ -220,8 +244,166 @@ async function setup(page: Page, options: { lostResponse?: boolean; active?: boo
         : ok({ appeals: [] });
     return ok({});
   });
-  return { tasks, submitted, conversations, images };
+  return { tasks, submitted, quotes, conversations, images };
 }
+
+test("提示词悬停显示四个操作，复制和填入不触发生图", async ({ page }, testInfo) => {
+  const state = await setup(page);
+  await page.context().grantPermissions(["clipboard-read", "clipboard-write"]);
+  await page.goto("/chat/conversation-existing");
+  const turn = page.locator('[data-task-id="task-existing"]');
+  const actions = turn.getByRole("group", { name: "提示词操作" });
+  const input = page.getByRole("textbox", { name: "图片描述" });
+  await expect(input).toBeEnabled();
+  await page.mouse.move(0, 0);
+  await expect(actions).toHaveCSS("opacity", "0");
+  await turn.locator(".chat-user-message p").hover();
+  await expect(actions).toHaveCSS("opacity", "1");
+  await expect(actions.getByRole("button")).toHaveCount(4);
+  await page.screenshot({ path: testInfo.outputPath("chat-prompt-toolbar.png") });
+  await actions.getByRole("button", { name: "复制提示词" }).click();
+  await expect(page.getByText("提示词已复制", { exact: true })).toBeVisible();
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(state.tasks[0].userPrompt);
+  await input.fill("另一条尚未发送的草稿");
+  await page.getByLabel("画面比例", { exact: true }).selectOption("16:9");
+  await page.getByLabel("生成数量", { exact: true }).selectOption("3");
+  await turn.locator(".chat-user-message p").hover();
+  await actions.getByRole("button", { name: "填入输入框" }).click();
+  await expect(input).toHaveValue(state.tasks[0].userPrompt!);
+  await expect(input).toBeFocused();
+  await expect(page.getByLabel("画面比例", { exact: true })).toHaveValue("16:9");
+  await expect(page.getByLabel("生成数量", { exact: true })).toHaveValue("3");
+  expect(state.submitted).toHaveLength(0);
+  await page.mouse.move(0, 0);
+  await actions.getByRole("button", { name: "复制提示词" }).focus();
+  await expect(actions).toHaveCSS("opacity", "1");
+  await page.keyboard.press("Tab");
+  await expect(actions.getByRole("button", { name: "编辑提示词" })).toBeFocused();
+});
+
+test("提示词重发使用当前模型、线路、比例和数量，并保留输入框草稿", async ({ page }) => {
+  const state = await setup(page, { configuredCatalog: true });
+  await page.goto("/chat/conversation-existing");
+  const input = page.getByRole("textbox", { name: "图片描述" });
+  await expect(input).toBeEnabled();
+  await input.fill("输入框里的另一条尚未发送的草稿");
+  await page.getByRole("button", { name: "生成设置" }).click();
+  await page.getByLabel("API 线路", { exact: true }).selectOption("backup");
+  await page.getByLabel("模型", { exact: true }).selectOption("mock:alternate");
+  await page.getByLabel("画面比例", { exact: true }).selectOption("16:9");
+  await page.getByLabel("生成数量", { exact: true }).selectOption("3");
+  const turn = page.locator('[data-task-id="task-existing"]');
+  await turn.locator(".chat-user-message p").hover();
+  await turn.getByRole("button", { name: "重发提示词" }).click();
+  await expect.poll(() => state.submitted.length).toBe(1);
+  const expected = {
+    prompt: state.tasks[0].userPrompt,
+    userPrompt: state.tasks[0].userPrompt,
+    model: "mock:alternate",
+    channel: "backup",
+    aspectRatio: "16:9",
+    quantity: 3,
+    quality: "standard",
+    style: "none",
+    conversationId: "conversation-existing",
+    parentTaskId: null
+  };
+  expect(state.submitted[0]).toMatchObject(expected);
+  expect(state.quotes.find((quote) => quote.prompt === expected.prompt)).toMatchObject(expected);
+  await expect(page.locator(".chat-turn")).toHaveCount(2);
+  await expect(input).toHaveValue("输入框里的另一条尚未发送的草稿");
+});
+
+test("提示词原地编辑可取消，确认失败保留修改并重试", async ({ page }, testInfo) => {
+  const state = await setup(page);
+  const attempts: Record<string, unknown>[] = [];
+  let rejectOnce = true;
+  await page.route("**/api/generation/tasks", async (route) => {
+    if (route.request().method() === "POST") attempts.push(route.request().postDataJSON());
+    if (route.request().method() === "POST" && rejectOnce) {
+      rejectOnce = false;
+      return route.fulfill({
+        status: 503,
+        contentType: "application/json",
+        body: JSON.stringify({ error: { code: "SERVICE_UNAVAILABLE", message: "生图服务暂不可用，请重试。" } })
+      });
+    }
+    return route.fallback();
+  });
+  await page.goto("/chat/conversation-existing");
+  const turn = page.locator('[data-task-id="task-existing"]');
+  const edit = turn.getByRole("button", { name: "编辑提示词" });
+  await turn.locator(".chat-user-message p").hover();
+  await edit.click();
+  const editor = turn.getByRole("textbox", { name: "编辑提示词" });
+  await expect(editor).toBeFocused();
+  await expect(editor).toHaveValue(state.tasks[0].userPrompt!);
+  await editor.fill("尚未确认的修改");
+  await editor.press("Escape");
+  await expect(editor).toHaveCount(0);
+  await expect(edit).toBeFocused();
+  expect(state.submitted).toHaveLength(0);
+  await edit.click();
+  const editedPrompt = "银色相机放在木质桌面上，窗外自然光与清晰纹理";
+  await editor.fill(editedPrompt);
+  await page.getByLabel("画面比例", { exact: true }).selectOption("16:9");
+  await page.getByLabel("生成数量", { exact: true }).selectOption("2");
+  await page.screenshot({ path: testInfo.outputPath("chat-prompt-editor.png") });
+  await turn.getByRole("button", { name: "确认并生图" }).click();
+  await expect(page.locator(".chat-error")).toContainText("请求失败，请稍后重试。（503）");
+  await expect(editor).toHaveValue(editedPrompt);
+  expect(state.submitted).toHaveLength(0);
+  await turn.getByRole("button", { name: "确认并生图" }).click();
+  await expect.poll(() => state.submitted.length).toBe(1);
+  expect(attempts[0].clientRequestId).toBe(attempts[1].clientRequestId);
+  expect(state.submitted[0]).toMatchObject({
+    prompt: editedPrompt,
+    userPrompt: editedPrompt,
+    aspectRatio: "16:9",
+    quantity: 2,
+    parentTaskId: null
+  });
+  await expect(editor).toHaveCount(0);
+  await expect(page.locator(".chat-turn")).toHaveCount(2);
+  await expect(turn.locator(".chat-user-message p")).toHaveText(state.tasks[0].userPrompt!);
+});
+
+test("提示词重发单独检查报价与余额", async ({ page }) => {
+  const state = await setup(page);
+  await page.route("**/api/generation/quote", async (route) => {
+    const body = route.request().postDataJSON();
+    return route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({ data: { creditCost: body.prompt === state.tasks[0].userPrompt ? 999 : 6 } })
+    });
+  });
+  await page.goto("/chat/conversation-existing");
+  await page.getByRole("textbox", { name: "图片描述" }).fill("另一个价格不同的草稿");
+  await expect(page.getByRole("button", { name: "发送生成" })).toBeEnabled();
+  const turn = page.locator('[data-task-id="task-existing"]');
+  await turn.locator(".chat-user-message p").hover();
+  await turn.getByRole("button", { name: "重发提示词" }).click();
+  await expect(page.locator(".chat-error")).toContainText("积分不足");
+  expect(state.submitted).toHaveLength(0);
+});
+
+test.describe("触屏提示词操作", () => {
+  test.use({ hasTouch: true, isMobile: true, viewport: { width: 375, height: 812 } });
+  test("提示词操作直接显示并保持触控尺寸", async ({ page }, testInfo) => {
+    await setup(page);
+    await page.goto("/chat/conversation-existing");
+    const actions = page.getByRole("group", { name: "提示词操作" });
+    await expect(actions).toHaveCSS("opacity", "1");
+    await expect(actions.getByRole("button")).toHaveCount(4);
+    await expect(actions.getByRole("button").first()).toHaveCSS("width", "44px");
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+    await actions.scrollIntoViewIfNeeded();
+    await page.screenshot({ path: testInfo.outputPath("chat-prompt-touch.png") });
+    await actions.getByRole("button", { name: "填入输入框" }).tap();
+    await expect(page.getByRole("textbox", { name: "图片描述" })).toBeFocused();
+  });
+});
 
 test("四图并发乱序完成时显示真实未完成请求，最后一张返回后结束", async ({ page }) => {
   const state = await setup(page);

@@ -4,7 +4,7 @@ import dynamic from "next/dynamic";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useParams, useRouter, useSearchParams } from "next/navigation";
 import { Archive, ArrowDown, Images, Menu, MessageSquare, Pencil, Sparkles, X } from "lucide-react";
-import { AppFrame } from "../../components/AppFrame";
+import { AppFrame, ToastContainer } from "../../components/AppFrame";
 import { GeneratedImageLightbox } from "../../components/GeneratedImagePreview";
 import { apiFetch, formatCredits, type Conversation, type GeneratedImage } from "../../lib/api";
 import { ChatComposer } from "./ChatComposer";
@@ -236,7 +236,10 @@ function Workspace({ conversationId, legacyTaskId }: { conversationId: string | 
                   onPreview={setPreview}
                   onReuse={composer.reuse}
                   onRetry={(value) => void composer.submit(value)}
+                  onFill={composer.fillPrompt}
+                  onResend={composer.resend}
                   busy={composer.active || composer.submitting}
+                  submitting={composer.submitting || !composer.draftReady}
                   onError={session.setError}
                   onImageChange={(image) =>
                     session.setThread((old) => ({ ...old, images: mergeChatImages(old.images, [image]) }))
@@ -396,6 +399,7 @@ function Workspace({ conversationId, legacyTaskId }: { conversationId: string | 
         </ChatDialog>
       )}
       <GeneratedImageLightbox image={preview} onClose={() => setPreview(null)} />
+      <ToastContainer />
     </AppFrame>
   );
 }

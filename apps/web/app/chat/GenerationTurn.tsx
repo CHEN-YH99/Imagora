@@ -1,8 +1,9 @@
 "use client";
 
 import Link from "next/link";
-import { useState } from "react";
-import { Copy, Download, Heart, RotateCcw, Sparkles } from "lucide-react";
+import { useRef, useState } from "react";
+import { ClipboardPaste, Copy, Download, Heart, Pencil, RotateCcw, Sparkles } from "lucide-react";
+import { toast } from "sonner";
 import { apiFetch, downloadGeneratedImage, formatCredits, type GeneratedImage, type Task } from "../../lib/api";
 import { GeneratedImagePreviewButton } from "../../components/GeneratedImagePreview";
 import { GenerationProcessingPlaceholder, GenerationTaskActivity } from "../generate/components/GenerationProgress";
@@ -16,37 +17,55 @@ export function GenerationTurn({
   onPreview,
   onReuse,
   onRetry,
+  onFill,
+  onResend,
   onImageChange,
   onError,
-  busy
+  busy,
+  submitting
 }: {
   task: Task;
   images: GeneratedImage[];
   onPreview: (image: GeneratedImage) => void;
   onReuse: (task: Task) => void;
   onRetry: (task: Task) => void;
+  onFill: (prompt: string) => void;
+  onResend: (task: Task, prompt: string) => Promise<boolean>;
   onImageChange: (image: GeneratedImage) => void;
   onError: (message: string) => void;
   busy: boolean;
+  submitting: boolean;
 }) {
   const active = isActiveChatTask(task);
   const [working, setWorking] = useState<string | null>(null);
-  async function run(key: string, operation: () => Promise<unknown>) {
+  async function run<T>(key: string, operation: () => Promise<T>) {
     if (working) return;
     setWorking(key);
     try {
-      await operation();
+      return await operation();
     } catch (cause) {
       onError(cause instanceof Error ? cause.message : "操作失败，请重试。");
     } finally {
       setWorking(null);
     }
   }
+  function copyPrompt() {
+    return run("copy", async () => {
+      await navigator.clipboard.writeText(task.userPrompt || task.prompt);
+      toast.success("提示词已复制");
+    });
+  }
   return (
     <article className="chat-turn" data-task-id={task.id}>
-      <div className="chat-user-message">
-        <p>{task.userPrompt || task.prompt}</p>
-      </div>
+      <PromptMessage
+        prompt={task.userPrompt || task.prompt}
+        busy={busy}
+        submitting={submitting}
+        working={Boolean(working)}
+        onCopy={copyPrompt}
+        onFill={onFill}
+        onResend={(prompt) => run("resend", () => onResend(task, prompt))}
+      />
       <div className="chat-reply">
         <div className="chat-reply-heading">
           <span className="chat-avatar">
@@ -135,7 +154,7 @@ export function GenerationTurn({
             <RotateCcw size={14} />
             复用描述
           </button>
-          <button onClick={() => void run("copy", () => navigator.clipboard.writeText(task.userPrompt || task.prompt))}>
+          <button onClick={() => void copyPrompt()}>
             <Copy size={14} />
             复制
           </button>
@@ -156,5 +175,124 @@ export function GenerationTurn({
         </div>
       </div>
     </article>
+  );
+}
+
+function PromptMessage({
+  prompt,
+  busy,
+  submitting,
+  working,
+  onCopy,
+  onFill,
+  onResend
+}: {
+  prompt: string;
+  busy: boolean;
+  submitting: boolean;
+  working: boolean;
+  onCopy: () => Promise<unknown>;
+  onFill: (prompt: string) => void;
+  onResend: (prompt: string) => Promise<boolean | undefined>;
+}) {
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState(prompt);
+  const editButton = useRef<HTMLButtonElement>(null);
+
+  function closeEditor(focusComposer = false) {
+    setEditing(false);
+    requestAnimationFrame(() => {
+      if (focusComposer) document.getElementById("chat-prompt")?.focus();
+      else editButton.current?.focus();
+    });
+  }
+
+  return (
+    <div className={`chat-user-message chat-prompt-message${editing ? " is-editing" : ""}`}>
+      <div className="chat-prompt-actions" role="group" aria-label="提示词操作">
+        <button
+          type="button"
+          className="chat-icon"
+          aria-label="复制提示词"
+          title="复制提示词"
+          disabled={working || editing}
+          onClick={() => void onCopy()}
+        >
+          <Copy size={18} />
+        </button>
+        <button
+          ref={editButton}
+          type="button"
+          className="chat-icon"
+          aria-label="编辑提示词"
+          title="编辑提示词"
+          aria-expanded={editing}
+          disabled={working || submitting || editing}
+          onClick={() => {
+            setDraft(prompt);
+            setEditing(true);
+          }}
+        >
+          <Pencil size={18} />
+        </button>
+        <button
+          type="button"
+          className="chat-icon"
+          aria-label="重发提示词"
+          title="用当前生图配置重发"
+          disabled={busy || submitting || working || editing}
+          onClick={() => void onResend(prompt)}
+        >
+          <RotateCcw size={18} />
+        </button>
+        <button
+          type="button"
+          className="chat-icon"
+          aria-label="填入输入框"
+          title="填入输入框"
+          disabled={working || submitting || editing}
+          onClick={() => onFill(prompt)}
+        >
+          <ClipboardPaste size={18} />
+        </button>
+      </div>
+      {editing ? (
+        <form
+          className="chat-prompt-editor"
+          onSubmit={(event) => {
+            event.preventDefault();
+            void onResend(draft).then((sent) => {
+              if (sent) closeEditor(true);
+            });
+          }}
+        >
+          <textarea
+            autoFocus
+            aria-label="编辑提示词"
+            value={draft}
+            rows={4}
+            maxLength={7000}
+            disabled={working || submitting}
+            onChange={(event) => setDraft(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === "Escape" && !event.nativeEvent.isComposing && !working && !submitting) {
+                event.preventDefault();
+                closeEditor();
+              }
+            }}
+          />
+          <div className="chat-prompt-edit-actions">
+            <button type="button" disabled={working || submitting} onClick={() => closeEditor()}>
+              取消
+            </button>
+            <button className="chat-prompt-confirm" disabled={busy || submitting || working || !draft.trim()}>
+              {working || submitting ? "正在发送…" : "确认并生图"}
+            </button>
+          </div>
+        </form>
+      ) : (
+        <p>{prompt}</p>
+      )}
+    </div>
   );
 }
