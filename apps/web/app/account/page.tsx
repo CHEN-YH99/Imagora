@@ -84,6 +84,15 @@ export default function AccountPage() {
   const profileRevision = useRef(0);
   const [user, setUser] = useState<User | null>(null);
   const [account, setAccount] = useState<CreditAccount | null>(null);
+  const [checkinStatus, setCheckinStatus] = useState<{
+    checkedInToday: boolean;
+    date: string;
+    todayCredits: number | null;
+    nextResetAt: string;
+    minCredits: number;
+    maxCredits: number;
+  } | null>(null);
+  const [checkingIn, setCheckingIn] = useState(false);
   const [entries, setEntries] = useState<CreditLedgerEntry[] | null>(null);
   const [recentOrders, setRecentOrders] = useState<Order[] | null>(null);
   const [message, setMessage] = useState("");
@@ -149,11 +158,19 @@ export default function AccountPage() {
     }
     const { signal } = controller;
     try {
-      const [profile, credits, ledger, orders] = await Promise.allSettled([
+      const [profile, credits, ledger, orders, checkin] = await Promise.allSettled([
         apiFetch<{ user: User }>("/api/users/me", { signal }),
         apiFetch<{ account: CreditAccount }>("/api/users/me/credits", { signal }),
         apiFetch<{ entries: CreditLedgerEntry[] }>("/api/users/me/credit-ledger?limit=50", { signal }),
-        apiFetch<{ orders: Order[] }>("/api/orders?limit=12", { signal })
+        apiFetch<{ orders: Order[] }>("/api/orders?limit=12", { signal }),
+        apiFetch<{
+          checkedInToday: boolean;
+          date: string;
+          todayCredits: number | null;
+          nextResetAt: string;
+          minCredits: number;
+          maxCredits: number;
+        }>("/api/users/me/checkin", { signal })
       ]);
       if (signal.aborted) return;
       const failures: string[] = [];
@@ -166,6 +183,7 @@ export default function AccountPage() {
       else failures.push("积分流水");
       if (orders.status === "fulfilled") setRecentOrders(orders.value.orders);
       else failures.push("最近订单");
+      if (checkin.status === "fulfilled") setCheckinStatus(checkin.value);
       if (!background || failures.length === 0) {
         setLoadError(failures.length ? "暂时无法读取：" + failures.join("、") + "。" : "");
       }
@@ -324,6 +342,40 @@ export default function AccountPage() {
     }
   }
 
+  async function submitDailyCheckin() {
+    setCheckingIn(true);
+    setMessage("");
+    try {
+      const result = await apiFetch<{
+        ok: boolean;
+        date: string;
+        credits: number;
+        balance: number;
+        nextResetAt: string;
+      }>("/api/users/me/checkin", {
+        method: "POST",
+        body: {}
+      });
+      setCheckinStatus((prev) => ({
+        checkedInToday: true,
+        date: result.date,
+        todayCredits: result.credits,
+        nextResetAt: result.nextResetAt,
+        minCredits: prev?.minCredits ?? 30,
+        maxCredits: prev?.maxCredits ?? 80
+      }));
+      setMessageTone("success");
+      setMessage(`签到成功！获得 +${result.credits} 积分，当前余额 ${formatCredits(result.balance)}。`);
+      void loadAll({ background: true });
+    } catch (error) {
+      setMessageTone("danger");
+      setMessage(error instanceof Error ? error.message : "签到失败，请稍后重试。");
+      void loadAll({ background: true });
+    } finally {
+      setCheckingIn(false);
+    }
+  }
+
   async function saveNickname() {
     const trimmed = nicknameDraft.trim();
     if (!trimmed || trimmed.length > 80) {
@@ -413,10 +465,24 @@ export default function AccountPage() {
                   </p>
                 </div>
               </div>
-              <Link className={workspacePrimaryButton} href="/pricing">
-                充值积分
-                <ArrowUpRight className="size-4" aria-hidden="true" />
-              </Link>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  className={workspaceButton}
+                  disabled={checkingIn || Boolean(checkinStatus?.checkedInToday)}
+                  onClick={() => void submitDailyCheckin()}
+                  type="button"
+                >
+                  {checkingIn
+                    ? "签到中..."
+                    : checkinStatus?.checkedInToday
+                      ? `今日已签到 (+${checkinStatus.todayCredits ?? 0})`
+                      : "每日签到 (30-80)"}
+                </button>
+                <Link className={workspacePrimaryButton} href="/pricing">
+                  充值积分
+                  <ArrowUpRight className="size-4" aria-hidden="true" />
+                </Link>
+              </div>
             </div>
             {account ? (
               <dl className="mt-4 flex flex-wrap gap-x-7 gap-y-2 border-t border-white/10 pt-3 text-sm">
@@ -427,6 +493,14 @@ export default function AccountPage() {
                 <div className="flex flex-wrap gap-2">
                   <dt className="text-white/65">累计消耗</dt>
                   <dd className="tabular-nums">{formatCredits(account.totalSpent)}</dd>
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  <dt className="text-white/65">每日签到</dt>
+                  <dd className="text-white/80">
+                    {checkinStatus?.checkedInToday
+                      ? `今日已领 +${checkinStatus.todayCredits ?? 0}，每日北京时间 00:00 刷新`
+                      : "每日北京时间 00:00 刷新，随机 30-80 积分"}
+                  </dd>
                 </div>
               </dl>
             ) : null}

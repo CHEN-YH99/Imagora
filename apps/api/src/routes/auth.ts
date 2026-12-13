@@ -1,5 +1,24 @@
+import { randomInt } from "node:crypto";
 import type { User } from "@imagora/shared";
 import type { ApiRouteApp, ApiRouteContext } from "./types.js";
+
+const DAILY_CHECKIN_MIN_CREDITS = 30;
+const DAILY_CHECKIN_MAX_CREDITS = 80;
+const BEIJING_UTC_OFFSET_MS = 8 * 60 * 60 * 1000;
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+function beijingDateKey(nowMs: number): string {
+  return new Date(nowMs + BEIJING_UTC_OFFSET_MS).toISOString().slice(0, 10);
+}
+
+function nextBeijingMidnightIso(nowMs: number): string {
+  const beijingDayStartUtcMs = Math.floor((nowMs + BEIJING_UTC_OFFSET_MS) / DAY_MS) * DAY_MS - BEIJING_UTC_OFFSET_MS;
+  return new Date(beijingDayStartUtcMs + DAY_MS).toISOString();
+}
+
+function dailyCheckinIdempotencyKey(userId: string, date: string): string {
+  return `daily-checkin:${userId}:${date}`;
+}
 
 export function registerAuthRoutes(app: ApiRouteApp, context: ApiRouteContext): void {
   const {
@@ -25,6 +44,7 @@ export function registerAuthRoutes(app: ApiRouteApp, context: ApiRouteContext): 
     envNumber,
     envString,
     exposeCaptchaAnswerForTests,
+    grantCredits,
     hashCaptchaAnswer,
     hashPassword,
     issueLoginAttempt,
@@ -589,6 +609,49 @@ export function registerAuthRoutes(app: ApiRouteApp, context: ApiRouteContext): 
     const data = await store.readUserRecords({ userId: user.id, creditAccount: true });
     const account = mustFindCreditAccount(data, user.id);
     return envelope(request, { account });
+  });
+
+  app.get("/api/users/me/checkin", async (request) => {
+    const { user } = await requireSession(request);
+    const nowMs = Date.now();
+    const date = beijingDateKey(nowMs);
+    const key = dailyCheckinIdempotencyKey(user.id, date);
+    const { creditLedgerEntries } = await store.readUserRecords({ userId: user.id, ledgerLimit: 50 });
+    const todayEntry = creditLedgerEntries.find((entry) => entry.idempotencyKey === key);
+    return envelope(request, {
+      checkedInToday: Boolean(todayEntry),
+      date,
+      todayCredits: todayEntry?.amount ?? null,
+      nextResetAt: nextBeijingMidnightIso(nowMs),
+      minCredits: DAILY_CHECKIN_MIN_CREDITS,
+      maxCredits: DAILY_CHECKIN_MAX_CREDITS
+    });
+  });
+
+  app.post("/api/users/me/checkin", async (request) => {
+    const { user } = await requireSession(request);
+    return store.updateScoped(
+      { creditAccounts: { userIds: [user.id] }, creditLedgerEntries: { userIds: [user.id] } },
+      (data) => {
+        const nowMs = Date.now();
+        const date = beijingDateKey(nowMs);
+        const key = dailyCheckinIdempotencyKey(user.id, date);
+        if (data.creditLedgerEntries.some((entry) => entry.idempotencyKey === key)) {
+          throw new AppError("CONFLICT", "今日已签到，明天北京时间 00:00 后可再次签到。", 409);
+        }
+        const credits = randomInt(DAILY_CHECKIN_MIN_CREDITS, DAILY_CHECKIN_MAX_CREDITS + 1);
+        grantCredits(data, user.id, credits, "SYSTEM", date, key, `每日签到 (${date})`);
+        const account = mustFindCreditAccount(data, user.id);
+        request.log.info({ userId: user.id, date, credits }, "Daily check-in completed");
+        return envelope(request, {
+          ok: true,
+          date,
+          credits,
+          balance: account.balance,
+          nextResetAt: nextBeijingMidnightIso(nowMs)
+        });
+      }
+    );
   });
 
   app.get("/api/users/me/credit-ledger", async (request) => {
