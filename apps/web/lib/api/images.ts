@@ -1,4 +1,25 @@
 import { apiFetch, apiBaseUrl } from "./client";
+import type { GeneratedImage } from "./types";
+
+export function imageListFilters(project: string | null, search: string, sort: string, favorite = false) {
+  const query = new URLSearchParams();
+  if (project === "ungrouped") query.set("ungrouped", "true");
+  else if (project) query.set("projectId", project);
+  if (search) query.set("search", search);
+  if (favorite) query.set("favorite", "true");
+  query.set("sort", sort);
+  return query.toString();
+}
+
+export function appendImages(current: GeneratedImage[], next: GeneratedImage[]) {
+  const ids = new Set(current.map((image) => image.id));
+  const additions = next.filter(({ id }) => {
+    if (ids.has(id)) return false;
+    ids.add(id);
+    return true;
+  });
+  return additions.length ? [...current, ...additions] : current;
+}
 
 export function resolveImageSrc(...candidates: Array<string | null | undefined>): string | null {
   for (const candidate of candidates) {

@@ -1476,6 +1476,7 @@ test("生成中切到历史页后会继续同步任务直到显示结果", async
   await expect(page.getByRole("status", { name: "第 1 张图片正在生成" })).toBeVisible();
 
   await page.goto("/history");
+  await page.getByRole("button", { name: "任务", exact: true }).click();
   await expect(page.getByText("电影感茶杯广告图，薄荷色轮廓光").first()).toBeVisible();
   await expect(page.getByAltText("历史生成图片")).toHaveCount(0);
 
@@ -1488,11 +1489,13 @@ test("历史、收藏、下载、删除和再次生成链路可回归", async ({
   const state = await setupApiMocks(page);
 
   await page.goto("/history");
+  await page.getByRole("button", { name: "任务", exact: true }).click();
   await page.getByRole("button", { name: "再次生成" }).click();
   await expect(page).toHaveURL((url) => url.pathname === "/chat" && !url.searchParams.has("prompt"));
   await expect(page.getByRole("textbox", { name: "图片描述", exact: true })).toHaveValue(/半透明智能相机/);
 
   await page.goto("/history");
+  await page.getByRole("button", { name: "任务", exact: true }).click();
   await page.getByRole("button", { name: "切换收藏" }).click();
   await page.goto("/favorites");
   await page.getByRole("button", { name: "查看收藏第 1 张图片详情" }).click();
@@ -1503,6 +1506,7 @@ test("历史、收藏、下载、删除和再次生成链路可回归", async ({
   await expect(page.getByText("已取消收藏。")).toBeVisible();
 
   await page.goto("/history");
+  await page.getByRole("button", { name: "任务", exact: true }).click();
   await page.getByRole("button", { name: "下载图片" }).click();
   await expect.poll(() => state.downloadRequests).toBe(1);
   await page.getByRole("button", { name: "删除图片" }).click();
@@ -1523,7 +1527,7 @@ test("收藏与历史任务可以加载后续页，活动任务轮询不会清�
 
   await page.goto("/favorites");
   await expect(page.getByRole("listitem")).toHaveCount(50);
-  await page.getByRole("button", { name: /加载更多/ }).click();
+  await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
   await expect(page.getByRole("listitem")).toHaveCount(51);
 
   state.tasks = Array.from({ length: 52 }, (_, index) =>
@@ -1532,7 +1536,8 @@ test("收藏与历史任务可以加载后续页，活动任务轮询不会清�
   state.images = [createGeneratedImage("history-pagination-image", state.tasks[0].id)];
 
   await page.goto("/history");
-  await page.getByRole("button", { name: /加载更多任务/ }).click();
+  await page.getByRole("button", { name: "任务", exact: true }).click();
+  await page.getByRole("button", { name: /加载更多任务/ }).scrollIntoViewIfNeeded();
   await expect(page.getByText("分页历史任务 52", { exact: true })).toBeVisible();
   const listRequestsAfterLoadingMore = state.historyTaskListRequests;
   await expect.poll(() => state.historyBatchRequests.length, { timeout: 5000 }).toBeGreaterThan(1);
@@ -1567,7 +1572,7 @@ test("收藏页支持检索、项目筛选、排序、详情操作和移动图�
   await expect(page.getByRole("listitem")).toHaveCount(3);
   await page.screenshot({ path: testInfo.outputPath("favorites-desktop.png"), fullPage: true });
 
-  const prompts = page.locator(".favorite-card-caption > button");
+  const prompts = page.getByRole("button", { name: /查看收藏第 \d+ 张图片详情/ });
   await expect(prompts).toHaveText(["蓝调棚拍相机", "暖色光线相机", "蓝色玻璃杯静物"]);
   await page.getByRole("combobox", { name: "收藏排序" }).selectOption("oldest");
   await expect(page).toHaveURL(/sort=oldest/);
@@ -1626,11 +1631,11 @@ test("收藏页支持检索、项目筛选、排序、详情操作和移动图�
   await expect(page.getByRole("listitem")).toHaveCount(2);
 });
 
-test("收藏页在 320、375、768、1440 视口没有横向溢出", async ({ page }, testInfo) => {
+test("收藏页在手机、平板和桌面视口没有横向溢出", async ({ page }, testInfo) => {
   const state = await setupApiMocks(page);
   state.images = [createFavoriteImage("favorite-responsive", "响应式收藏测试", now)];
 
-  for (const width of [320, 375, 768, 1440]) {
+  for (const width of [320, 375, 390, 430, 768, 1024, 1440]) {
     await page.setViewportSize({ width, height: width < 500 ? 812 : 960 });
     await page.goto("/favorites");
     await expect(page.getByRole("listitem")).toHaveCount(1);
@@ -1675,6 +1680,7 @@ test("历史页切换项目会取消旧筛选请求并保留最新资产", async
   });
 
   await page.goto("/history");
+  await page.getByText("项目工作台", { exact: true }).click();
   await expect(page.getByRole("link", { name: "详情", exact: true })).toHaveCount(2);
   await page.getByRole("button", { name: "项目 A · 1", exact: true }).click();
   await expect.poll(() => pendingStarted).toBe(true);
@@ -1741,6 +1747,7 @@ test("历史页后台暂停轮询并在回到前台时立即恢复", async ({ pa
   expect(requests).toBe(1);
   await setPageHidden(page, false);
   await expect.poll(() => requests, { timeout: 1500 }).toBe(2);
+  await page.getByRole("button", { name: "任务", exact: true }).click();
   await expect(page.getByText("后台暂停测试任务").first()).toBeVisible();
 });
 
@@ -1752,11 +1759,12 @@ test("历史页多页活动任务按最多 100 个 ID 分批刷新", async ({ pa
   state.images = [];
 
   await page.goto("/history");
-  await page.getByRole("button", { name: /加载更多任务/ }).click();
+  await page.getByRole("button", { name: "任务", exact: true }).click();
+  await page.getByRole("button", { name: /加载更多任务/ }).scrollIntoViewIfNeeded();
   await expect(page.getByText("批量活动任务 100", { exact: true })).toBeVisible();
-  await page.getByRole("button", { name: /加载更多任务/ }).click();
+  await page.getByRole("button", { name: /加载更多任务/ }).scrollIntoViewIfNeeded();
   await expect(page.getByText("批量活动任务 150", { exact: true })).toBeVisible();
-  await page.getByRole("button", { name: /加载更多任务/ }).click();
+  await page.getByRole("button", { name: /加载更多任务/ }).scrollIntoViewIfNeeded();
   await expect(page.getByText("批量活动任务 152", { exact: true })).toBeVisible();
   await expect.poll(() => state.historyBatchRequests.some((ids) => ids.includes("batch-task-152"))).toBe(true);
   expect(state.historyBatchRequests.every((ids) => ids.length > 0 && ids.length <= 100)).toBe(true);
@@ -1771,7 +1779,7 @@ test("历史页图片支持 hover 预览大图并显示实际比例", async ({ p
   await page.goto("/history");
   const previewButton = page.getByRole("button", { name: "预览历史第 1 张生成图片" });
   await previewButton.hover();
-  await expect(page.getByText("查看原图")).toBeVisible();
+  await expect(previewButton.getByText("查看原图")).toBeVisible();
 
   await previewButton.click();
   const dialog = page.getByRole("dialog", { name: "生成图片大图预览" });
@@ -1783,10 +1791,195 @@ test("历史页图片支持 hover 预览大图并显示实际比例", async ({ p
   await expect(dialogImage).toHaveCSS("object-fit", "contain");
   await expect(dialog.getByText("1024 × 1024")).toBeVisible();
   await expect(dialog.getByText("比例 1:1")).toBeVisible();
-  await expect(page.getByRole("link", { name: "详情" })).toBeVisible();
+  await expect(dialog.getByRole("link", { name: "详情" })).toBeVisible();
 
   await page.keyboard.press("Escape");
   await expect(dialog).toBeHidden();
+});
+
+test("图片库跨视口布局、预览滚动恢复与资产分页相互独立", async ({ page }, testInfo) => {
+  const state = await setupApiMocks(page);
+  const pageErrors: string[] = [];
+  page.on("pageerror", (error) => pageErrors.push(error.message));
+  // 在不支持 IntersectionObserver 的环境下，验证手动分页和删除后的偏移量。
+  await page.addInitScript(() => {
+    Reflect.deleteProperty(window, "IntersectionObserver");
+  });
+  state.images = Array.from({ length: 52 }, (_, i) => ({
+    ...createGeneratedImage(`library-${i}`, i === 51 ? "task-history" : "task-old"),
+    width: [1024, 768, 1536][i % 3]
+  }));
+  await page.goto("/history");
+  const library = page.getByRole("dialog", { name: "图片库" });
+  const cards = library.getByRole("listitem");
+  await expect(cards).toHaveCount(50);
+  for (const width of [320, 375, 390, 430, 768, 1024, 1440]) {
+    await page.setViewportSize({ width, height: width < 500 ? 812 : 960 });
+    await expect
+      .poll(() => library.evaluate((element) => element.scrollWidth - element.clientWidth))
+      .toBeLessThanOrEqual(1);
+    await expect
+      .poll(() =>
+        cards.evaluateAll((elements) => {
+          const boxes = elements.map((element) => element.getBoundingClientRect());
+          return boxes.filter((box) => box.top === boxes[0].top).length;
+        })
+      )
+      .toBe(width < 600 ? 2 : width === 768 ? 3 : width === 1024 ? 4 : 5);
+    await page.screenshot({ path: testInfo.outputPath(`library-${width}.png`) });
+  }
+  await library.getByRole("button", { name: "任务", exact: true }).click();
+  await expect(library.getByAltText("历史生成图片")).toHaveCount(1);
+  await library.getByRole("button", { name: "图片", exact: true }).click();
+  await expect(cards).toHaveCount(50);
+  await expect(cards.first().getByRole("link")).toHaveAttribute("href", "/images/library-0");
+  const trigger = library.getByRole("button", { name: "预览历史第 42 张生成图片" });
+  await trigger.scrollIntoViewIfNeeded();
+  const scroll = await library.evaluate((node) => node.scrollTop);
+  expect(scroll).toBeGreaterThan(0);
+  await trigger.click();
+  const preview = page.getByRole("dialog", { name: "生成图片大图预览" });
+  await page.keyboard.press("ArrowRight");
+  await expect(preview.getByText("43 / 50")).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(trigger).toBeFocused();
+  expect(await library.evaluate((node) => node.scrollTop)).toBe(scroll);
+  await cards
+    .last()
+    .getByRole("button", { name: /更多操作/ })
+    .click();
+  await page.getByRole("dialog", { name: "图片操作" }).getByRole("button", { name: "删除图片" }).click();
+  await page.getByRole("dialog", { name: "确认删除图片？" }).getByRole("button", { name: "删除图片" }).click();
+  await expect(cards).toHaveCount(49);
+  await library.getByRole("button", { name: /加载更多资产/ }).click();
+  await expect(cards).toHaveCount(51);
+  await expect(cards.last().getByRole("link")).toHaveAttribute("href", "/images/library-51");
+  expect(pageErrors).toEqual([]);
+});
+
+test.describe("移动图片浏览", () => {
+  test.use({ hasTouch: true, isMobile: true, viewport: { width: 390, height: 844 } });
+
+  test("触控切图、双击、双指缩放和拖动互不干扰，弹窗逐层返回", async ({ page }, testInfo) => {
+    const state = await setupApiMocks(page);
+    state.images = [createGeneratedImage("first", "task-history"), createGeneratedImage("last", "task-history")];
+    const client = await page.context().newCDPSession(page);
+    async function touch(type: "touchStart" | "touchMove" | "touchEnd", ...positions: number[]) {
+      await client.send("Input.dispatchTouchEvent", {
+        type,
+        touchPoints: positions.map((x, id) => ({ x, y: 375, id }))
+      });
+    }
+    async function drag(from: number, to: number) {
+      await touch("touchStart", from);
+      await touch("touchMove", to);
+      await touch("touchEnd");
+    }
+    await page.goto("/history");
+    const trigger = page.getByRole("button", { name: "预览历史第 1 张生成图片" });
+    await trigger.tap();
+    const preview = page.getByRole("dialog", { name: "生成图片大图预览" });
+    const image = preview.getByRole("img", { name: "生成图片大图预览" });
+    const close = preview.getByRole("button", { name: "关闭大图预览" });
+    await expect(close).toBeFocused();
+    await expect(preview.getByRole("button", { name: "上一张" })).toBeDisabled();
+    await expect(image).toHaveAttribute("src", fullSizeImageUrl);
+    await page.screenshot({ path: testInfo.outputPath("preview.png") });
+    await drag(86, 292);
+    await expect(preview.getByText("1 / 2")).toBeVisible();
+    await drag(294, 80);
+    await expect(preview.getByText("2 / 2")).toBeVisible();
+    await expect(preview.getByRole("button", { name: "下一张" })).toBeDisabled();
+    await expect(preview.getByRole("link", { name: "详情" })).toHaveAttribute("href", "/images/last");
+    await page.touchscreen.tap(195, 422);
+    await expect(close).toBeHidden();
+    await page.touchscreen.tap(195, 422);
+    await expect(close).toBeVisible();
+    await page.touchscreen.tap(195, 422);
+    await page.touchscreen.tap(195, 422);
+    await expect(preview.getByText("200%")).toBeVisible();
+    const x = await image.evaluate((element) => element.getBoundingClientRect().left);
+    await drag(110, 250);
+    await expect.poll(() => image.evaluate((element) => element.getBoundingClientRect().left)).toBeGreaterThan(x);
+    await expect(preview.getByText("2 / 2")).toBeVisible();
+    await page.touchscreen.tap(195, 422);
+    await page.touchscreen.tap(195, 422);
+    await expect(preview.getByText("200%")).toBeHidden();
+    await touch("touchStart", 160, 230);
+    await touch("touchMove", 80, 310);
+    await touch("touchEnd");
+    await expect.poll(() => image.evaluate((element) => element.getBoundingClientRect().width)).toBeGreaterThan(780);
+    await expect(preview.getByText("2 / 2")).toBeVisible();
+    await preview.getByRole("button", { name: "上一张" }).tap();
+    await expect(preview.getByText("1 / 2")).toBeVisible();
+    await expect.poll(() => image.evaluate((element) => element.getBoundingClientRect().width)).toBe(390);
+    await preview.getByRole("button", { name: "添加收藏" }).tap();
+    await expect(preview.getByRole("button", { name: "取消收藏" })).toBeVisible();
+    const more = preview.getByRole("button", { name: "更多操作" });
+    await more.tap();
+    const sheet = page.getByRole("dialog", { name: "图片操作" });
+    await expect(sheet).toBeVisible();
+    await page.screenshot({ path: testInfo.outputPath("sheet.png") });
+    await page.keyboard.press("Escape");
+    await expect(sheet).toBeHidden();
+    await expect(more).toBeFocused();
+    await page.keyboard.press("Escape");
+    await expect(preview).toBeHidden();
+    await expect(trigger).toBeFocused();
+    await expect(page.getByRole("dialog", { name: "图片库" })).toBeVisible();
+  });
+
+  test("收藏操作菜单可复制提示词、下载和确认删除，取消后保留图片", async ({ page, context }) => {
+    await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+    const state = await setupApiMocks(page);
+    state.projects = [
+      {
+        id: "project-mobile",
+        userId: creatorUser.id,
+        name: "手机作品",
+        description: "",
+        coverImageId: null,
+        coverThumbnailUrl: null,
+        imageCount: 0,
+        createdAt: now,
+        updatedAt: now
+      }
+    ];
+    state.images = [
+      createFavoriteImage("mobile-a", "江面上的一叶小舟", now),
+      createFavoriteImage("mobile-b", "晨光", now)
+    ];
+    await page.goto("/favorites");
+    const menu = page.getByRole("button", { name: "第 1 张图片的更多操作" });
+    await menu.tap();
+    const sheet = page.getByRole("dialog", { name: "图片操作" });
+    await sheet.getByRole("button", { name: "复制提示词" }).tap();
+    await expect(sheet.getByText("提示词已复制。")).toBeVisible();
+    expect(await page.evaluate(() => navigator.clipboard.readText())).toBe("江面上的一叶小舟");
+    await sheet.getByRole("combobox", { name: "移动到项目" }).selectOption("project-mobile");
+    await expect.poll(() => state.images.find((image) => image.id === "mobile-a")?.projectId).toBe("project-mobile");
+    await expect(sheet).toBeHidden();
+    await menu.tap();
+    await sheet.getByRole("button", { name: "下载原图" }).tap();
+    await expect.poll(() => state.downloadRequests).toBe(1);
+    await page.getByRole("button", { name: "预览收藏第 1 张生成图片" }).tap();
+    const preview = page.getByRole("dialog", { name: "收藏原图预览" });
+    await preview.getByRole("button", { name: "下一张" }).tap();
+    await expect(preview.getByAltText("晨光")).toBeVisible();
+    const confirm = page.getByRole("dialog", { name: "确认删除图片？" });
+    for (const choice of ["取消", "删除图片"]) {
+      await preview.getByRole("button", { name: "更多操作" }).tap();
+      await sheet.getByRole("button", { name: "删除图片" }).tap();
+      expect(state.images).toHaveLength(2);
+      await confirm.getByRole("button", { name: choice, exact: true }).tap();
+    }
+    await expect(preview).toBeHidden();
+    await expect(page.getByRole("listitem")).toHaveCount(1);
+    expect(state.images.map((image) => image.id)).toEqual(["mobile-a"]);
+    await menu.tap();
+    await sheet.getByRole("button", { name: "复用生成参数" }).tap();
+    await expect(page.getByRole("textbox", { name: "图片描述", exact: true })).toHaveValue("江面上的一叶小舟");
+  });
 });
 
 test("套餐、订单和支付沙箱链路可回归", async ({ page }) => {

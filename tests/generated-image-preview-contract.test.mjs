@@ -34,12 +34,11 @@ test("shared preview button guards empty image sources with hover CTA and ratio 
 test("shared lightbox renders the current image source in a proportional loading frame", async () => {
   const content = await readFile(sharedPreviewFile, "utf8");
 
-  assert.match(content, /role=\{insideDialog \? undefined : "dialog"\}/);
-  assert.match(content, /aria-modal=\{insideDialog \? undefined : "true"\}/);
-  assert.match(
-    content,
-    /const fallbackSrc = image \? resolveImageSrc\(image\.thumbnailUrl, image\.publicUrl\) : null;/
-  );
+  const dialog = await readFile("apps/web/components/ImageDialog.tsx", "utf8");
+  assert.match(dialog, /dialog\.showModal\(\)/);
+  assert.match(content, /insideDialog \? \([\s\S]*<ImageDialog/);
+  assert.match(content, /const fallbackSrc = resolveImageSrc\(image\.thumbnailUrl, image\.publicUrl\);/);
+  assert.match(content, /controller\.abort\(\)/);
   assert.match(content, /const \[isImageLoaded, setIsImageLoaded\] = useState\(false\);/);
   assert.match(content, /apiFetch<\{ url: string; expiresAt: string \}>/);
   assert.match(content, /`\/api\/images\/\$\{image\.id\}\/preview-url`/);
@@ -79,8 +78,8 @@ test("user-facing pages wire the shared lightbox into generated image surfaces",
     if (file.endsWith("ChatWorkspace.tsx")) {
       assert.match(content, /<GeneratedImageLightbox image=\{preview\} onClose=\{\(\) => setPreview\(null\)\}/);
     } else if (file.endsWith("favorites/page.tsx")) {
-      assert.match(content, /<dialog[\s\S]*aria-label="收藏原图预览"/);
-      assert.match(content, /<GeneratedImageLightbox[\s\S]*insideDialog/);
+      assert.match(content, /<GeneratedImageLightbox[\s\S]*ariaLabel="收藏原图预览"/);
+      assert.match(content, /<ImageActionSheet/);
     } else assert.match(content, /selectedPreviewImage/);
   }
 });
@@ -91,7 +90,10 @@ test("gallery surfaces use the shared preview button", async () => {
     if (file.endsWith("FavoritesGallery.tsx")) {
       assert.match(content, /aria-haspopup="dialog"/);
       assert.match(content, /onClick=\{\(\) => onOpen\(image\)\}/);
-      assert.match(content, /<FavoriteThumbnail[\s\S]*image=\{image\}/);
+      assert.match(content, /<ImageMasonryGrid[\s\S]*onPreview=\{onPreview\}/);
+      const grid = await readFile("apps/web/components/ImageMasonryGrid.tsx", "utf8");
+      assert.match(grid, /<GalleryThumbnail[\s\S]*onPreview=\{\(\) => onPreview\(image\)\}/);
+      assert.match(grid, /loading="lazy"/);
     } else {
       assert.match(content, /GeneratedImagePreviewButton/);
     }
@@ -101,7 +103,8 @@ test("gallery surfaces use the shared preview button", async () => {
       assert.match(page, /<GenerationTurn\b[\s\S]*onPreview=\{setPreview\}/);
       assert.match(page, /images=\{thread\.images\.filter\(\(image\) => image\.taskId === task\.id\)\}/);
     } else if (file.endsWith("HistoryLibrary.tsx")) {
-      assert.match(content, /setSelectedPreviewImage\(image\)/);
+      assert.match(content, /<ImageMasonryGrid[\s\S]*onPreview=\{openPreview\}/);
+      assert.match(content, /onOpen=\{\(\) => openPreview\(image\)\}/);
     }
   }
 });

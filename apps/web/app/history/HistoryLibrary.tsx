@@ -1,10 +1,15 @@
 "use client";
 
 import Link from "next/link";
-import { useEffect, useMemo, useRef, useState } from "react";
-import { Archive, ArrowUpRight, Copy, Download, FolderPlus, Heart, RefreshCw, Trash2 } from "lucide-react";
+import { useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
+import { Archive, ArrowUpRight, ChevronDown, Copy, Download, FolderPlus, Heart, RefreshCw, Trash2 } from "lucide-react";
 import { useRouter } from "next/navigation";
 import { ConfirmDialog, EmptyState, InlineNotice, Panel, StatusPill } from "../../components/AppFrame";
+import { ImageSearch } from "../../components/ImageSearch";
+import { ImageMasonryGrid } from "../../components/ImageMasonryGrid";
+import { useImagePages, matchesProject } from "../../components/useImagePages";
+import { InfiniteScrollTrigger } from "../../components/InfiniteScrollTrigger";
+import { ImageActionSheet, DeleteImageDialog } from "../../components/ImageActionSheet";
 import { GeneratedImageLightbox, GeneratedImagePreviewButton } from "../../components/GeneratedImagePreview";
 import {
   apiFetch,
@@ -31,13 +36,15 @@ const historyPageSize = 50;
 export default function HistoryLibrary() {
   const router = useRouter();
   const [tasks, setTasks] = useState<Task[]>([]);
-  const [images, setImages] = useState<GeneratedImage[]>([]);
   const [taskPageInfo, setTaskPageInfo] = useState<PageInfo | null>(null);
-  const [imagePageInfo, setImagePageInfo] = useState<PageInfo | null>(null);
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
   const [detail, setDetail] = useState<TaskDetail | null>(null);
   const [message, setMessage] = useState("");
-  const [selectedPreviewImage, setSelectedPreviewImage] = useState<GeneratedImage | null>(null);
+  const [view, setView] = useState<"images" | "tasks">("images");
+  const [previewId, setPreviewId] = useState<string | null>(null);
+  const [actionId, setActionId] = useState<string | null>(null);
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const viewButton = useRef<HTMLButtonElement>(null);
   const [pendingDeleteImage, setPendingDeleteImage] = useState<GeneratedImage | null>(null);
   const [projects, setProjects] = useState<ImageProject[]>([]);
   const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
@@ -45,10 +52,14 @@ export default function HistoryLibrary() {
   const [creatingProject, setCreatingProject] = useState(false);
   const [pendingArchiveProject, setPendingArchiveProject] = useState<ImageProject | null>(null);
   const [archivingProject, setArchivingProject] = useState(false);
-  const [deletingImage, setDeletingImage] = useState(false);
   const [loadingMoreTasks, setLoadingMoreTasks] = useState(false);
-  const [loadingMoreImages, setLoadingMoreImages] = useState(false);
+  const [taskPageError, setTaskPageError] = useState("");
+  const [onlyFavorites, setOnlyFavorites] = useState(false);
+  const [imageSearch, setImageSearch] = useState("");
+  const [imageSort, setImageSort] = useState<"newest" | "oldest">("newest");
 
+  const gallery = useImagePages(selectedProjectId, imageSearch, imageSort, onlyFavorites);
+  const { images, pageInfo: imagePageInfo } = gallery;
   const [historyRevision, setHistoryRevision] = useState(0);
   const readSequence = useRef(0);
   const reads = useRef(new Map<string, { sequence: number; controller: AbortController }>());
@@ -83,14 +94,7 @@ export default function HistoryLibrary() {
 
   function selectProject(projectId: string | null) {
     if (currentProjectId.current === projectId) return;
-    // 在点击时立即失效旧作用域，不等下一次 effect 才取消。
     currentProjectId.current = projectId;
-    cancelReads();
-    setImages([]);
-    setImagePageInfo(null);
-    setDetail(null);
-    setLoadingMoreImages(false);
-    setLoadingMoreTasks(false);
     setSelectedProjectId(projectId);
   }
 
@@ -103,15 +107,22 @@ export default function HistoryLibrary() {
   }
 
   useEffect(() => {
-    void loadHistory();
-    return cancelReads;
-  }, [selectedProjectId]);
+    // 等挂载稳定后再请求，避免同一轮卸载又挂载时重复加载首页。
+    let disposed = false;
+    queueMicrotask(() => {
+      if (!disposed) void loadHistory();
+    });
+    return () => {
+      disposed = true;
+      cancelReads();
+    };
+  }, []);
 
   useEffect(() => {
-    if (!selectedTaskId || historyLoading.current) return;
+    if (view !== "tasks" || !selectedTaskId || historyLoading.current) return;
     void loadTaskDetail(selectedTaskId);
     return () => cancelRead("detail");
-  }, [selectedTaskId, selectedProjectId, historyRevision]);
+  }, [view, selectedTaskId, historyRevision]);
 
   const selectedTask = useMemo(
     () =>
@@ -121,22 +132,59 @@ export default function HistoryLibrary() {
       null,
     [detail?.task, selectedTaskId, tasks]
   );
-  const selectedTaskImages = useMemo(
-    () =>
-      (detail && detail.task.id === selectedTask?.id
-        ? detail.images
-        : images.filter((image) => image.taskId === selectedTask?.id)
-      ).filter((image) => !selectedProjectId || image.projectId === selectedProjectId),
-    [detail, images, selectedTask?.id, selectedProjectId]
-  );
+  const selectedTaskImages = useMemo(() => {
+    if (view !== "tasks") return [];
+    const byId = new Map(images.map((image) => [image.id, image]));
+    // 任务接口不包含收藏标记，优先使用资产列表中已更新的同一张图。
+    const taskImages =
+      detail && detail.task.id === selectedTask?.id
+        ? detail.images.map((image) => byId.get(image.id) ?? image)
+        : images.filter((image) => image.taskId === selectedTask?.id);
+    return taskImages.filter((image) => matchesProject(image, selectedProjectId));
+  }, [detail, images, selectedTask?.id, selectedProjectId, view]);
+  const galleryImages = view === "images" ? images : selectedTaskImages;
+  const selectedPreviewImage = previewId ? (galleryImages.find((image) => image.id === previewId) ?? null) : null;
+  const actionImage = actionId && galleryImages.find((image) => image.id === actionId);
+
+  function openPreview(image: GeneratedImage) {
+    setMessage("");
+    setPreviewId(image.id);
+  }
+
+  function openActions(image: GeneratedImage) {
+    setMessage("");
+    setActionId(image.id);
+  }
+
   const activeTaskIds = useMemo(
     () => tasks.filter((task) => isActiveTaskStatus(task.status)).map((task) => task.id),
     [tasks]
   );
   const activeTaskIdsKey = activeTaskIds.join("|");
-  const loadedImagePageCount = imagePageInfo
-    ? Math.min(imagePageInfo.total, imagePageInfo.offset + imagePageInfo.limit)
-    : images.length;
+  const hasFilters = !!(imageSearch || selectedProjectId || onlyFavorites);
+  const scopeName =
+    selectedProjectId === "ungrouped"
+      ? "未分组"
+      : (projects.find((item) => item.id === selectedProjectId)?.name ?? "全部资产");
+  const imageCount = Math.max(images.length, imagePageInfo?.total ?? images.length);
+
+  const mergePolledImages = useEffectEvent((incoming: GeneratedImage[], updatedTasks: Task[]) => {
+    // 轮询不带收藏标记，仅补入符合当前项目和关键词的新图。
+    if (!incoming.length || onlyFavorites) return;
+    const keyword = imageSearch.toLowerCase();
+    const prompts = new Map(updatedTasks.map((task) => [task.id, task.prompt]));
+    gallery.mergeNewImages(
+      incoming.filter(
+        (image) =>
+          !image.deletedAt &&
+          image.visibility !== "HIDDEN" &&
+          matchesProject(image, selectedProjectId) &&
+          (!keyword ||
+            image.generationMetadata.prompt.toLowerCase().includes(keyword) ||
+            prompts.get(image.taskId)?.toLowerCase().includes(keyword))
+      )
+    );
+  });
 
   useEffect(() => {
     if (activeTaskIds.length === 0) return;
@@ -168,12 +216,7 @@ export default function HistoryLibrary() {
           if (selected) {
             updateDetail({ task: selected, images: result.images.filter((image) => image.taskId === selected.id) });
           }
-          setImages((items) =>
-            mergeImagesIntoList(
-              items,
-              result.images.filter((image) => !selectedProjectId || image.projectId === selectedProjectId)
-            )
-          );
+          mergePolledImages(result.images, result.tasks);
         }
       } catch {
         // 单轮失败保留现有结果，下一轮自动恢复；主动取消不显示错误。
@@ -203,12 +246,13 @@ export default function HistoryLibrary() {
       cancelRead("poll");
       document.removeEventListener("visibilitychange", visibilityChanged);
     };
-  }, [activeTaskIdsKey, selectedProjectId, historyRevision]);
+  }, [activeTaskIdsKey, historyRevision]);
 
-  async function loadHistory(options: { append?: boolean; quiet?: boolean } = {}) {
+  async function loadHistory(options: { append?: boolean } = {}) {
     if (options.append) {
       if (historyLoading.current || reads.current.has("moreTasks") || !taskPageInfo?.hasMore) return;
       const read = beginRead("moreTasks");
+      setTaskPageError("");
       setLoadingMoreTasks(true);
       try {
         const taskResult = await apiFetch<{ tasks: Task[]; pageInfo: PageInfo }>(
@@ -219,7 +263,8 @@ export default function HistoryLibrary() {
         setTasks((current) => mergeTasks(current, taskResult.tasks));
         setTaskPageInfo(taskResult.pageInfo);
       } catch (error) {
-        if (read.isCurrent()) setMessage(error instanceof Error ? error.message : "更多生成任务加载失败，请稍后重试。");
+        if (read.isCurrent())
+          setTaskPageError(error instanceof Error ? error.message : "更多生成任务加载失败，请稍后重试。");
       } finally {
         if (read.isCurrent()) setLoadingMoreTasks(false);
         read.finish();
@@ -229,28 +274,27 @@ export default function HistoryLibrary() {
     cancelReads();
     historyLoading.current = true;
     setLoadingMoreTasks(false);
-    setLoadingMoreImages(false);
+    setTaskPageError("");
     const read = beginRead("history");
-    if (!options.quiet) setMessage("");
+    setMessage("");
     try {
-      const [taskResult, imageResult, projectResult] = await Promise.all([
+      const [taskResult, projectResult] = await Promise.all([
         apiFetch<{ tasks: Task[]; pageInfo: PageInfo }>(`/api/generation/tasks?limit=${historyPageSize}&offset=0`, {
-          signal: read.signal
-        }),
-        apiFetch<{ images: GeneratedImage[]; pageInfo: PageInfo }>(buildImagesPath(selectedProjectId, 0), {
           signal: read.signal
         }),
         apiFetch<{ projects: ImageProject[] }>("/api/image-projects", { signal: read.signal })
       ]);
       if (!read.isCurrent()) return;
-      if (selectedProjectId && !projectResult.projects.some((project) => project.id === selectedProjectId)) {
+      const projectId = currentProjectId.current;
+      if (
+        projectId &&
+        projectId !== "ungrouped" &&
+        !projectResult.projects.some((project) => project.id === projectId)
+      ) {
         selectProject(null);
-        return;
       }
       setTasks(taskResult.tasks);
-      setImages(imageResult.images);
       setTaskPageInfo(taskResult.pageInfo);
-      setImagePageInfo(imageResult.pageInfo);
       setProjects(projectResult.projects);
       selectTask(
         taskResult.tasks.some((task) => task.id === currentTaskId.current)
@@ -258,7 +302,7 @@ export default function HistoryLibrary() {
           : (taskResult.tasks[0]?.id ?? null)
       );
     } catch (error) {
-      if (read.isCurrent() && !options.quiet) {
+      if (read.isCurrent()) {
         setMessage(error instanceof Error ? error.message : "生成历史加载失败，请稍后重试。");
       }
     } finally {
@@ -270,25 +314,9 @@ export default function HistoryLibrary() {
     }
   }
 
-  async function loadMoreImages() {
-    if (historyLoading.current || reads.current.has("moreImages") || !imagePageInfo?.hasMore) return;
-    const read = beginRead("moreImages");
-    setLoadingMoreImages(true);
-    try {
-      const nextOffset = imagePageInfo.offset + imagePageInfo.limit;
-      const imageResult = await apiFetch<{ images: GeneratedImage[]; pageInfo: PageInfo }>(
-        buildImagesPath(selectedProjectId, nextOffset),
-        { signal: read.signal }
-      );
-      if (!read.isCurrent()) return;
-      setImages((current) => appendImages(current, imageResult.images));
-      setImagePageInfo(imageResult.pageInfo);
-    } catch (error) {
-      if (read.isCurrent()) setMessage(error instanceof Error ? error.message : "更多项目资产加载失败，请稍后重试。");
-    } finally {
-      if (read.isCurrent()) setLoadingMoreImages(false);
-      read.finish();
-    }
+  function refreshLibrary() {
+    gallery.reload();
+    void loadHistory();
   }
 
   function updateDetail(result: TaskDetail) {
@@ -313,12 +341,6 @@ export default function HistoryLibrary() {
       if (!read.isCurrent() || currentTaskId.current !== taskId) return;
       updateDetail(result);
       setTasks((items) => mergeTaskIntoList(items, result.task));
-      setImages((items) =>
-        mergeImagesIntoList(
-          items,
-          result.images.filter((image) => !selectedProjectId || image.projectId === selectedProjectId)
-        )
-      );
     } catch (error) {
       if (read.isCurrent()) setMessage(error instanceof Error ? error.message : "任务详情加载失败，请稍后重试。");
     } finally {
@@ -336,11 +358,15 @@ export default function HistoryLibrary() {
   }
 
   async function toggleFavorite(image: GeneratedImage) {
+    if (busyId) return;
+    setBusyId(image.id);
     try {
       const result = await apiFetch<{ imageId: string; favorite: boolean }>(`/api/images/${image.id}/favorite`, {
         method: image.favorite ? "DELETE" : "POST"
       });
-      setImages((items) => items.map((item) => (item.id === image.id ? { ...item, favorite: result.favorite } : item)));
+      if (onlyFavorites && !result.favorite) removeFromGallery(image);
+      else if (onlyFavorites && result.favorite) gallery.reload();
+      else gallery.updateImage({ ...image, favorite: result.favorite });
       setDetail((value) =>
         value
           ? {
@@ -352,39 +378,41 @@ export default function HistoryLibrary() {
       setMessage(result.favorite ? "图片已收藏。" : "图片已取消收藏。");
     } catch (error) {
       setMessage(error instanceof Error ? error.message : "收藏状态更新失败，请稍后重试。");
+    } finally {
+      setBusyId(null);
     }
   }
 
   async function downloadImage(image: GeneratedImage) {
+    if (busyId) return;
+    setBusyId(image.id);
     try {
       const fileName = await downloadGeneratedImage(image.id);
       setMessage(`已开始下载 ${fileName}`);
     } catch (error) {
       setMessage(error instanceof Error ? error.message : "下载失败，请稍后重试。");
+    } finally {
+      setBusyId(null);
     }
   }
 
-  async function confirmDeleteImage() {
-    if (!pendingDeleteImage) {
-      return;
-    }
-    setDeletingImage(true);
-    try {
-      await apiFetch<{ imageId: string; deleted: boolean }>(`/api/images/${pendingDeleteImage.id}`, {
-        method: "DELETE"
-      });
-      setImages((items) => items.filter((item) => item.id !== pendingDeleteImage.id));
-      setDetail((value) =>
-        value ? { ...value, images: value.images.filter((item) => item.id !== pendingDeleteImage.id) } : value
-      );
-      setSelectedPreviewImage((value) => (value?.id === pendingDeleteImage.id ? null : value));
-      setPendingDeleteImage(null);
-      setMessage("图片已删除。");
-    } catch (error) {
-      setMessage(error instanceof Error ? error.message : "删除失败，请稍后重试。");
-    } finally {
-      setDeletingImage(false);
-    }
+  function removeFromGallery(image: GeneratedImage) {
+    gallery.removeImage(image.id);
+    setPreviewId(null);
+    setActionId(null);
+    requestAnimationFrame(() => {
+      if (document.activeElement === document.body || document.activeElement?.matches(".chat-library-dialog")) {
+        viewButton.current?.focus({ preventScroll: true });
+      }
+    });
+  }
+
+  function imageDeleted(image: GeneratedImage) {
+    removeFromGallery(image);
+    setDetail((value) => value && { ...value, images: value.images.filter((item) => item.id !== image.id) });
+    setPendingDeleteImage(null);
+    setMessage("图片已删除。");
+    void loadProjectsQuietly();
   }
 
   async function createProject() {
@@ -416,11 +444,9 @@ export default function HistoryLibrary() {
         method: "POST",
         body: { projectId }
       });
-      setImages((items) =>
-        selectedProjectId && projectId !== selectedProjectId
-          ? items.filter((item) => item.id !== image.id)
-          : items.map((item) => (item.id === image.id ? result.image : item))
-      );
+      if (currentProjectId.current !== selectedProjectId) return;
+      if (!matchesProject(result.image, selectedProjectId)) removeFromGallery(image);
+      else gallery.updateImage(result.image);
       setDetail((value) =>
         value
           ? {
@@ -462,7 +488,9 @@ export default function HistoryLibrary() {
       if (currentProjectId.current === pendingArchiveProject.id) {
         selectProject(null);
       } else {
-        void loadHistory({ quiet: true });
+        gallery.reload();
+        setDetail(null);
+        setHistoryRevision((revision) => revision + 1);
       }
       setPendingArchiveProject(null);
       setMessage("项目已归档，图片已回到未分组状态。");
@@ -473,33 +501,61 @@ export default function HistoryLibrary() {
     }
   }
 
-  function regenerateTask(task: Task) {
-    saveGenerationDraft({
-      prompt: task.prompt,
-      negativePrompt: task.negativePrompt ?? undefined,
-      style: task.style,
-      aspectRatio: task.aspectRatio,
-      quality: task.quality,
-      quantity: task.quantity,
-      model: resolveSelectableImageModel(task.modelName),
-      channel: task.channel,
-      mode: "reuse"
-    });
-    router.push(
-      buildGeneratePath({
+  function regenerateTask(task: Task | GeneratedImage["generationMetadata"]) {
+    try {
+      saveGenerationDraft({
+        prompt: task.prompt,
+        negativePrompt: task.negativePrompt ?? undefined,
         style: task.style,
         aspectRatio: task.aspectRatio,
         quality: task.quality,
         quantity: task.quantity,
         model: resolveSelectableImageModel(task.modelName),
-        channel: task.channel
-      })
-    );
+        channel: task.channel,
+        mode: "reuse"
+      });
+      router.push(
+        buildGeneratePath({
+          style: task.style,
+          aspectRatio: task.aspectRatio,
+          quality: task.quality,
+          quantity: task.quantity,
+          model: resolveSelectableImageModel(task.modelName),
+          channel: task.channel
+        })
+      );
+    } catch {
+      setMessage("保存生成参数失败，请手动复制提示词。");
+    }
   }
 
   return (
     <div className="chat-library-body">
-      {message ? (
+      <div className="mb-3 flex items-center justify-between gap-2">
+        <div role="group" aria-label="图片库视图" className="flex rounded-xl bg-black/30 p-1 text-sm text-white/65">
+          {(["images", "tasks"] as const).map((mode) => (
+            <button
+              type="button"
+              key={mode}
+              ref={view === mode ? viewButton : undefined}
+              aria-pressed={view === mode}
+              className="focus-ring min-h-11 rounded-lg px-5 aria-pressed:bg-[#304239] aria-pressed:text-white"
+              onClick={() => setView(mode)}
+            >
+              {mode === "images" ? "图片" : "任务"}
+            </button>
+          ))}
+        </div>
+        <button
+          type="button"
+          className="focus-ring flex min-h-11 items-center gap-2 rounded-xl px-3 text-sm text-white/75 hover:bg-white/10"
+          onClick={refreshLibrary}
+        >
+          <RefreshCw size={15} aria-hidden="true" />
+          刷新
+        </button>
+      </div>
+      {message && !selectedPreviewImage ? (
         <div className="mb-5">
           <InlineNotice tone={message.includes("失败") ? "danger" : "success"}>
             {message}{" "}
@@ -511,18 +567,21 @@ export default function HistoryLibrary() {
           </InlineNotice>
         </div>
       ) : null}
-      <Panel className="mb-5">
-        <div className="flex flex-wrap items-start justify-between gap-4">
-          <div>
-            <h2 className="text-xl font-semibold">项目工作台</h2>
-            <p className="mt-1 text-sm text-white/52">按项目集整理历史图片，确认可复用素材后再收藏、下载或生成变体。</p>
-          </div>
-          <div className="flex w-full flex-col gap-2 sm:w-auto sm:min-w-72">
+      <details className="group/projects mb-4 rounded-xl border border-white/10 bg-white/[0.025] px-3 sm:px-4">
+        <summary className="focus-ring flex min-h-12 cursor-pointer list-none items-center gap-2 text-sm [&::-webkit-details-marker]:hidden">
+          <h2 className="shrink-0 font-medium">项目工作台</h2>
+          <span className="ml-auto truncate text-xs text-white/65">{scopeName}</span>
+          <ChevronDown size={16} className="shrink-0 text-white/60 group-open/projects:rotate-180" aria-hidden="true" />
+        </summary>
+        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-white/10 pt-3">
+          <p className="text-sm text-white/60">按项目整理图片</p>
+          <div className="flex w-full min-w-0 flex-col gap-2 sm:w-auto sm:min-w-72">
             <div className="flex gap-2">
               <input
                 className="focus-ring min-w-0 flex-1 rounded-2xl border border-white/12 bg-black/28 px-3 py-2 text-sm text-white"
                 value={newProjectName}
                 onChange={(event) => setNewProjectName(event.target.value)}
+                aria-label="新项目名称"
                 placeholder="新项目名称"
               />
               <button
@@ -537,7 +596,7 @@ export default function HistoryLibrary() {
             </div>
           </div>
         </div>
-        <div className="mt-4 flex flex-wrap gap-2">
+        <div className="my-3 flex flex-wrap gap-2">
           <button
             className={`focus-ring rounded-full border px-3 py-2 text-sm transition-colors duration-200 ${
               selectedProjectId === null
@@ -545,23 +604,36 @@ export default function HistoryLibrary() {
                 : "border-white/12 text-white/68 hover:bg-white/10"
             }`}
             type="button"
+            aria-pressed={selectedProjectId === null}
             onClick={() => selectProject(null)}
           >
-            全部资产 · {imagePageInfo?.total ?? images.length}
+            全部资产
+          </button>
+          <button
+            type="button"
+            aria-pressed={selectedProjectId === "ungrouped"}
+            className="focus-ring min-h-11 rounded-full border border-white/12 px-3 text-sm text-white/70 aria-pressed:border-mint/70 aria-pressed:bg-mint/10 aria-pressed:text-white"
+            onClick={() => selectProject("ungrouped")}
+          >
+            未分组
           </button>
           {projects.map((project) => (
-            <span key={project.id} className="inline-flex items-center gap-1 rounded-full border border-white/12">
+            <span
+              key={project.id}
+              className="inline-flex max-w-full items-center gap-1 rounded-full border border-white/12"
+            >
               <button
-                className={`focus-ring rounded-l-full px-3 py-2 text-sm transition-colors duration-200 ${
+                className={`focus-ring min-h-11 truncate rounded-l-full px-3 py-2 text-sm transition-colors duration-200 ${
                   selectedProjectId === project.id ? "bg-mint/10 text-white" : "text-white/68 hover:bg-white/10"
                 }`}
                 type="button"
+                aria-pressed={selectedProjectId === project.id}
                 onClick={() => selectProject(project.id)}
               >
                 {project.name} · {project.imageCount ?? 0}
               </button>
               <button
-                className="focus-ring rounded-r-full px-2 py-2 text-white/48 transition-colors hover:bg-white/10 hover:text-white"
+                className="focus-ring grid size-11 shrink-0 place-items-center rounded-r-full px-2 py-2 text-white/48 transition-colors hover:bg-white/10 hover:text-white"
                 type="button"
                 aria-label={`归档项目 ${project.name}`}
                 title="归档项目"
@@ -572,216 +644,282 @@ export default function HistoryLibrary() {
             </span>
           ))}
         </div>
-        {imagePageInfo?.hasMore ? (
-          <div className="mt-4 flex justify-end">
-            <button
-              className="focus-ring rounded-full border border-white/12 px-4 py-2 text-sm text-white/72 transition-colors hover:bg-white/10 disabled:cursor-not-allowed disabled:opacity-50"
-              disabled={loadingMoreImages}
-              onClick={() => void loadMoreImages()}
-              type="button"
-            >
-              {loadingMoreImages
-                ? "正在加载…"
-                : `加载更多资产（已载入 ${loadedImagePageCount}/${imagePageInfo.total}）`}
-            </button>
-          </div>
-        ) : null}
-      </Panel>
-      <div className="grid gap-5 xl:grid-cols-[0.85fr_1.15fr]">
-        <Panel>
-          <div className="mb-4 flex items-center justify-between gap-3">
-            <h2 className="text-xl font-semibold">任务列表</h2>
-            <button
-              className="focus-ring inline-flex items-center gap-2 rounded-full border border-white/10 px-3 py-2 text-sm text-white/70 hover:bg-white/10"
-              type="button"
-              onClick={() => void loadHistory()}
-            >
-              <RefreshCw className="size-4" aria-hidden="true" />
-              刷新
-            </button>
-          </div>
-          <div className="space-y-3">
-            {tasks.map((task) => (
+      </details>
+      {view === "images" ? (
+        <>
+          <div className="mb-4 flex flex-col gap-2 sm:flex-row sm:items-center">
+            <ImageSearch value={imageSearch} onSearch={setImageSearch} />
+            <div className="flex items-center gap-2">
               <button
-                key={task.id}
-                className={`focus-ring w-full rounded-2xl border p-4 text-left transition-colors duration-200 ${
-                  selectedTask?.id === task.id
-                    ? "border-mint/70 bg-mint/10"
-                    : "border-white/10 bg-black/20 hover:bg-white/8"
-                }`}
                 type="button"
-                onClick={() => selectTask(task.id)}
+                aria-pressed={onlyFavorites}
+                className="focus-ring flex min-h-11 shrink-0 items-center gap-1.5 rounded-xl border border-white/12 px-3 text-sm text-white/75 aria-pressed:border-mint/50 aria-pressed:bg-mint/10 aria-pressed:text-mint"
+                onClick={() => setOnlyFavorites((active) => !active)}
               >
-                <div className="flex items-start justify-between gap-4">
-                  <p className="min-w-0 flex-1 line-clamp-2 text-sm leading-6 text-white/74">{task.prompt}</p>
-                  <StatusPill className="min-w-[4.75rem]">{task.status}</StatusPill>
-                </div>
-                <p className="mt-3 text-xs text-white/46">
-                  {formatStyleLabel(task.style)} · {task.aspectRatio} · {task.quantity} 张 ·{" "}
-                  {formatCredits(task.creditCost)}
-                </p>
+                <Heart size={15} aria-hidden="true" fill={onlyFavorites ? "currentColor" : "none"} />
+                只看收藏
               </button>
-            ))}
-            {taskPageInfo?.hasMore ? (
-              <button
-                className="focus-ring w-full rounded-2xl border border-white/12 px-4 py-3 text-sm text-white/72 transition-colors hover:bg-white/10 disabled:cursor-not-allowed disabled:opacity-50"
-                disabled={loadingMoreTasks}
-                onClick={() => void loadHistory({ append: true })}
-                type="button"
+              <select
+                className="focus-ring min-h-11 min-w-0 rounded-xl border border-white/12 bg-[#131815] px-2 text-sm text-white/75"
+                aria-label="历史图片排序"
+                value={imageSort}
+                onChange={(event) => setImageSort(event.target.value === "oldest" ? "oldest" : "newest")}
               >
-                {loadingMoreTasks ? "正在加载…" : `加载更多任务（已显示 ${tasks.length}/${taskPageInfo.total}）`}
+                <option value="newest">最近生成</option>
+                <option value="oldest">最早生成</option>
+              </select>
+              <span role="status" className="ml-auto shrink-0 text-xs tabular-nums text-white/65">
+                {imagePageInfo && (
+                  <>
+                    <span className="sr-only">已显示 {images.length} 张，共 </span>
+                    {imageCount} 张
+                  </>
+                )}
+              </span>
+            </div>
+          </div>
+          {images.length ? (
+            <ImageMasonryGrid
+              label="历史"
+              images={images}
+              projects={projects}
+              busyId={busyId}
+              onPreview={openPreview}
+              onMore={openActions}
+              onFavorite={toggleFavorite}
+              onDownload={downloadImage}
+              renderTitle={(image) => (
+                <Link
+                  prefetch={false}
+                  href={`/images/${image.id}`}
+                  aria-label="详情"
+                  title={image.generationMetadata.prompt}
+                >
+                  {image.generationMetadata.prompt || "未命名创作"}
+                </Link>
+              )}
+            />
+          ) : imagePageInfo && hasFilters ? (
+            <EmptyState
+              title="没有匹配的图片"
+              description="试试其他关键词，或清除筛选查看全部图片。"
+              actionLabel="清除筛选"
+              onAction={() => {
+                selectProject(null);
+                setOnlyFavorites(false);
+                setImageSearch("");
+              }}
+            />
+          ) : imagePageInfo ? (
+            <EmptyState
+              title="暂无生成图片"
+              description={activeTaskIds.length ? "图片正在生成，完成后会自动显示。" : "完成创作后，图片会显示在这里。"}
+              actionLabel="去生成图片"
+              actionHref="/chat"
+            />
+          ) : gallery.error ? (
+            <InlineNotice tone="danger">
+              {gallery.error}{" "}
+              <button type="button" className="min-h-11 underline" onClick={gallery.reload}>
+                重新加载图片
               </button>
-            ) : null}
-            {tasks.length === 0 ? (
-              <EmptyState
-                title="暂无生成任务"
-                description="提交图片生成后，任务状态、消耗积分和提示词会显示在这里。"
-                actionLabel="去生成图片"
-                actionHref="/generate"
+            </InlineNotice>
+          ) : (
+            <p className="py-10 text-center text-sm text-white/70" role="status">
+              正在加载图片…
+            </p>
+          )}
+          <InfiniteScrollTrigger
+            hasMore={!!imagePageInfo?.hasMore}
+            loadingMore={gallery.loadingMore}
+            error={gallery.error}
+            onLoadMore={gallery.loadMore}
+            className="mt-4 text-center"
+            label={`加载更多资产（已载入 ${images.length}/${imageCount}）`}
+          />
+        </>
+      ) : (
+        <div className="grid gap-5 [overflow-wrap:anywhere] xl:grid-cols-[0.85fr_1.15fr] [&>section]:min-w-0">
+          <Panel>
+            <h2 className="mb-4 text-xl font-semibold">任务列表</h2>
+            <div className="space-y-3">
+              {tasks.map((task) => (
+                <button
+                  key={task.id}
+                  className={`focus-ring w-full rounded-2xl border p-4 text-left transition-colors duration-200 ${
+                    selectedTask?.id === task.id
+                      ? "border-mint/70 bg-mint/10"
+                      : "border-white/10 bg-black/20 hover:bg-white/8"
+                  }`}
+                  type="button"
+                  onClick={() => selectTask(task.id)}
+                >
+                  <div className="flex items-start justify-between gap-4">
+                    <p className="min-w-0 flex-1 line-clamp-2 text-sm leading-6 text-white/74">{task.prompt}</p>
+                    <StatusPill className="min-w-[4.75rem]">{task.status}</StatusPill>
+                  </div>
+                  <p className="mt-3 text-xs text-white/46">
+                    {formatStyleLabel(task.style)} · {task.aspectRatio} · {task.quantity} 张 ·{" "}
+                    {formatCredits(task.creditCost)}
+                  </p>
+                </button>
+              ))}
+              <InfiniteScrollTrigger
+                hasMore={!!taskPageInfo?.hasMore}
+                error={taskPageError}
+                loadingMore={loadingMoreTasks}
+                onLoadMore={() => void loadHistory({ append: true })}
+                className="mt-3"
+                label={`加载更多任务（已显示 ${tasks.length}/${taskPageInfo?.total ?? tasks.length}）`}
               />
-            ) : null}
-          </div>
-        </Panel>
-
-        <Panel>
-          <div className="mb-5 flex flex-wrap items-start justify-between gap-3">
-            <div>
-              <h2 className="text-xl font-semibold">任务详情</h2>
-              <p className="mt-1 text-sm text-white/50">{selectedTask?.id ?? "未选择任务"}</p>
-            </div>
-            {selectedTask ? <StatusPill className="min-w-[4.75rem]">{selectedTask.status}</StatusPill> : null}
-          </div>
-
-          {selectedTask ? (
-            <div className="mb-5 rounded-2xl border border-white/10 bg-black/20 p-4">
-              <p className="text-sm leading-6 text-white/76">{selectedTask.prompt}</p>
-              <div className="mt-4 flex flex-wrap gap-2">
-                <button
-                  className="focus-ring inline-flex items-center gap-2 rounded-full border border-white/10 px-3 py-2 text-sm text-white/70 hover:bg-white/10"
-                  type="button"
-                  onClick={() => void copyPrompt(selectedTask.prompt)}
-                >
-                  <Copy className="size-4" aria-hidden="true" />
-                  复制提示词
-                </button>
-                <button
-                  className="focus-ring inline-flex items-center gap-2 rounded-full bg-mint px-3 py-2 text-sm font-semibold text-ink hover:bg-volt"
-                  onClick={() => regenerateTask(selectedTask)}
-                  type="button"
-                >
-                  <RefreshCw className="size-4" aria-hidden="true" />
-                  再次生成
-                </button>
-              </div>
-              <dl className="mt-4 grid gap-3 text-xs text-white/52 sm:grid-cols-2 lg:grid-cols-4">
-                <div>
-                  <dt>风格</dt>
-                  <dd className="mt-1 text-white/80">{formatStyleLabel(selectedTask.style)}</dd>
-                </div>
-                <div>
-                  <dt>比例</dt>
-                  <dd className="mt-1 text-white/80">{selectedTask.aspectRatio}</dd>
-                </div>
-                <div>
-                  <dt>质量</dt>
-                  <dd className="mt-1 text-white/80">{formatQualityLabel(selectedTask.quality)}</dd>
-                </div>
-                <div>
-                  <dt>积分</dt>
-                  <dd className="mt-1 text-white/80">{formatCredits(selectedTask.creditCost)}</dd>
-                </div>
-                <div>
-                  <dt>创建时间</dt>
-                  <dd className="mt-1 text-white/80">{formatTaskTimestamp(selectedTask.createdAt)}</dd>
-                </div>
-                <div>
-                  <dt>开始时间</dt>
-                  <dd className="mt-1 text-white/80">{formatTaskTimestamp(selectedTask.startedAt)}</dd>
-                </div>
-                <div>
-                  <dt>完成时间</dt>
-                  <dd className="mt-1 text-white/80">{formatTaskTimestamp(selectedTask.completedAt)}</dd>
-                </div>
-                <div>
-                  <dt>更新时间</dt>
-                  <dd className="mt-1 text-white/80">{formatTaskTimestamp(selectedTask.updatedAt)}</dd>
-                </div>
-              </dl>
-            </div>
-          ) : null}
-
-          <div className="grid gap-3 sm:grid-cols-2">
-            {selectedTaskImages.map((image, index) => (
-              <article key={image.id} className="overflow-hidden rounded-2xl border border-white/12 bg-black/20">
-                <GeneratedImagePreviewButton
-                  alt="历史生成图片"
-                  ariaLabel={`预览历史第 ${index + 1} 张生成图片`}
-                  className="rounded-none border-0 border-b border-white/10 bg-transparent hover:translate-y-0 hover:border-b-mint/60"
-                  image={image}
-                  onOpen={() => setSelectedPreviewImage(image)}
+              {tasks.length === 0 ? (
+                <EmptyState
+                  title="暂无生成任务"
+                  description="提交图片生成后，任务状态、消耗积分和提示词会显示在这里。"
+                  actionLabel="去生成图片"
+                  actionHref="/generate"
                 />
-                <div className="flex flex-wrap gap-2 p-3">
-                  <Link
-                    className="focus-ring inline-flex items-center gap-1.5 rounded-full border border-white/12 px-3 py-2 text-xs text-white/68 transition-colors duration-200 hover:bg-white/10 hover:text-white"
-                    href={`/images/${image.id}`}
-                  >
-                    <ArrowUpRight className="size-3.5" aria-hidden="true" />
-                    详情
-                  </Link>
+              ) : null}
+            </div>
+          </Panel>
+
+          <Panel>
+            <div className="mb-5 flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <h2 className="text-xl font-semibold">任务详情</h2>
+                <p className="mt-1 text-sm text-white/50">{selectedTask?.id ?? "未选择任务"}</p>
+              </div>
+              {selectedTask ? <StatusPill className="min-w-[4.75rem]">{selectedTask.status}</StatusPill> : null}
+            </div>
+
+            {selectedTask ? (
+              <div className="mb-5 rounded-2xl border border-white/10 bg-black/20 p-4">
+                <p className="text-sm leading-6 text-white/76">{selectedTask.prompt}</p>
+                <div className="mt-4 flex flex-wrap gap-2">
                   <button
-                    className="icon-action"
+                    className="focus-ring inline-flex items-center gap-2 rounded-full border border-white/10 px-3 py-2 text-sm text-white/70 hover:bg-white/10"
                     type="button"
-                    onClick={() => void toggleFavorite(image)}
-                    aria-label="切换收藏"
+                    onClick={() => void copyPrompt(selectedTask.prompt)}
                   >
-                    <Heart className={`size-4 ${image.favorite ? "fill-current text-ember" : ""}`} aria-hidden="true" />
+                    <Copy className="size-4" aria-hidden="true" />
+                    复制提示词
                   </button>
                   <button
-                    className="icon-action"
+                    className="focus-ring inline-flex items-center gap-2 rounded-full bg-mint px-3 py-2 text-sm font-semibold text-ink hover:bg-volt"
+                    onClick={() => regenerateTask(selectedTask)}
                     type="button"
-                    onClick={() => void downloadImage(image)}
-                    aria-label="下载图片"
                   >
-                    <Download className="size-4" aria-hidden="true" />
-                  </button>
-                  <label className="min-w-36 flex-1 text-xs text-white/50">
-                    项目
-                    <select
-                      className="focus-ring mt-1 w-full rounded-full border border-white/12 bg-black px-3 py-2 text-xs text-white/72"
-                      value={image.projectId ?? ""}
-                      onChange={(event) => void assignImageProject(image, event.target.value || null)}
-                    >
-                      <option value="">未分组</option>
-                      {projects.map((project) => (
-                        <option key={project.id} value={project.id}>
-                          {project.name}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                  <button
-                    className="icon-action"
-                    type="button"
-                    onClick={() => setPendingDeleteImage(image)}
-                    aria-label="删除图片"
-                  >
-                    <Trash2 className="size-4" aria-hidden="true" />
+                    <RefreshCw className="size-4" aria-hidden="true" />
+                    再次生成
                   </button>
                 </div>
-              </article>
-            ))}
-          </div>
-        </Panel>
-      </div>
-      <ConfirmDialog
-        open={Boolean(pendingDeleteImage)}
-        title="确认删除图片？"
-        description="删除后这张图片会从历史记录中移除，后续需要重新生成或从备份恢复。"
-        confirmLabel="删除图片"
-        loading={deletingImage}
-        onCancel={() => setPendingDeleteImage(null)}
-        onConfirm={() => void confirmDeleteImage()}
-      />
+                <dl className="mt-4 grid gap-3 text-xs text-white/52 sm:grid-cols-2 lg:grid-cols-4">
+                  <div>
+                    <dt>风格</dt>
+                    <dd className="mt-1 text-white/80">{formatStyleLabel(selectedTask.style)}</dd>
+                  </div>
+                  <div>
+                    <dt>比例</dt>
+                    <dd className="mt-1 text-white/80">{selectedTask.aspectRatio}</dd>
+                  </div>
+                  <div>
+                    <dt>质量</dt>
+                    <dd className="mt-1 text-white/80">{formatQualityLabel(selectedTask.quality)}</dd>
+                  </div>
+                  <div>
+                    <dt>积分</dt>
+                    <dd className="mt-1 text-white/80">{formatCredits(selectedTask.creditCost)}</dd>
+                  </div>
+                  <div>
+                    <dt>创建时间</dt>
+                    <dd className="mt-1 text-white/80">{formatTaskTimestamp(selectedTask.createdAt)}</dd>
+                  </div>
+                  <div>
+                    <dt>开始时间</dt>
+                    <dd className="mt-1 text-white/80">{formatTaskTimestamp(selectedTask.startedAt)}</dd>
+                  </div>
+                  <div>
+                    <dt>完成时间</dt>
+                    <dd className="mt-1 text-white/80">{formatTaskTimestamp(selectedTask.completedAt)}</dd>
+                  </div>
+                  <div>
+                    <dt>更新时间</dt>
+                    <dd className="mt-1 text-white/80">{formatTaskTimestamp(selectedTask.updatedAt)}</dd>
+                  </div>
+                </dl>
+              </div>
+            ) : null}
+
+            <div className="grid gap-3 sm:grid-cols-2">
+              {selectedTaskImages.map((image, index) => (
+                <article key={image.id} className="overflow-hidden rounded-2xl border border-white/12 bg-black/20">
+                  <GeneratedImagePreviewButton
+                    alt="历史生成图片"
+                    ariaLabel={`预览历史第 ${index + 1} 张生成图片`}
+                    className="rounded-none border-0 border-b border-white/10 bg-transparent hover:translate-y-0 hover:border-b-mint/60"
+                    image={image}
+                    onOpen={() => openPreview(image)}
+                  />
+                  <div className="flex flex-wrap gap-2 p-3">
+                    <Link
+                      className="focus-ring inline-flex items-center gap-1.5 rounded-full border border-white/12 px-3 py-2 text-xs text-white/68 transition-colors duration-200 hover:bg-white/10 hover:text-white"
+                      href={`/images/${image.id}`}
+                    >
+                      <ArrowUpRight className="size-3.5" aria-hidden="true" />
+                      详情
+                    </Link>
+                    <button
+                      className="icon-action"
+                      type="button"
+                      onClick={() => void toggleFavorite(image)}
+                      aria-label="切换收藏"
+                      aria-pressed={!!image.favorite}
+                      disabled={!!busyId}
+                    >
+                      <Heart
+                        className={`size-4 ${image.favorite ? "fill-current text-ember" : ""}`}
+                        aria-hidden="true"
+                      />
+                    </button>
+                    <button
+                      className="icon-action"
+                      type="button"
+                      onClick={() => void downloadImage(image)}
+                      aria-label="下载图片"
+                      disabled={!!busyId}
+                    >
+                      <Download className="size-4" aria-hidden="true" />
+                    </button>
+                    <label className="min-w-36 flex-1 text-xs text-white/50">
+                      项目
+                      <select
+                        className="focus-ring mt-1 w-full rounded-full border border-white/12 bg-black px-3 py-2 text-xs text-white/72"
+                        value={image.projectId ?? ""}
+                        onChange={(event) => void assignImageProject(image, event.target.value || null)}
+                      >
+                        <option value="">未分组</option>
+                        {projects.map((project) => (
+                          <option key={project.id} value={project.id}>
+                            {project.name}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    <button
+                      className="icon-action"
+                      type="button"
+                      onClick={() => setPendingDeleteImage(image)}
+                      aria-label="删除图片"
+                    >
+                      <Trash2 className="size-4" aria-hidden="true" />
+                    </button>
+                  </div>
+                </article>
+              ))}
+            </div>
+          </Panel>
+        </div>
+      )}
       <ConfirmDialog
         open={Boolean(pendingArchiveProject)}
         title="确认归档项目？"
@@ -791,7 +929,39 @@ export default function HistoryLibrary() {
         onCancel={() => setPendingArchiveProject(null)}
         onConfirm={() => void confirmArchiveProject()}
       />
-      <GeneratedImageLightbox image={selectedPreviewImage} onClose={() => setSelectedPreviewImage(null)} />
+      <GeneratedImageLightbox
+        image={selectedPreviewImage}
+        onClose={() => setPreviewId(null)}
+        gallery={{
+          images: galleryImages,
+          onChange: openPreview,
+          onFavorite: toggleFavorite,
+          onDownload: downloadImage,
+          onMore: openActions,
+          busy: !!busyId,
+          notice: message
+        }}
+      />
+      {actionImage && (
+        <ImageActionSheet
+          image={actionImage}
+          projects={projects}
+          busy={!!busyId}
+          onClose={() => setActionId(null)}
+          onFavorite={toggleFavorite}
+          onDownload={downloadImage}
+          onAssign={assignImageProject}
+          onReuse={(image) => regenerateTask(image.generationMetadata)}
+          onDelete={setPendingDeleteImage}
+        />
+      )}
+      {pendingDeleteImage && (
+        <DeleteImageDialog
+          image={pendingDeleteImage}
+          onCancel={() => setPendingDeleteImage(null)}
+          onDeleted={imageDeleted}
+        />
+      )}
     </div>
   );
 }
@@ -811,27 +981,9 @@ function isOlderTask(incoming: Task, current: Task): boolean {
   return Date.parse(incoming.updatedAt) < Date.parse(current.updatedAt);
 }
 
-function mergeImagesIntoList(images: GeneratedImage[], nextImages: GeneratedImage[]): GeneratedImage[] {
-  if (nextImages.length === 0) {
-    return images;
-  }
-  const nextImageIds = new Set(nextImages.map((image) => image.id));
-  return [...nextImages, ...images.filter((image) => !nextImageIds.has(image.id))];
-}
-
 function mergeTasks(current: Task[], next: Task[]): Task[] {
   const currentIds = new Set(current.map((task) => task.id));
   return [...current, ...next.filter((task) => !currentIds.has(task.id))];
-}
-
-function appendImages(current: GeneratedImage[], next: GeneratedImage[]): GeneratedImage[] {
-  const currentIds = new Set(current.map((image) => image.id));
-  return [...current, ...next.filter((image) => !currentIds.has(image.id))];
-}
-
-function buildImagesPath(projectId: string | null, offset: number): string {
-  const projectQuery = projectId ? `projectId=${encodeURIComponent(projectId)}&` : "";
-  return `/api/images?${projectQuery}limit=${historyPageSize}&offset=${offset}`;
 }
 
 function formatTaskTimestamp(value: string | null | undefined): string {
