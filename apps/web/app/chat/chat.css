@@ -1084,12 +1084,14 @@
   }
   .chat-library-dialog {
     width: 100%;
+    max-width: 100%;
+    border: 0;
     max-height: 100dvh;
     height: 100dvh;
     border-radius: 0;
   }
   .chat-library-body {
-    padding: 12px;
+    padding: 12px 12px max(12px, env(safe-area-inset-bottom));
   }
 }
 @media (prefers-reduced-motion: reduce) {

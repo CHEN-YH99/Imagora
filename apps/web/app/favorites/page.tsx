@@ -3,19 +3,12 @@
 import Link from "next/link";
 import { Suspense, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
-import {
-  ArrowUpRight,
-  Folder,
-  FolderOpen,
-  Grid2X2,
-  Heart,
-  LayoutGrid,
-  Search,
-  SlidersHorizontal,
-  X
-} from "lucide-react";
+import { ArrowUpRight, Folder, FolderOpen, Grid2X2, Heart, LayoutGrid, SlidersHorizontal, X } from "lucide-react";
 import { AppFrame } from "../../components/AppFrame";
+import { DeleteImageDialog, ImageActionSheet } from "../../components/ImageActionSheet";
 import { GeneratedImageLightbox } from "../../components/GeneratedImagePreview";
+import { ImageSearch } from "../../components/ImageSearch";
+import { InfiniteScrollTrigger } from "../../components/InfiniteScrollTrigger";
 import { apiFetch, downloadGeneratedImage, type GeneratedImage } from "../../lib/api";
 import { buildGeneratePath, saveGenerationDraft } from "../../lib/generateDrafts";
 import { FavoriteDetails } from "./FavoriteDetails";
@@ -45,17 +38,20 @@ function FavoritesWorkspace() {
   const sort = params.get("sort") === "oldest" ? "oldest" : "newest";
   const favorites = useFavorites(project, search, sort);
   const { images, projects, pageInfo, loading, loadingMore, error } = favorites;
-  const [searchInput, setSearchInput] = useState(search);
   const [density, setDensity] = useState<"comfortable" | "compact">("comfortable");
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [preview, setPreview] = useState<GeneratedImage | null>(null);
+  const [previewId, setPreviewId] = useState<string | null>(null);
+  const [actionId, setActionId] = useState<string | null>(null);
+  const [pendingDelete, setPendingDelete] = useState<GeneratedImage | null>(null);
+  const preview = previewId && images.find((item) => item.id === previewId);
+  const actionImage = actionId && images.find((item) => item.id === actionId);
   const [pendingRemove, setPendingRemove] = useState<GeneratedImage | null>(null);
   const [removing, setRemoving] = useState(false);
   const [removeError, setRemoveError] = useState("");
   const [busyId, setBusyId] = useState<string | null>(null);
   const [notice, setNotice] = useState<{ text: string; error?: boolean } | null>(null);
-  const selected = images.find((image) => image.id === selectedId);
-  const selectedIndex = images.findIndex((image) => image.id === selectedId);
+  const selectedIndex = selectedId ? images.findIndex((image) => image.id === selectedId) : -1;
+  const selected = images[selectedIndex];
   const projectName = projects.find((item) => item.id === project)?.name;
   const scopeName = project === "ungrouped" ? "未分组" : (projectName ?? "全部收藏");
   const filterKey = params.toString();
@@ -64,12 +60,11 @@ function FavoritesWorkspace() {
   filterRef.current = filterKey;
 
   useEffect(() => {
-    setSearchInput(search);
-  }, [search]);
-
-  useEffect(() => {
     setSelectedId(null);
-    setPreview(null);
+    setPreviewId(null);
+    setActionId(null);
+    setPendingDelete(null);
+    setPendingRemove(null);
     setNotice(null);
   }, [search, project, sort]);
   useEffect(() => {
@@ -105,6 +100,16 @@ function FavoritesWorkspace() {
     }
   }
 
+  function openPreview(image: GeneratedImage) {
+    setPreviewId(image.id);
+    setNotice(null);
+  }
+
+  function openActions(image: GeneratedImage) {
+    setNotice(null);
+    setActionId(image.id);
+  }
+
   function requestRemove(image: GeneratedImage) {
     setRemoveError("");
     setPendingRemove(image);
@@ -119,6 +124,7 @@ function FavoritesWorkspace() {
       if (filterRef.current === originalFilter) favorites.removeImage(pendingRemove.id);
       else favorites.reload();
       setPendingRemove(null);
+      setPreviewId(null);
       setSelectedId(null);
       setNotice({ text: "已取消收藏。" });
       restoreGalleryFocus();
@@ -151,6 +157,8 @@ function FavoritesWorkspace() {
     try {
       saveGenerationDraft({
         prompt: metadata.prompt,
+        style: metadata.style,
+        negativePrompt: metadata.negativePrompt ?? undefined,
         aspectRatio: metadata.aspectRatio,
         quantity: metadata.quantity,
         quality: metadata.quality,
@@ -160,6 +168,7 @@ function FavoritesWorkspace() {
       });
       router.push(
         buildGeneratePath({
+          style: metadata.style,
           aspectRatio: metadata.aspectRatio,
           quantity: metadata.quantity,
           quality: metadata.quality,
@@ -204,7 +213,7 @@ function FavoritesWorkspace() {
               </button>
             ))}
             {favorites.projectError ? (
-              <button className="favorites-project-retry" onClick={favorites.reload}>
+              <button className="favorites-project-retry" onClick={favorites.retryProjects}>
                 {favorites.projectError}，重试
               </button>
             ) : (
@@ -223,38 +232,7 @@ function FavoritesWorkspace() {
             </Link>
           </header>
           <div className="favorites-toolbar">
-            <form
-              className="favorites-search"
-              onSubmit={(event) => {
-                event.preventDefault();
-                updateFilter("q", searchInput.trim());
-              }}
-            >
-              <Search size={17} />
-              <input
-                ref={searchRef}
-                aria-label="搜索收藏描述"
-                id="favorites-search"
-                name="search"
-                placeholder="搜索收藏中的描述…"
-                maxLength={200}
-                value={searchInput}
-                onChange={(event) => setSearchInput(event.target.value)}
-              />
-              {searchInput && (
-                <button
-                  type="button"
-                  aria-label="清除搜索"
-                  onClick={() => {
-                    setSearchInput("");
-                    updateFilter("q", "");
-                  }}
-                >
-                  <X size={15} />
-                </button>
-              )}
-              <button type="submit">搜索</button>
-            </form>
+            <ImageSearch favorites inputRef={searchRef} value={search} onSearch={(value) => updateFilter("q", value)} />
             <label className="favorites-mobile-project">
               <SlidersHorizontal size={16} />
               <select
@@ -302,9 +280,11 @@ function FavoritesWorkspace() {
               {scopeName}
               {search && <span> · “{search}”</span>}
             </h2>
-            <span role="status">{loading ? "正在加载…" : pageInfo && `${pageInfo.total} 张图片`}</span>
+            <span role="status">
+              {loading ? "正在加载…" : pageInfo && `${images.length} / ${pageInfo.total} 张图片`}
+            </span>
           </div>
-          {error && (
+          {error && !pageInfo && (
             <div className="favorites-error" role="alert">
               <span>{error}</span>
               <button onClick={favorites.reload}>重新加载收藏</button>
@@ -322,6 +302,8 @@ function FavoritesWorkspace() {
               projects={projects}
               density={density}
               onOpen={(image) => setSelectedId(image.id)}
+              onPreview={openPreview}
+              onMore={openActions}
               onDownload={(image) => void download(image)}
               onRemove={requestRemove}
               busyId={busyId}
@@ -343,16 +325,17 @@ function FavoritesWorkspace() {
               </div>
             )
           )}
-          {pageInfo?.hasMore && (
-            <div className="favorites-pagination">
-              <button disabled={loadingMore} onClick={() => void favorites.loadMore()}>
-                {loadingMore ? "正在加载…" : `加载更多（已显示 ${images.length}/${pageInfo.total}）`}
-              </button>
-            </div>
-          )}
+          <InfiniteScrollTrigger
+            hasMore={!!pageInfo?.hasMore}
+            loadingMore={loadingMore}
+            error={error}
+            onLoadMore={favorites.loadMore}
+            className="favorites-pagination"
+            label={`加载更多（已显示 ${images.length}/${pageInfo?.total ?? images.length}）`}
+          />
         </div>
       </div>
-      {!selected && notice && <FavoriteNotice notice={notice} onDismiss={() => setNotice(null)} />}
+      {!preview && !selected && notice && <FavoriteNotice notice={notice} onDismiss={() => setNotice(null)} />}
       {selected && (
         <FavoriteDetails
           image={selected}
@@ -367,16 +350,59 @@ function FavoritesWorkspace() {
           }}
           onPreview={(trigger) => {
             trigger.focus({ preventScroll: true });
-            setPreview(selected);
+            openPreview(selected);
           }}
           onDownload={() => void download(selected)}
           onRemove={() => requestRemove(selected)}
           onAssign={(projectId) => assignProject(selected, projectId)}
           onReuse={() => reuse(selected)}
-          notice={notice && <FavoriteNotice notice={notice} onDismiss={() => setNotice(null)} />}
+          notice={!preview && notice && <FavoriteNotice notice={notice} onDismiss={() => setNotice(null)} />}
         />
       )}
-      {preview && <FavoritePreviewDialog image={preview} onClose={() => setPreview(null)} />}
+      {preview && (
+        <GeneratedImageLightbox
+          image={preview}
+          alt={preview.generationMetadata.prompt || "收藏原图"}
+          ariaLabel="收藏原图预览"
+          onClose={() => setPreviewId(null)}
+          gallery={{
+            images,
+            onChange: openPreview,
+            onMore: openActions,
+            onFavorite: requestRemove,
+            onDownload: download,
+            busy: !!busyId,
+            notice: notice?.text
+          }}
+        />
+      )}
+      {actionImage && (
+        <ImageActionSheet
+          image={actionImage}
+          projects={projects}
+          busy={!!busyId}
+          onClose={() => setActionId(null)}
+          onFavorite={requestRemove}
+          onDownload={download}
+          onAssign={assignProject}
+          onReuse={reuse}
+          onDelete={setPendingDelete}
+        />
+      )}
+      {pendingDelete && (
+        <DeleteImageDialog
+          image={pendingDelete}
+          onCancel={() => setPendingDelete(null)}
+          onDeleted={(image) => {
+            favorites.removeImage(image.id);
+            setPendingDelete(null);
+            setPreviewId(null);
+            setSelectedId(null);
+            setNotice({ text: "图片已删除。" });
+            restoreGalleryFocus();
+          }}
+        />
+      )}
       {pendingRemove && (
         <FavoriteConfirmDialog
           error={removeError}
@@ -400,34 +426,6 @@ function FavoriteNotice({ notice, onDismiss }: { notice: { text: string; error?:
   );
 }
 
-function FavoritePreviewDialog({ image, onClose }: { image: GeneratedImage; onClose: () => void }) {
-  const ref = useRef<HTMLDialogElement>(null);
-  useLayoutEffect(() => {
-    const dialog = ref.current;
-    dialog?.showModal();
-    return () => dialog?.close();
-  }, []);
-
-  return (
-    <dialog
-      ref={ref}
-      aria-label="收藏原图预览"
-      className="fixed inset-0 m-0 h-full max-h-none w-full max-w-none overflow-hidden bg-transparent text-white"
-      onCancel={(event) => {
-        event.preventDefault();
-        onClose();
-      }}
-    >
-      <GeneratedImageLightbox
-        image={image}
-        alt={image.generationMetadata.prompt || "收藏原图"}
-        insideDialog
-        onClose={onClose}
-      />
-    </dialog>
-  );
-}
-
 function FavoriteConfirmDialog({
   error,
   loading,
@@ -448,7 +446,7 @@ function FavoriteConfirmDialog({
   return (
     <dialog
       ref={ref}
-      className="favorite-confirm-dialog"
+      className="image-dialog favorite-confirm-dialog"
       aria-labelledby="favorite-confirm-title"
       aria-describedby="favorite-confirm-description"
       onCancel={(event) => {

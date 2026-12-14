@@ -1,7 +1,10 @@
 "use client";
 
-import { Sparkles, X } from "lucide-react";
-import { useEffect, useRef, useState, type CSSProperties, type Ref } from "react";
+import Link from "next/link";
+import { ImageDialog } from "./ImageDialog";
+import { usePreviewGestures } from "./usePreviewGestures";
+import { ChevronLeft, ChevronRight, Download, Ellipsis, Heart, Info, Sparkles, X, ZoomIn, ZoomOut } from "lucide-react";
+import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type Ref } from "react";
 import { apiFetch, resolveImageSrc, type GeneratedImage } from "../lib/api";
 
 export function GeneratedImagePreviewButton({
@@ -71,53 +74,214 @@ export function GeneratedImagePreviewButton({
   );
 }
 
+type GalleryControls = {
+  images: GeneratedImage[];
+  onChange: (image: GeneratedImage) => void;
+  onMore: (image: GeneratedImage) => void;
+  onFavorite: (image: GeneratedImage) => void;
+  onDownload: (image: GeneratedImage) => void;
+  busy?: boolean;
+  notice?: string;
+};
+
+const iconButton =
+  "focus-ring grid size-11 shrink-0 place-items-center rounded-full bg-black/50 text-white hover:bg-white/20 disabled:opacity-35";
+
 export function GeneratedImageLightbox({
   image,
   alt = "生成图片大图预览",
   ariaLabel = "生成图片大图预览",
   onClose,
-  insideDialog = false
+  insideDialog = false,
+  gallery
 }: {
   image: GeneratedImage | null;
   alt?: string;
   ariaLabel?: string;
   onClose: () => void;
   insideDialog?: boolean;
+  gallery?: GalleryControls;
 }) {
-  const fallbackSrc = image ? resolveImageSrc(image.thumbnailUrl, image.publicUrl) : null;
+  if (!image) return null;
+  const content = <PreviewContent image={image} alt={alt} gallery={gallery} onClose={onClose} />;
+  return insideDialog ? (
+    content
+  ) : (
+    <ImageDialog label={ariaLabel} onClose={onClose}>
+      {content}
+    </ImageDialog>
+  );
+}
+
+function PreviewContent({
+  image,
+  alt,
+  gallery,
+  onClose
+}: {
+  image: GeneratedImage;
+  alt: string;
+  gallery?: GalleryControls;
+  onClose: () => void;
+}) {
+  const index = gallery?.images.findIndex((item) => item.id === image.id) ?? -1;
+  const closeRef = useRef<HTMLButtonElement>(null);
+  const previous = gallery?.images[index - 1];
+  const next = gallery?.images[index + 1];
+  const onPrevious = previous ? () => gallery?.onChange(previous) : undefined;
+  const onNext = next ? () => gallery?.onChange(next) : undefined;
+  const { controls, setControls, view, toggleZoom, frame, stageProps } = usePreviewGestures(
+    image.id,
+    onPrevious,
+    onNext
+  );
+  const favoriteLabel = image.favorite ? "取消收藏" : "添加收藏";
+
+  useLayoutEffect(() => {
+    // 在父弹窗调用 showModal() 前设置原生 autofocus，避免焦点先落到手势区。
+    if (closeRef.current) closeRef.current.autofocus = true;
+  }, []);
+
+  return (
+    <div
+      className="absolute inset-0 select-none overflow-hidden overscroll-none bg-[#080a09] text-white"
+      onKeyDown={(event) => {
+        if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+          event.preventDefault();
+          if (event.key === "ArrowLeft") onPrevious?.();
+          else onNext?.();
+        }
+      }}
+    >
+      <div
+        {...stageProps}
+        role="region"
+        aria-label="图片预览，滑动切换，双击缩放"
+        tabIndex={0}
+        onPointerDown={(event) => {
+          stageProps.onPointerDown(event);
+          event.currentTarget.focus({ preventScroll: true });
+        }}
+        onKeyDown={(event) => {
+          if (event.key === "Tab" && !controls) {
+            event.preventDefault();
+            setControls(true);
+            requestAnimationFrame(() => closeRef.current?.focus({ preventScroll: true }));
+          } else if ((event.key === "Enter" || event.key === " ") && controls) {
+            event.preventDefault();
+            toggleZoom();
+          }
+        }}
+        className={`absolute inset-0 flex touch-none items-center justify-center ${view.scale > 1 ? "cursor-grab active:cursor-grabbing" : "cursor-zoom-in"}`}
+      >
+        <div
+          ref={frame}
+          className="pointer-events-none relative shrink-0"
+          style={{ transform: `translate3d(${view.x}px, ${view.y}px, 0) scale(${view.scale})` }}
+        >
+          <PreviewImage key={image.id} image={image} alt={alt} />
+        </div>
+      </div>
+      <div className={controls ? "" : "invisible"} aria-hidden={!controls} inert={!controls}>
+        <div className="absolute inset-x-0 top-0 flex items-center justify-between bg-gradient-to-b from-black/80 to-transparent px-3 pb-5 pt-[max(12px,env(safe-area-inset-top))]">
+          <button type="button" aria-label="关闭大图预览" className={iconButton} ref={closeRef} onClick={onClose}>
+            <X size={21} />
+          </button>
+          {gallery && (
+            <span role="status" className="text-sm tabular-nums">
+              {index + 1} / {gallery.images.length}
+            </span>
+          )}
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              className={iconButton}
+              aria-label={view.scale > 1 ? "恢复原始大小" : "放大图片"}
+              onClick={() => toggleZoom()}
+            >
+              {view.scale > 1 ? <ZoomOut size={20} /> : <ZoomIn size={20} />}
+            </button>
+            {gallery && (
+              <button
+                type="button"
+                aria-label="更多操作"
+                aria-haspopup="dialog"
+                className={iconButton}
+                onClick={() => gallery.onMore(image)}
+              >
+                <Ellipsis size={21} />
+              </button>
+            )}
+          </div>
+        </div>
+        {gallery && gallery.images.length > 1 && (
+          <div className="pointer-events-none absolute inset-x-2 top-1/2 flex -translate-y-1/2 justify-between sm:inset-x-5">
+            <button
+              type="button"
+              className={`${iconButton} pointer-events-auto`}
+              aria-label="上一张"
+              disabled={!previous}
+              onClick={onPrevious}
+            >
+              <ChevronLeft />
+            </button>
+            <button
+              type="button"
+              className={`${iconButton} pointer-events-auto`}
+              aria-label="下一张"
+              disabled={!next}
+              onClick={onNext}
+            >
+              <ChevronRight />
+            </button>
+          </div>
+        )}
+        <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black via-black/75 to-transparent pb-[max(12px,env(safe-area-inset-bottom))] pt-8 text-center">
+          {gallery?.notice && (
+            <p role="status" className="mb-2 px-3 text-sm">
+              {gallery.notice}
+            </p>
+          )}
+          <div className="flex items-center justify-center gap-3 text-xs text-white/85">
+            <span>
+              {image.width} × {image.height}
+            </span>
+            <span>比例 {formatImageAspectRatio(image.width, image.height)}</span>
+            {view.scale > 1 && <span>{Math.round(view.scale * 100)}%</span>}
+          </div>
+          {gallery && (
+            <div className="mx-auto mt-2 flex max-w-sm justify-around text-xs [&>*]:flex [&>*]:min-h-12 [&>*]:min-w-20 [&>*]:flex-col [&>*]:items-center [&>*]:justify-center [&>*]:gap-1">
+              <button
+                type="button"
+                aria-pressed={!!image.favorite}
+                disabled={gallery.busy}
+                onClick={() => gallery.onFavorite(image)}
+              >
+                <Heart size={20} className={image.favorite ? "fill-current text-rose-300" : ""} />
+                {favoriteLabel}
+              </button>
+              <button type="button" disabled={gallery.busy} onClick={() => gallery.onDownload(image)}>
+                <Download size={20} />
+                下载原图
+              </button>
+              <Link href={`/images/${image.id}`}>
+                <Info size={20} />
+                详情
+              </Link>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function PreviewImage({ image, alt }: { image: GeneratedImage; alt: string }) {
+  const fallbackSrc = resolveImageSrc(image.thumbnailUrl, image.publicUrl);
   const [lightboxSrc, setLightboxSrc] = useState<string | null>(fallbackSrc);
   const [isImageLoaded, setIsImageLoaded] = useState(false);
-  const [imageLoadFailed, setImageLoadFailed] = useState(false);
+  const [imageLoadFailed, setImageLoadFailed] = useState(!fallbackSrc);
   const lightboxImageRef = useRef<HTMLImageElement | null>(null);
-
-  useEffect(() => {
-    if (!image || insideDialog) {
-      return;
-    }
-
-    const previousOverflow = document.body.style.overflow;
-    document.body.style.overflow = "hidden";
-
-    function handleKeyDown(event: KeyboardEvent) {
-      if (event.key === "Escape") {
-        event.preventDefault();
-        event.stopPropagation();
-        onClose();
-      }
-    }
-
-    window.addEventListener("keydown", handleKeyDown);
-    return () => {
-      document.body.style.overflow = previousOverflow;
-      window.removeEventListener("keydown", handleKeyDown);
-    };
-  }, [image, insideDialog, onClose]);
-
-  useEffect(() => {
-    setLightboxSrc(fallbackSrc);
-    setIsImageLoaded(false);
-    setImageLoadFailed(!fallbackSrc);
-  }, [fallbackSrc, image?.id]);
 
   useEffect(() => {
     const currentImage = lightboxImageRef.current;
@@ -131,26 +295,23 @@ export function GeneratedImageLightbox({
   }, [lightboxSrc]);
 
   useEffect(() => {
-    if (!image) {
-      return;
-    }
+    const controller = new AbortController();
 
-    let cancelled = false;
-
-    async function loadFullSizePreview(image: GeneratedImage) {
+    async function loadFullSizePreview() {
       try {
         const result = await apiFetch<{ url: string; expiresAt: string }>(`/api/images/${image.id}/preview-url`, {
           method: "POST",
+          signal: controller.signal,
           body: {}
         });
         const fullSizeSrc = resolveImageSrc(result.url);
-        if (cancelled || !fullSizeSrc || fullSizeSrc === fallbackSrc) {
+        if (controller.signal.aborted || !fullSizeSrc || fullSizeSrc === fallbackSrc) {
           return;
         }
 
         await preloadImageSource(fullSizeSrc);
 
-        if (!cancelled) {
+        if (!controller.signal.aborted) {
           setLightboxSrc(fullSizeSrc);
           setIsImageLoaded(true);
           setImageLoadFailed(false);
@@ -160,83 +321,45 @@ export function GeneratedImageLightbox({
       }
     }
 
-    void loadFullSizePreview(image);
+    void loadFullSizePreview();
 
     return () => {
-      cancelled = true;
+      controller.abort();
     };
-  }, [fallbackSrc, image]);
-
-  if (!image) {
-    return null;
-  }
+  }, [fallbackSrc, image.id]);
 
   return (
-    <div
-      aria-label={insideDialog ? undefined : ariaLabel}
-      aria-modal={insideDialog ? undefined : "true"}
-      className={`${insideDialog ? "absolute" : "fixed"} inset-0 z-50 flex items-center justify-center bg-ink/94 px-4 py-6 backdrop-blur-xl`}
-      onClick={onClose}
-      role={insideDialog ? undefined : "dialog"}
-    >
-      <button
-        aria-label="关闭大图预览"
-        className="focus-ring absolute right-4 top-4 inline-flex size-10 items-center justify-center rounded-full border border-white/12 bg-white/8 text-white/70 transition-colors duration-200 hover:bg-white/14 hover:text-white"
-        onClick={(event) => {
-          event.stopPropagation();
-          onClose();
-        }}
-        type="button"
-      >
-        <X className="size-5" aria-hidden="true" />
-      </button>
-      <figure
-        className="relative flex max-h-[88vh] max-w-[min(96vw,1200px)] flex-col items-center"
-        onClick={(event) => event.stopPropagation()}
-      >
-        <div
-          className="relative flex max-h-[82vh] max-w-[96vw] items-center justify-center overflow-hidden"
-          style={lightboxFrameStyle(image.width, image.height)}
+    <div className="relative" style={lightboxFrameStyle(image.width, image.height)}>
+      {lightboxSrc && !imageLoadFailed ? (
+        <img
+          key={lightboxSrc}
+          alt={alt}
+          draggable={false}
+          className={`h-full w-full object-contain transition-opacity duration-200 ${
+            isImageLoaded ? "opacity-100" : "opacity-0"
+          }`}
+          decoding="async"
+          height={image.height}
+          ref={lightboxImageRef}
+          onError={() => setImageLoadFailed(true)}
+          onLoad={() => setIsImageLoaded(true)}
+          src={lightboxSrc}
+          width={image.width}
+        />
+      ) : (
+        <span
+          aria-label={alt}
+          className="flex h-full min-h-48 w-full items-center justify-center px-6 text-center text-sm text-white/45"
+          role="img"
         >
-          {lightboxSrc && !imageLoadFailed ? (
-            <img
-              key={lightboxSrc}
-              alt={alt}
-              className={`h-full w-full object-contain transition-opacity duration-200 ${
-                isImageLoaded ? "opacity-100" : "opacity-0"
-              }`}
-              decoding="async"
-              height={image.height}
-              ref={lightboxImageRef}
-              onError={() => setImageLoadFailed(true)}
-              onLoad={() => setIsImageLoaded(true)}
-              src={lightboxSrc}
-              width={image.width}
-            />
-          ) : (
-            <span
-              aria-label={alt}
-              className="flex h-full min-h-48 w-full items-center justify-center px-6 text-center text-sm text-white/45"
-              role="img"
-            >
-              预览暂不可用
-            </span>
-          )}
-          {lightboxSrc && !isImageLoaded && !imageLoadFailed ? (
-            <span className="pointer-events-none absolute inset-0 flex items-center justify-center bg-ink/50 text-sm text-white/58">
-              图片加载中...
-            </span>
-          ) : null}
-        </div>
-        <figcaption className="mt-3 flex flex-wrap items-center justify-center gap-2 text-xs text-white/58">
-          <span className="rounded-full border border-white/12 bg-white/7 px-3 py-1 backdrop-blur-sm">
-            {image.width} × {image.height}
-          </span>
-          <span className="rounded-full border border-cyanx/32 bg-cyanx/10 px-3 py-1 text-cyanx backdrop-blur-sm">
-            比例 {formatImageAspectRatio(image.width, image.height)}
-          </span>
-        </figcaption>
-      </figure>
+          预览暂不可用
+        </span>
+      )}
+      {lightboxSrc && !isImageLoaded && !imageLoadFailed ? (
+        <span className="pointer-events-none absolute inset-0 flex items-center justify-center bg-ink/50 text-sm text-white/58">
+          图片加载中...
+        </span>
+      ) : null}
     </div>
   );
 }
@@ -245,7 +368,7 @@ function lightboxFrameStyle(width: number, height: number): CSSProperties {
   if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
     return {
       aspectRatio: "1 / 1",
-      width: "min(96vw, 82vh, 1200px)"
+      width: "min(100vw, 100dvh)"
     };
   }
 
@@ -253,7 +376,7 @@ function lightboxFrameStyle(width: number, height: number): CSSProperties {
   const roundedHeight = Math.max(1, Math.round(height));
   return {
     aspectRatio: `${roundedWidth} / ${roundedHeight}`,
-    width: `min(96vw, 1200px, calc(82vh * ${roundedWidth} / ${roundedHeight}))`
+    width: `min(100vw, calc(100dvh * ${roundedWidth} / ${roundedHeight}))`
   };
 }
 

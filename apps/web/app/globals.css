@@ -49,6 +49,10 @@ body {
     sans-serif;
 }
 
+body:has(.image-dialog[open]) {
+  overflow: hidden;
+}
+
 button,
 a {
   -webkit-tap-highlight-color: transparent;

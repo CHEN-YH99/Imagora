@@ -540,19 +540,20 @@ test("favorites and history use server-side offset pagination without polling aw
   const favoritesHook = await readFile(join(root, "apps/web/app/favorites/useFavorites.ts"), "utf8");
   const historyPage = await readFile(join(root, "apps/web/app/history/HistoryLibrary.tsx"), "utf8");
 
-  assert.match(favoritesHook, /\/api\/images\?favorite=true&limit=\$\{favoritesPageSize\}&offset=\$\{offset\}/);
-  assert.doesNotMatch(favoritesHook, /filter\(\(image\) => image\.favorite\)/);
-  assert.match(favoritesHook, /pageInfo\?\.hasMore/);
-  assert.match(favoritesHook, /loadMore: \(\) => load\(true\)/);
+  const pages = await readFile(join(root, "apps/web/components/useImagePages.ts"), "utf8");
+  const imagesApi = await readFile(join(root, "apps/web/lib/api/images.ts"), "utf8");
+  assert.match(favoritesHook, /useImagePages\(project, search, sort, true\)/);
+  assert.match(historyPage, /useImagePages\(selectedProjectId, imageSearch, imageSort, onlyFavorites\)/);
+  assert.match(imagesApi, /query\.set\("favorite", "true"\)/);
+  assert.match(imagesApi, /query\.set\("projectId", project\)/);
+  assert.match(pages, /\/api\/images\?\$\{filter\}&limit=\$\{pageSize\}&offset=\$\{offset\}/);
+  assert.match(pages, /pageInfo\?\.hasMore/);
+  assert.match(pages, /result\.pageInfo\.offset \+ result\.images\.length/);
+  assert.doesNotMatch(pages, /offset = .*previous\.images\.length/);
 
   assert.match(historyPage, /\/api\/generation\/tasks\?limit=\$\{historyPageSize\}&offset=\$\{tasks\.length\}/);
   assert.match(historyPage, /加载更多任务/);
   assert.match(historyPage, /imagePageInfo\?\.total \?\? images\.length/);
-  assert.match(historyPage, /function loadMoreImages\(\)/);
-  assert.match(historyPage, /buildImagesPath\(selectedProjectId, nextOffset\)/);
-  assert.match(historyPage, /const nextOffset = imagePageInfo\.offset \+ imagePageInfo\.limit/);
-  assert.doesNotMatch(historyPage, /buildImagesPath\(selectedProjectId, images\.length\)/);
-  assert.match(historyPage, /projectId=\$\{encodeURIComponent\(projectId\)\}&/);
   assert.match(historyPage, /加载更多资产/);
   assert.match(historyPage, /detail\?\.task\.id === selectedTaskId/);
   assert.match(historyPage, /detail && detail\.task\.id === selectedTask\?\.id/);
