@@ -4,7 +4,7 @@ import Link from "next/link";
 import { ImageDialog } from "./ImageDialog";
 import { usePreviewGestures } from "./usePreviewGestures";
 import { ChevronLeft, ChevronRight, Download, Ellipsis, Heart, Info, Sparkles, X, ZoomIn, ZoomOut } from "lucide-react";
-import { useEffect, useRef, useState, type CSSProperties, type Ref } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type Ref } from "react";
 import { apiFetch, resolveImageSrc, type GeneratedImage } from "../lib/api";
 
 export function GeneratedImagePreviewButton({
@@ -136,6 +136,12 @@ function PreviewContent({
     onNext
   );
   const favoriteLabel = image.favorite ? "取消收藏" : "添加收藏";
+
+  useLayoutEffect(() => {
+    // 在父弹窗调用 showModal() 前设置原生 autofocus，避免焦点先落到手势区。
+    if (closeRef.current) closeRef.current.autofocus = true;
+  }, []);
+
   return (
     <div
       className="absolute inset-0 select-none overflow-hidden overscroll-none bg-[#080a09] text-white"
