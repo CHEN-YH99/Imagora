@@ -1,3 +1,4 @@
+import { issueInviteCode } from "../packages/database/dist/index.js";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { relative } from "node:path";
@@ -90,14 +91,12 @@ test("Turnstile auth rejects upstream failures safely and grants welcome credits
   assert.equal(responses.filter((response) => response.json().error?.code === "CAPTCHA_INVALID").length, 7);
   assert.equal(fixture.writes(), 1);
   assert.equal(fixture.data.users.length, 1);
-  assert.equal(fixture.data.sessions.length, 1);
+  assert.equal(fixture.data.sessions.length, 0);
   assert.equal(fixture.data.creditAccounts[0].balance, 120);
   assert.equal(fixture.data.creditLedgerEntries.length, 1);
   const created = responses.find((response) => response.statusCode === 201);
   assert.equal(created.json().data.user.passwordHash, undefined);
-  assert.match(created.headers["set-cookie"], /HttpOnly/);
-  assert.match(created.headers["set-cookie"], /Secure/);
-  assert.match(created.headers["set-cookie"], /SameSite=Strict/);
+  assert.equal(created.headers["set-cookie"], undefined);
   const replay = await fixture.login({ turnstileToken: token });
   assert.equal(replay.statusCode, 400);
   assert.equal(replay.json().error.code, "CAPTCHA_INVALID");
@@ -143,6 +142,8 @@ test("old login retry cookies cannot bypass Turnstile and newly verified retries
   assert.equal(fixture.data.sessions.length, sessionCount + 1);
   assert.match(String(success.headers["set-cookie"]), /imagora_login_attempt=;/);
   assert.match(String(success.headers["set-cookie"]), /imagora_session=/);
+  for (const flag of ["HttpOnly", "Secure", "SameSite=Strict"])
+    assert.ok(String(success.headers["set-cookie"]).includes(flag));
   assert.equal(fetchMock.mock.callCount(), 3);
 });
 
@@ -171,6 +172,8 @@ async function createTurnstileAuthFixture(t) {
   const app = Fastify();
   t.after(() => app.close());
   const data = createEmptyStoreData();
+  const issued = issueInviteCode(randomUUID());
+  data.inviteCodes.push(issued.invite);
   let writes = 0;
   const store = {
     update: async (mutate) => {
@@ -210,7 +213,11 @@ async function createTurnstileAuthFixture(t) {
     data,
     writes: () => writes,
     register: (overrides) =>
-      app.inject({ method: "POST", url: "/api/auth/register", payload: { ...credentials, ...overrides } }),
+      app.inject({
+        method: "POST",
+        url: "/api/auth/register",
+        payload: { ...credentials, inviteCode: issued.code, ...overrides }
+      }),
     login: (overrides, cookie) =>
       app.inject({
         method: "POST",

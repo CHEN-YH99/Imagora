@@ -17,6 +17,8 @@ type AdminModerationPanelProps = {
   newRuleAction: "BLOCK" | "REVIEW";
   setNewRuleAction: Dispatch<SetStateAction<"BLOCK" | "REVIEW">>;
   safetyEvents: SafetyEvent[];
+  reviewOnly: boolean;
+  setReviewOnly(value: boolean): void;
   safetyAppeals: SafetyAppeal[];
   safetyAppealStatusFilter: "ALL" | SafetyAppeal["status"];
   setSafetyAppealStatusFilter: Dispatch<SetStateAction<"ALL" | SafetyAppeal["status"]>>;
@@ -33,6 +35,8 @@ export function AdminModerationPanel({
   newRuleAction,
   setNewRuleAction,
   safetyEvents,
+  reviewOnly,
+  setReviewOnly,
   safetyAppeals,
   safetyAppealStatusFilter,
   setSafetyAppealStatusFilter,
@@ -95,7 +99,20 @@ export function AdminModerationPanel({
       </Panel>
 
       <Panel>
-        <h2 className="mb-4 text-xl font-semibold">安全事件</h2>
+        <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+          <h2 id="admin-safety-events" className="text-xl font-semibold" tabIndex={-1}>
+            安全事件
+          </h2>
+          <label className="flex min-h-10 cursor-pointer items-center gap-2 text-sm">
+            <input
+              type="checkbox"
+              className="focus-ring size-4 accent-mint"
+              checked={reviewOnly}
+              onChange={(event) => setReviewOnly(event.target.checked)}
+            />
+            只看待复核
+          </label>
+        </div>
         <div className="space-y-3">
           {safetyEvents.map((event) => (
             <article key={event.id} className="rounded-2xl border border-white/10 bg-black/20 p-4">
@@ -132,7 +149,7 @@ export function AdminModerationPanel({
           ))}
           {safetyEvents.length === 0 ? (
             <EmptyState
-              title="暂无安全事件"
+              title={reviewOnly ? "暂无待复核事件" : "暂无安全事件"}
               description="命中拦截或人工复核规则后，事件会进入这里供管理员处理和审计。"
               actionLabel="刷新事件"
               onAction={onRefresh}

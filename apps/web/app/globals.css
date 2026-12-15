@@ -365,7 +365,8 @@ button {
     appearance: base-select;
   }
 
-  .image-ratio-select::picker(select) {
+  .image-ratio-select::picker(select),
+  .image-model-select::picker(select) {
     min-inline-size: 13rem;
     max-inline-size: calc(100vw - 2rem);
     max-block-size: min(26rem, 70vh);
@@ -409,6 +410,60 @@ button {
   }
   .generation-ratio-select::picker-icon {
     display: none;
+  }
+
+  @media (max-width: 1023px), (pointer: coarse) {
+    .image-model-select,
+    .image-model-select::picker(select) {
+      appearance: base-select;
+    }
+
+    /* base-select 强制 overflow: visible，单独裁剪收起时的名称，给箭头留位。 */
+    .image-model-select,
+    .chat-model .image-model-select {
+      position: relative;
+      display: -webkit-box;
+      -webkit-box-orient: vertical;
+      -webkit-line-clamp: 1;
+      contain: paint;
+      padding-block: 0;
+      padding-inline-end: 1.75em;
+      line-height: 2.65;
+      white-space: normal;
+      overflow-wrap: anywhere;
+    }
+
+    .chat-model .image-model-select {
+      inline-size: min(10rem, 25vw);
+    }
+
+    .image-model-select::picker-icon {
+      position: absolute;
+      inset-block-start: 0;
+      inset-inline-end: 0.5em;
+    }
+
+    .image-model-select::picker(select) {
+      position-try-order: most-block-size;
+      inline-size: max(15rem, anchor-size(width));
+      max-block-size: min(26rem, 65dvh);
+      overscroll-behavior-y: contain;
+    }
+
+    .image-model-select option {
+      min-block-size: 2.75rem;
+      padding: 0.5rem 0.625rem;
+      font-size: 0.875rem;
+      line-height: 1.5;
+      white-space: normal;
+      overflow-wrap: anywhere;
+    }
+
+    .image-model-select option:is(:checked, :focus-visible, :hover) {
+      border-radius: 0.5rem;
+      background: color-mix(in srgb, var(--mint) 16%, #101116);
+      color: var(--mint);
+    }
   }
 }
 

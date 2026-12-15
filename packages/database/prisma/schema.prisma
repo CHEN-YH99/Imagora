@@ -91,6 +91,8 @@ model User {
   updatedAt      DateTime            @updatedAt @map("updated_at")
   lastLoginAt    DateTime?           @map("last_login_at")
   sessions       Session[]
+  issuedInvites  InviteCode[] @relation("InviteIssuer")
+  boundInvites   InviteCode[] @relation("InviteRecipient")
   passwordResetTokens PasswordResetToken[]
   emailVerificationTokens EmailVerificationToken[]
   creditAccount  UserCreditAccount?
@@ -107,6 +109,22 @@ model User {
   adminAuditLogs AdminAuditLog[]     @relation("AdminAuditActor")
 
   @@map("users")
+}
+
+model InviteCode {
+  id          String    @id @default(uuid())
+  codeHash    String    @unique @map("code_hash")
+  suffix      String
+  createdById String    @map("created_by_id")
+  createdBy   User      @relation("InviteIssuer", fields: [createdById], references: [id])
+  createdAt   DateTime  @default(now()) @map("created_at")
+  boundUserId String?   @map("bound_user_id")
+  boundUser   User?     @relation("InviteRecipient", fields: [boundUserId], references: [id], onDelete: Restrict)
+  boundAt     DateTime? @map("bound_at")
+  revokedAt   DateTime? @map("revoked_at")
+
+  @@index([boundUserId])
+  @@map("invite_codes")
 }
 
 model EmailVerificationToken {

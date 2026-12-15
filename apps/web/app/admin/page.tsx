@@ -13,6 +13,7 @@ import {
   formatMoney,
   formatPlanName,
   formatStatusLabel,
+  peekCurrentUser,
   type AuditLog,
   type AdminMetrics,
   type AdminOperationalMetrics,
@@ -58,6 +59,7 @@ import { AdminImageModelsPanel } from "./components/AdminImageModelsPanel";
 import { AdminObservability } from "./components/AdminObservability";
 import { AdminOrdersPanel } from "./components/AdminOrdersPanel";
 import { AdminPlansPanel } from "./components/AdminPlansPanel";
+import { AdminInvitesPanel } from "./components/AdminInvitesPanel";
 import { AdminUsersPanel } from "./components/AdminUsersPanel";
 import { useAdminAccess } from "./hooks/useAdminAccess";
 import { useAdminFilters } from "./hooks/useAdminFilters";
@@ -85,6 +87,9 @@ function AdminWorkspace() {
   const activeSectionMeta =
     adminSections.find((section) => section.id === searchParams.get("section")) ?? adminSections[0];
   const activeSection = activeSectionMeta.id;
+  const usersActive = activeSection === "users";
+  const independentSection = usersActive || activeSection === "models" || activeSection === "invites";
+  const [usersRevision, setUsersRevision] = useState(0);
   const [metrics, setMetrics] = useState<AdminMetrics | null>(null);
   const [operationalMetrics, setOperationalMetrics] = useState<AdminOperationalMetrics | null>(null);
   const [users, setUsers] = useState<User[]>([]);
@@ -108,6 +113,8 @@ function AdminWorkspace() {
     setOrderStatusFilter,
     imageVisibilityFilter,
     setImageVisibilityFilter,
+    reviewOnly,
+    setReviewOnly,
     safetyAppealStatusFilter,
     setSafetyAppealStatusFilter,
     createdFrom,
@@ -118,10 +125,6 @@ function AdminWorkspace() {
     setUserIdFilter,
     orderNoFilter,
     setOrderNoFilter,
-    userSearch,
-    setUserSearch,
-    userStatusFilter,
-    setUserStatusFilter,
     adminUserIdFilter,
     setAdminUserIdFilter,
     auditActionFilter,
@@ -142,7 +145,11 @@ function AdminWorkspace() {
   const [confirmState, setConfirmState] = useState<ConfirmState | null>(null);
   const [confirmReason, setConfirmReason] = useState("");
   const [confirmLoading, setConfirmLoading] = useState(false);
-  const accessState = useAdminAccess(router, setNotice);
+  const [currentAdminId, setCurrentAdminId] = useState<string | null>(() => {
+    const currentUser = peekCurrentUser();
+    return currentUser?.role === "ADMIN" ? currentUser.id : null;
+  });
+  const accessState = useAdminAccess(router, setNotice, setCurrentAdminId);
   const [modelsVisited, setModelsVisited] = useState(false);
   const [pageLoading, setPageLoading] = useState(true);
   const [dataLoaded, setDataLoaded] = useState(false);
@@ -155,6 +162,7 @@ function AdminWorkspace() {
   const refreshSeqRef = useRef(0);
   const imageFilterEffectReadyRef = useRef(false);
   const orderFilterEffectReadyRef = useRef(false);
+  const overviewTarget = useRef<string | null>(null);
 
   useEffect(() => {
     if (activeSection === "models") setModelsVisited(true);
@@ -166,6 +174,27 @@ function AdminWorkspace() {
     params.set("section", section);
     window.history.pushState(null, "", `${pathname}?${params.toString()}`);
   }
+
+  function openOverviewSection(section: AdminSection, status?: "FAILED" | "PAID" | "REVIEW_REQUIRED") {
+    if (section === "orders" || section === "generation") resetEnterpriseFilters();
+    if (section === "orders") setOrderStatusFilter(status === "PAID" ? "PAID" : "ALL");
+    if (section === "generation") setTaskStatusFilter(status === "FAILED" ? "FAILED" : "ALL");
+    if (section === "moderation") setReviewOnly(status === "REVIEW_REQUIRED");
+    overviewTarget.current = "admin-workspace-content";
+    if (section === "moderation") overviewTarget.current = "admin-safety-events";
+    if (section === "generation") overviewTarget.current = "admin-generation";
+    if (status === "PAID") overviewTarget.current = "admin-orders";
+    selectSection(section);
+  }
+
+  // 等路由切换移除目标模块的 hidden，再定位到对应列表。
+  useEffect(() => {
+    if (!overviewTarget.current || activeSection === "overview") return;
+    const target = document.getElementById(overviewTarget.current);
+    overviewTarget.current = null;
+    target?.focus({ preventScroll: true });
+    target?.scrollIntoView({ block: "start", behavior: "instant" });
+  }, [activeSection]);
 
   // 详情抽屉支持 Escape 关闭：aria-modal 对话框的通用无障碍预期，也避免遮挡后续操作
   useEffect(() => {
@@ -182,14 +211,16 @@ function AdminWorkspace() {
   }, [selectedDetail]);
 
   useEffect(() => {
-    if (accessState !== "granted" || pathname !== "/admin") {
+    if (accessState !== "granted" || pathname !== "/admin" || usersActive) {
       return;
     }
     void load();
   }, [
     accessState,
     pathname,
+    usersActive,
     taskStatusFilter,
+    reviewOnly,
     safetyAppealStatusFilter,
     createdFrom,
     createdTo,
@@ -222,21 +253,10 @@ function AdminWorkspace() {
     void loadOrders();
   }, [accessState, orderNoFilter, orderStatusFilter]);
 
-  const visibleUsers = useMemo(
-    () =>
-      users
-        .filter((user) => userStatusFilter === "ALL" || user.status === userStatusFilter)
-        .filter((user) => {
-          const keyword = userSearch.trim().toLowerCase();
-          if (!keyword) {
-            return true;
-          }
-          return user.email.toLowerCase().includes(keyword) || user.nickname.toLowerCase().includes(keyword);
-        }),
-    [userSearch, userStatusFilter, users]
+  const visibleTasks = useMemo(
+    () => tasks.filter((task) => taskStatusFilter === "ALL" || task.status === taskStatusFilter).slice(0, 12),
+    [tasks, taskStatusFilter]
   );
-
-  const visibleTasks = useMemo(() => tasks.slice(0, 12), [tasks]);
 
   const visibleImages = useMemo(() => images.slice(0, 8), [images]);
 
@@ -265,7 +285,10 @@ function AdminWorkspace() {
     [locallyMatchedOrders, orderQuerySettled, orders]
   );
 
-  const visibleSafetyEvents = useMemo(() => safetyEvents.slice(0, 8), [safetyEvents]);
+  const visibleSafetyEvents = useMemo(
+    () => safetyEvents.filter((event) => !reviewOnly || event.status === "REVIEW_REQUIRED").slice(0, 8),
+    [safetyEvents, reviewOnly]
+  );
   const visibleSafetyAppeals = useMemo(() => safetyAppeals.slice(0, 8), [safetyAppeals]);
 
   async function openUserDetail(userId: string) {
@@ -388,7 +411,9 @@ function AdminWorkspace() {
         ),
         apiFetch<{ plans: Plan[] }>("/api/admin/plans"),
         apiFetch<{ rules: SafetyRule[] }>("/api/admin/safety-rules"),
-        apiFetch<{ events: SafetyEvent[] }>("/api/admin/safety-events?limit=12"),
+        apiFetch<{ events: SafetyEvent[] }>(
+          withQuery("/api/admin/safety-events", { limit: 12, status: reviewOnly ? "REVIEW_REQUIRED" : undefined })
+        ),
         apiFetch<{ appeals: SafetyAppeal[] }>(
           withQuery("/api/admin/safety-appeals", {
             limit: 12,
@@ -430,12 +455,8 @@ function AdminWorkspace() {
       const safetyAppealResult = fulfilledValue(safetyAppealsResult, "申诉队列");
       const logResult = fulfilledValue(logsResult, "审计日志");
 
-      if (dashboard) {
-        setMetrics(dashboard.metrics);
-      }
-      if (operations) {
-        setOperationalMetrics(operations);
-      }
+      setMetrics(dashboard?.metrics ?? null);
+      setOperationalMetrics(operations);
       if (userResult) {
         setUsers(userResult.users);
       }
@@ -654,6 +675,11 @@ function AdminWorkspace() {
     openConfirm({ kind: "user-status", userId: user.id, userEmail: user.email, nextStatus });
   }
 
+  function requestUserRoleChange(user: User) {
+    const nextRole = user.role === "ADMIN" ? "USER" : "ADMIN";
+    openConfirm({ kind: "user-role", userId: user.id, userEmail: user.email, nextRole });
+  }
+
   function requestCreditAdjustment(user: User) {
     const draft = creditAdjustments[user.id] ?? { amount: "10", reason: "人工调整积分" };
     const amount = Number(draft.amount);
@@ -778,10 +804,22 @@ function AdminWorkspace() {
             method: "PATCH",
             body: { status: confirmState.nextStatus, reason }
           });
-          await load(true);
+          setUsersRevision((revision) => revision + 1);
           setNotice({
             tone: "success",
             text: `${confirmState.userEmail} 已更新为${formatStatusLabel(confirmState.nextStatus)}。`
+          });
+          break;
+        }
+        case "user-role": {
+          await apiFetch<{ user: User }>(`/api/admin/users/${confirmState.userId}/role`, {
+            method: "PATCH",
+            body: { role: confirmState.nextRole, reason }
+          });
+          setUsersRevision((revision) => revision + 1);
+          setNotice({
+            tone: "success",
+            text: `${confirmState.userEmail} 已${confirmState.nextRole === "ADMIN" ? "设为管理员" : "取消管理员权限"}。`
           });
           break;
         }
@@ -795,7 +833,7 @@ function AdminWorkspace() {
             ...current,
             [confirmState.userId]: { amount: "10", reason: "人工调整积分" }
           }));
-          await load(true);
+          setUsersRevision((revision) => revision + 1);
           setNotice({
             tone: "success",
             text: `${confirmState.userEmail} 的积分已调整 ${confirmState.amount > 0 ? `+${confirmState.amount}` : confirmState.amount}。`
@@ -988,6 +1026,16 @@ function AdminWorkspace() {
           confirmLabel: confirmState.nextStatus === "SUSPENDED" ? "确认停用" : "确认启用",
           tone: confirmState.nextStatus === "SUSPENDED" ? ("danger" as const) : ("default" as const)
         };
+      case "user-role":
+        return {
+          title: confirmState.nextRole === "ADMIN" ? "确认授予管理员权限？" : "确认取消管理员权限？",
+          description:
+            confirmState.nextRole === "ADMIN"
+              ? `${confirmState.userEmail} 将获得完整管理员权限，请确认账号和授权依据。`
+              : `${confirmState.userEmail} 将失去管理员权限，变更立即生效，请确认不会影响管理工作。`,
+          confirmLabel: confirmState.nextRole === "ADMIN" ? "确认设为管理员" : "确认取消管理员",
+          tone: "danger" as const
+        };
       case "credit-adjust": {
         const isLarge = Math.abs(confirmState.amount) >= LARGE_CREDIT_ADJUST_THRESHOLD;
         return {
@@ -1080,7 +1128,7 @@ function AdminWorkspace() {
             <h1>管理控制台</h1>
             <p>Imagora / {activeSectionMeta.label}</p>
           </div>
-          {activeSection !== "models" ? (
+          {!independentSection ? (
             <button
               className={workspaceButton}
               disabled={pageLoading || (activeSection === "orders" && orderQueryLoading)}
@@ -1101,8 +1149,8 @@ function AdminWorkspace() {
         </header>
         <div className="admin-layout">
           <AdminNavigation active={activeSection} onSelect={selectSection} />
-          <div id="admin-workspace-content" className="admin-content">
-            <div className="admin-section-heading">
+          <div id="admin-workspace-content" className="admin-content" tabIndex={-1}>
+            <div className="admin-section-heading" hidden={activeSection === "overview"}>
               <div>
                 <p>{activeSectionMeta.description}</p>
               </div>
@@ -1124,18 +1172,18 @@ function AdminWorkspace() {
                   {notice.text}
                   {notice.tone === "danger" ? (
                     <button
-                      disabled={pageLoading}
+                      disabled={!usersActive && pageLoading}
                       className="focus-ring ml-2 underline underline-offset-4"
-                      onClick={() => void load()}
+                      onClick={() => (usersActive ? setUsersRevision((revision) => revision + 1) : void load())}
                       type="button"
                     >
-                      重新加载后台
+                      {usersActive ? "重新加载用户" : "重新加载后台"}
                     </button>
                   ) : null}
                 </InlineNotice>
               </div>
             ) : null}
-            {!dataLoaded && activeSection !== "models" ? (
+            {!dataLoaded && !independentSection ? (
               <div className="admin-loading" role="status" aria-busy="true">
                 正在加载管理数据…
                 <div className="admin-loading-bars" aria-hidden="true">
@@ -1145,7 +1193,7 @@ function AdminWorkspace() {
                 </div>
               </div>
             ) : null}
-            <div hidden={!dataLoaded && activeSection !== "models"}>
+            <div hidden={!dataLoaded && !independentSection}>
               {activeSection === "orders" || activeSection === "generation" ? (
                 <AdminFiltersPanel
                   users={users}
@@ -1160,7 +1208,9 @@ function AdminWorkspace() {
               ) : null}
               <section hidden={activeSection !== "overview"} className="admin-section" aria-label="运营概览">
                 <AdminObservability
-                  onNavigate={selectSection}
+                  onNavigate={openOverviewSection}
+                  onOpenTask={openTaskDetail}
+                  onOpenOrder={openOrderDetail}
                   metrics={metrics}
                   operationalMetrics={operationalMetrics}
                   onRefresh={() => void load()}
@@ -1169,22 +1219,28 @@ function AdminWorkspace() {
               <section hidden={activeSection !== "models"} className="admin-section" aria-label="模型与线路">
                 {modelsVisited || activeSection === "models" ? <AdminImageModelsPanel /> : null}
               </section>
+              {activeSection === "invites" ? <AdminInvitesPanel /> : null}
               <section hidden={activeSection !== "users"} className="admin-section" aria-label="用户管理">
                 <AdminUsersPanel
-                  users={visibleUsers}
-                  userSearch={userSearch}
-                  setUserSearch={setUserSearch}
-                  userStatusFilter={userStatusFilter}
-                  setUserStatusFilter={setUserStatusFilter}
+                  active={usersActive}
+                  revision={usersRevision}
+                  currentAdminId={currentAdminId}
                   creditAdjustments={creditAdjustments}
                   onUpdateCreditDraft={updateCreditDraft}
                   onOpenDetail={(userId) => void openUserDetail(userId)}
+                  onRequestRoleChange={requestUserRoleChange}
                   onRequestStatusChange={requestUserStatusChange}
                   onRequestCreditAdjustment={requestCreditAdjustment}
-                  onRefresh={() => void load()}
+                  onRefresh={() => setUsersRevision((revision) => revision + 1)}
                 />
               </section>
-              <section hidden={activeSection !== "generation"} className="admin-section" aria-label="生成与图片">
+              <section
+                id="admin-generation"
+                hidden={activeSection !== "generation"}
+                className="admin-section"
+                aria-label="生成与图片"
+                tabIndex={-1}
+              >
                 <AdminGenerationPanels
                   tasks={visibleTasks}
                   taskStatusFilter={taskStatusFilter}
@@ -1199,7 +1255,13 @@ function AdminWorkspace() {
                   onRefreshImages={() => void loadImages()}
                 />
               </section>
-              <section hidden={activeSection !== "orders"} className="admin-section" aria-label="订单管理">
+              <section
+                id="admin-orders"
+                hidden={activeSection !== "orders"}
+                className="admin-section"
+                aria-label="订单管理"
+                tabIndex={-1}
+              >
                 <AdminOrdersPanel
                   orders={visibleOrders}
                   orderNoFilter={orderNoFilter}
@@ -1234,6 +1296,8 @@ function AdminWorkspace() {
                   newRuleAction={newRuleAction}
                   setNewRuleAction={setNewRuleAction}
                   safetyEvents={visibleSafetyEvents}
+                  reviewOnly={reviewOnly}
+                  setReviewOnly={setReviewOnly}
                   safetyAppeals={visibleSafetyAppeals}
                   safetyAppealStatusFilter={safetyAppealStatusFilter}
                   setSafetyAppealStatusFilter={setSafetyAppealStatusFilter}

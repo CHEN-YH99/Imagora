@@ -1,8 +1,19 @@
-import { CreditCard, FileText, Image, LayoutDashboard, Settings, ShieldCheck, ShoppingCart, Users } from "lucide-react";
+import {
+  CreditCard,
+  FileText,
+  Image,
+  LayoutDashboard,
+  Settings,
+  ShieldCheck,
+  ShoppingCart,
+  Ticket,
+  Users
+} from "lucide-react";
 
 export const adminSections = [
   { id: "overview", label: "概览", description: "查看关键指标，优先处理异常", icon: LayoutDashboard },
   { id: "users", label: "用户", description: "查找账号，查看详情与调整积分", icon: Users },
+  { id: "invites", label: "邀请码", description: "生成并分发注册邀请码，查看使用状态与注册邮箱", icon: Ticket },
   { id: "generation", label: "生成与图片", description: "查询生成任务，管理图片可见性", icon: Image },
   { id: "orders", label: "订单", description: "查询订单，处理对账与退款", icon: ShoppingCart },
   { id: "plans", label: "套餐", description: "维护套餐价格、积分与上架状态", icon: CreditCard },

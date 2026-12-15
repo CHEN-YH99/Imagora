@@ -1,3 +1,4 @@
+import { testInvite } from "./invite-fixture.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
@@ -255,10 +256,11 @@ async function registerUser(email, password) {
   const res = await inject(jar, {
     method: "POST",
     url: "/api/auth/register",
-    payload: { email, password }
+    payload: { inviteCode: await testInvite(process.env.IMAGORA_STORE_PATH), email, password }
   });
   assert.equal(res.statusCode, 201, `register ${email} should return 201`);
-  return jar;
+  assert.equal(jar.has("imagora_session"), false);
+  return loginUser(email, password);
 }
 
 // 用邮箱+密码走完整验证码流程登录，返回带 session cookie 的 jar。
@@ -293,26 +295,20 @@ test("write requests without Origin are rejected before route handling", async (
   assert.equal(body(response).error.code, "FORBIDDEN");
 });
 
-test("register creates an active session", async () => {
+test("registration never creates an authenticated session", async () => {
   const jar = makeJar();
   const res = await inject(jar, {
     method: "POST",
     url: "/api/auth/register",
-    payload: { email: TEST_EMAIL, password: PASSWORD_1 }
+    payload: { inviteCode: await testInvite(process.env.IMAGORA_STORE_PATH), email: TEST_EMAIL, password: PASSWORD_1 }
   });
   assert.equal(res.statusCode, 201, "register should return 201");
   const data = body(res).data;
   assert.equal(data.user.email, TEST_EMAIL);
-  assert.ok(jar.has("imagora_session"), "register should set a session cookie");
-  assert.ok(
-    setCookieLines(res).some((cookie) => /^imagora_session=/.test(cookie) && /;\s*SameSite=Strict/i.test(cookie)),
-    "session cookie should use SameSite=Strict"
-  );
-
-  // 带 cookie 应能拿到自己
-  const meRes = await inject(jar, { method: "GET", url: "/api/auth/me" });
-  assert.equal(meRes.statusCode, 200);
-  assert.equal(body(meRes).data.user.email, TEST_EMAIL);
+  assert.equal(jar.has("imagora_session"), false);
+  assert.equal(data.user.lastLoginAt, null);
+  assert.equal((await inject(jar, { method: "GET", url: "/api/auth/me" })).statusCode, 401);
+  assert.ok(!(await readStoreData()).sessions.some((session) => session.userId === data.user.id));
 });
 
 test("login requires captcha and succeeds with valid rounds", async () => {
@@ -324,6 +320,9 @@ test("login requires captcha and succeeds with valid rounds", async () => {
     payload: { email: TEST_EMAIL, password: PASSWORD_1, captchaVerificationIds: ids }
   });
   assert.equal(res.statusCode, 200, "login should succeed");
+  assert.ok(
+    setCookieLines(res).some((line) => line.startsWith("imagora_session=") && line.includes("SameSite=Strict"))
+  );
   assert.ok(jar.has("imagora_session"), "login should set a session cookie");
 });
 
@@ -365,6 +364,118 @@ test("login attempt token lets a wrong password retry without redoing captcha", 
   });
   assert.equal(retryRes.statusCode, 200, "retry with attempt token should succeed without captcha");
   assert.ok(jar.has("imagora_session"), "successful retry should set a session cookie");
+});
+
+test("admins and existing users log in without invitations, only admins can distribute them", async () => {
+  const admin = await loginUser("admin@imagora.local", "Admin123!");
+  const user = await loginUser("demo@imagora.local", "Demo123!");
+  const endpoint = "/api/admin/invite-codes";
+  const generate = (jar, count) => inject(jar, { method: "POST", url: endpoint, payload: { count } });
+  const list = (jar) => inject(jar, { method: "GET", url: endpoint });
+  const revoke = (jar, id) => inject(jar, { method: "POST", url: endpoint + "/" + id + "/revoke", payload: {} });
+  assert.equal((await generate(admin, 51)).statusCode, 400);
+  const generated = await generate(admin, 2);
+  assert.equal(generated.statusCode, 201);
+  assert.equal(generated.headers["cache-control"], "no-store");
+  const { codes } = body(generated).data;
+  assert.equal(codes.length, 2);
+  const [first, second] = codes;
+  assert.notEqual(first.code, second.code);
+  for (const [jar, status] of [
+    [makeJar(), 401],
+    [user, 403]
+  ]) {
+    assert.equal((await list(jar)).statusCode, status);
+    assert.equal((await generate(jar, 1)).statusCode, status);
+    assert.equal((await revoke(jar, first.id)).statusCode, status);
+  }
+  const initial = body(await list(admin)).data.invites;
+  assert.equal(initial.find((item) => item.id === first.id).boundAt, null);
+  assert.ok(!JSON.stringify(initial).includes(first.code));
+  assert.ok(!JSON.stringify(initial).includes("codeHash"));
+  assert.equal((await revoke(admin, first.id)).statusCode, 200);
+  const register = (email, inviteCode) =>
+    inject(makeJar(), {
+      method: "POST",
+      url: "/api/auth/register",
+      payload: { email, password: PASSWORD_1, inviteCode }
+    });
+  const email = "invited@example.com";
+  for (const missing of [undefined, "   "]) {
+    assert.equal((await register(email, missing)).statusCode, 400);
+  }
+  for (const invalid of ["invalid", first.code]) {
+    const response = await register(email, invalid);
+    assert.equal(response.statusCode, 403);
+    assert.equal(body(response).error.code, "INVALID_INVITE_CODE");
+  }
+  assert.equal((await register("demo@imagora.local", second.code)).statusCode, 409);
+  const success = await register(email, second.code.toLowerCase());
+  assert.equal(success.statusCode, 201);
+  assert.equal(success.headers["set-cookie"], undefined);
+  const used = body(await list(admin)).data.invites.find((item) => item.id === second.id);
+  assert.equal(used.boundEmail, email);
+  assert.ok(used.boundAt);
+  assert.equal((await revoke(admin, second.id)).statusCode, 409);
+  assert.equal(body(await register("reuse@example.com", second.code)).error.code, "INVALID_INVITE_CODE");
+  await loginUser(email, PASSWORD_1);
+  await loginUser(email, PASSWORD_1);
+  const data = await readStoreData();
+  assert.ok(data.inviteCodes.find((item) => item.id === first.id).revokedAt);
+  assert.ok(data.adminAuditLogs.some((log) => log.action === "invite.revoke" && log.targetId === first.id));
+  assert.ok(!JSON.stringify(data).includes(first.code));
+});
+
+test("concurrent registrations with the same invitation create one account and one welcome grant", async () => {
+  const inviteCode = await testInvite(process.env.IMAGORA_STORE_PATH);
+  const emails = ["invite-a@example.com", "invite-b@example.com"];
+  const responses = await Promise.all(
+    emails.map((email) =>
+      inject(makeJar(), {
+        method: "POST",
+        url: "/api/auth/register",
+        payload: { email, password: PASSWORD_1, inviteCode }
+      })
+    )
+  );
+  assert.deepEqual(responses.map((response) => response.statusCode).sort(), [201, 403]);
+  const data = await readStoreData();
+  const created = data.users.filter((user) => emails.includes(user.email));
+  assert.equal(created.length, 1);
+  assert.equal(data.inviteCodes.filter((code) => code.boundUserId === created[0].id).length, 1);
+  assert.equal(
+    data.creditLedgerEntries.filter((entry) => entry.userId === created[0].id && entry.sourceId === "welcome").length,
+    1
+  );
+});
+
+test("account profiles and email changes only return the signed-in account", async () => {
+  const ordinaryEmail = "account-user@example.com";
+  const updatedEmail = "account-updated@example.com";
+  const adminEmail = "admin@imagora.local";
+  const admin = await loginUser(adminEmail, "Admin123!");
+  const ordinary = await registerUser(ordinaryEmail, PASSWORD_1);
+  async function checkProfile(jar, email, otherEmail) {
+    for (const url of ["/api/auth/me", "/api/users/me"]) {
+      const response = await inject(jar, { method: "GET", url });
+      assert.equal(response.statusCode, 200);
+      const { user } = body(response).data;
+      assert.equal(user.email, email);
+      assert.equal(response.payload.includes(otherEmail), false);
+      assert.equal("password" in user || "passwordHash" in user, false);
+    }
+  }
+  await checkProfile(ordinary, ordinaryEmail, adminEmail);
+  const changed = await inject(ordinary, {
+    method: "POST",
+    url: "/api/auth/change-email",
+    payload: { currentPassword: PASSWORD_1, newEmail: updatedEmail }
+  });
+  assert.equal(changed.statusCode, 200);
+  assert.equal(body(changed).data.user.email, updatedEmail);
+  assert.equal(body(changed).data.user.emailVerifiedAt, null);
+  await checkProfile(ordinary, updatedEmail, adminEmail);
+  await checkProfile(admin, adminEmail, updatedEmail);
 });
 
 test("change-password rejects wrong current password and rotates sessions on success", async () => {
@@ -692,7 +803,11 @@ test("delete-account soft-deletes, frees email, and blocks re-login", async () =
   const reRes = await inject(reJar, {
     method: "POST",
     url: "/api/auth/register",
-    payload: { email: TEST_EMAIL, password: "RebornPass123abc" }
+    payload: {
+      inviteCode: await testInvite(process.env.IMAGORA_STORE_PATH),
+      email: TEST_EMAIL,
+      password: "RebornPass123abc"
+    }
   });
   assert.equal(reRes.statusCode, 201, "email should be freed for re-registration after soft delete");
 });

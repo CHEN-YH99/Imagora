@@ -14,6 +14,7 @@ export function createEmptyStoreData(): StoreData {
   return {
     users: [],
     sessions: [],
+    inviteCodes: [],
     passwordResetTokens: [],
     emailVerificationTokens: [],
     creditAccounts: [],
@@ -40,6 +41,7 @@ export async function persistStoreDiff(tx: TransactionClient, before: StoreData,
   const keys = storeEntityKeys;
   const users = entityDiff(before.users, after.users, keys.users);
   const sessions = entityDiff(before.sessions, after.sessions, keys.sessions);
+  const inviteCodes = entityDiff(before.inviteCodes, after.inviteCodes, keys.inviteCodes);
   const passwordResetTokens = entityDiff(
     before.passwordResetTokens,
     after.passwordResetTokens,
@@ -132,6 +134,9 @@ export async function persistStoreDiff(tx: TransactionClient, before: StoreData,
   await deleteRemoved(emailVerificationTokens.removed, (records) =>
     tx.emailVerificationToken.deleteMany({ where: { id: { in: records.map((record) => record.id) } } })
   );
+  await deleteRemoved(inviteCodes.removed, (records) =>
+    tx.inviteCode.deleteMany({ where: { id: { in: records.map((record) => record.id) } } })
+  );
   await deleteRemoved(sessions.removed, (records) =>
     tx.session.deleteMany({ where: { token: { in: records.map((record) => record.token) } } })
   );
@@ -173,6 +178,15 @@ export async function persistStoreDiff(tx: TransactionClient, before: StoreData,
       updatedAt: toDate(plan.updatedAt)
     };
     await tx.plan.upsert({ where: { id: plan.id }, create: data, update: data });
+  });
+  await upsertChanged(inviteCodes.changed, async (invite) => {
+    const data = {
+      ...invite,
+      createdAt: toDate(invite.createdAt),
+      boundAt: optionalDate(invite.boundAt),
+      revokedAt: optionalDate(invite.revokedAt)
+    };
+    await tx.inviteCode.upsert({ where: { id: invite.id }, create: data, update: data });
   });
   await upsertChanged(sessions.changed, async (session) => {
     const data = {

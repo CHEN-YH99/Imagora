@@ -1,5 +1,6 @@
 import type { LucideIcon } from "lucide-react";
 import type { ReactNode } from "react";
+import type { User } from "../lib/api";
 import { AppFrame } from "./AppFrame";
 
 export const workspaceButton =
@@ -14,16 +15,18 @@ export const workspaceField =
 export function WorkspacePage({
   title,
   description,
+  accountUser,
   actions,
   children
 }: {
   title: string;
   description: string;
+  accountUser?: User | null;
   actions?: ReactNode;
   children: ReactNode;
 }) {
   return (
-    <AppFrame compact title={title} subtitle={description}>
+    <AppFrame compact accountUser={accountUser} title={title} subtitle={description}>
       <div className="mx-auto max-w-7xl px-4 pb-12 pt-6 sm:px-6 sm:pt-8 lg:px-8">
         <div className="mb-6 flex flex-wrap items-end justify-between gap-x-6 gap-y-4 border-b border-white/10 pb-5 sm:mb-8">
           <div className="min-w-0">

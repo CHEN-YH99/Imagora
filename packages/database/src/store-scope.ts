@@ -33,6 +33,7 @@ type AnyRecord = Record<string, unknown>;
 export const storeEntityKeys: { [K in StoreKey]: (record: StoreData[K][number]) => string } = {
   users: (record) => record.id,
   sessions: (record) => record.token,
+  inviteCodes: (record) => record.id,
   passwordResetTokens: (record) => record.id,
   emailVerificationTokens: (record) => record.id,
   creditAccounts: (record) => record.userId,

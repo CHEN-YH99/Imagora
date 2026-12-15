@@ -1,4 +1,5 @@
 import { randomInt } from "node:crypto";
+import { redeemInviteCode } from "@imagora/database";
 import type { User } from "@imagora/shared";
 import type { ApiRouteApp, ApiRouteContext } from "./types.js";
 
@@ -133,8 +134,12 @@ export function registerAuthRoutes(app: ApiRouteApp, context: ApiRouteContext): 
         throw new AppError("CONFLICT", "Unable to create account with these credentials", 409);
       }
       const now = new Date().toISOString();
+      const userId = randomUUID();
+      if (!redeemInviteCode(data.inviteCodes, input.inviteCode, userId, now)) {
+        throw new AppError("INVALID_INVITE_CODE", "A valid invitation code is required", 403);
+      }
       const user: User = {
-        id: randomUUID(),
+        id: userId,
         email,
         passwordHash: hashPassword(input.password),
         nickname: defaultNicknameForEmail(email),
@@ -144,15 +149,13 @@ export function registerAuthRoutes(app: ApiRouteApp, context: ApiRouteContext): 
         status: "ACTIVE",
         createdAt: now,
         updatedAt: now,
-        lastLoginAt: now
+        lastLoginAt: null
       };
-      const sessionToken = randomUUID();
       const verifyTokenPlain = randomUUID();
       const verifyTokenHash = createHash("sha256").update(verifyTokenPlain).digest("hex");
       const verifyTtlHours = envNumber("EMAIL_VERIFICATION_TOKEN_TTL_HOURS", 24);
       const verifyExpiresAt = new Date(Date.now() + verifyTtlHours * 60 * 60 * 1000).toISOString();
       data.users.push(user);
-      data.sessions.push({ token: sessionToken, userId: user.id, createdAt: now, expiresAt: addDays(now, 14) });
       data.emailVerificationTokens.push({
         id: randomUUID(),
         userId: user.id,
@@ -175,7 +178,6 @@ export function registerAuthRoutes(app: ApiRouteApp, context: ApiRouteContext): 
         createdAt: now,
         expiresAt: null
       });
-      setSessionCookie(reply, sessionToken, addDays(now, 14));
       reply.status(201);
       return { user, verifyTokenPlain };
     });

@@ -1,5 +1,4 @@
 import type { ReactNode } from "react";
-import { Panel } from "../../../components/AppFrame";
 import { resolveImageSrc, type GeneratedImage } from "../../../lib/api";
 
 export function AdminImagePreview({
@@ -36,15 +35,6 @@ export function AdminImagePreview({
       src={imageSrc}
       width={image.width}
     />
-  );
-}
-
-export function Metric({ label, value }: { label: string; value: number | string }) {
-  return (
-    <Panel>
-      <p className="text-sm text-white/50">{label}</p>
-      <p className="mt-2 text-2xl font-semibold">{value}</p>
-    </Panel>
   );
 }
 

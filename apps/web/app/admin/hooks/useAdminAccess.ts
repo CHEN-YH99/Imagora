@@ -8,7 +8,11 @@ type AdminRouter = {
   replace(path: string): void;
 };
 
-export function useAdminAccess(router: AdminRouter, onError: (notice: Notice) => void): AdminAccessState {
+export function useAdminAccess(
+  router: AdminRouter,
+  onError: (notice: Notice) => void,
+  onCurrentAdminId: (userId: string) => void
+): AdminAccessState {
   const cachedUser = peekCurrentUser();
   const [accessState, setAccessState] = useState<AdminAccessState>(
     cachedUser?.role === "ADMIN" ? "granted" : "checking"
@@ -30,6 +34,7 @@ export function useAdminAccess(router: AdminRouter, onError: (notice: Notice) =>
           active = false;
         };
       }
+      onCurrentAdminId(cachedUser.id);
       setAccessState("granted");
     }
 
@@ -46,6 +51,7 @@ export function useAdminAccess(router: AdminRouter, onError: (notice: Notice) =>
           router.replace("/chat");
           return;
         }
+        onCurrentAdminId(currentUser.id);
         setAccessState("granted");
       })
       .catch((error) => {
@@ -61,7 +67,7 @@ export function useAdminAccess(router: AdminRouter, onError: (notice: Notice) =>
     return () => {
       active = false;
     };
-  }, [cachedUser, onError, router]);
+  }, [cachedUser, onCurrentAdminId, onError, router]);
 
   return accessState;
 }

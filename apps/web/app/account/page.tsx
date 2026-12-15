@@ -51,6 +51,7 @@ import {
 } from "../../lib/api";
 
 const ACCOUNT_SYNC_INTERVAL_MS = 5000;
+type SecurityAction = "password" | "email" | "confirmEmail" | "delete";
 const accountSections = [
   { id: "profile", label: "个人资料", icon: UserRound },
   { id: "credits", label: "积分流水", icon: Coins },
@@ -82,6 +83,7 @@ export default function AccountPage() {
   const [loaded, setLoaded] = useState(false);
   const accountRequest = useRef<AbortController | null>(null);
   const profileRevision = useRef(0);
+  const profileOwner = useRef<string | null>(null);
   const [user, setUser] = useState<User | null>(null);
   const [account, setAccount] = useState<CreditAccount | null>(null);
   const [checkinStatus, setCheckinStatus] = useState<{
@@ -102,16 +104,24 @@ export default function AccountPage() {
   const [savingNickname, setSavingNickname] = useState(false);
   const [resendingVerification, setResendingVerification] = useState(false);
 
-  // 账户安全：修改密码
-  const [currentPasswordForPwd, setCurrentPasswordForPwd] = useState("");
+  const [securityAction, setSecurityAction] = useState<SecurityAction | null>(null);
+  const [currentPassword, setCurrentPassword] = useState("");
   const [newPassword, setNewPassword] = useState("");
   const [confirmNewPassword, setConfirmNewPassword] = useState("");
-  const [changingPassword, setChangingPassword] = useState(false);
-
-  // 账户安全：修改邮箱
-  const [currentPasswordForEmail, setCurrentPasswordForEmail] = useState("");
   const [newEmail, setNewEmail] = useState("");
+  const [changingPassword, setChangingPassword] = useState(false);
   const [changingEmail, setChangingEmail] = useState(false);
+  const [deletingAccount, setDeletingAccount] = useState(false);
+  const securityBusy = changingPassword || changingEmail || deletingAccount;
+
+  const resetSecurity = useCallback((action: SecurityAction | null = null) => {
+    setSecurityAction(action);
+    setCurrentPassword("");
+    setNewPassword("");
+    setConfirmNewPassword("");
+    setNewEmail("");
+    setMessage("");
+  }, []);
 
   // 账户安全：会话管理
   const [sessions, setSessions] = useState<UserSession[] | null>(null);
@@ -119,11 +129,6 @@ export default function AccountPage() {
   const [sessionsError, setSessionsError] = useState("");
   const sessionRequest = useRef(0);
   const [loggingOutOthers, setLoggingOutOthers] = useState(false);
-
-  // 账户安全：注销账户
-  const [deletePassword, setDeletePassword] = useState("");
-  const [deleteConfirming, setDeleteConfirming] = useState(false);
-  const [deletingAccount, setDeletingAccount] = useState(false);
 
   const loadSessions = useCallback(async ({ background = false }: { background?: boolean } = {}) => {
     const requestId = ++sessionRequest.current;
@@ -146,80 +151,138 @@ export default function AccountPage() {
     }
   }, []);
 
-  const loadAll = useCallback(async ({ background = false }: { background?: boolean } = {}) => {
-    if (background && accountRequest.current) return;
-    accountRequest.current?.abort();
-    const controller = new AbortController();
-    accountRequest.current = controller;
-    const revision = profileRevision.current;
-    if (!background) {
-      setLoading(true);
-      setLoadError("");
-    }
-    const { signal } = controller;
-    try {
-      const [profile, credits, ledger, orders, checkin] = await Promise.allSettled([
-        apiFetch<{ user: User }>("/api/users/me", { signal }),
-        apiFetch<{ account: CreditAccount }>("/api/users/me/credits", { signal }),
-        apiFetch<{ entries: CreditLedgerEntry[] }>("/api/users/me/credit-ledger?limit=50", { signal }),
-        apiFetch<{ orders: Order[] }>("/api/orders?limit=12", { signal }),
-        apiFetch<{
-          checkedInToday: boolean;
-          date: string;
-          todayCredits: number | null;
-          nextResetAt: string;
-          minCredits: number;
-          maxCredits: number;
-        }>("/api/users/me/checkin", { signal })
-      ]);
-      if (signal.aborted) return;
-      const failures: string[] = [];
-      if (profile.status === "fulfilled") {
-        if (revision === profileRevision.current) setUser(profile.value.user);
-      } else failures.push("个人资料");
-      if (credits.status === "fulfilled") setAccount(credits.value.account);
-      else failures.push("积分余额");
-      if (ledger.status === "fulfilled") setEntries(ledger.value.entries);
-      else failures.push("积分流水");
-      if (orders.status === "fulfilled") setRecentOrders(orders.value.orders);
-      else failures.push("最近订单");
-      if (checkin.status === "fulfilled") setCheckinStatus(checkin.value);
-      if (!background || failures.length === 0) {
-        setLoadError(failures.length ? "暂时无法读取：" + failures.join("、") + "。" : "");
+  const clearAccount = useCallback(() => {
+    setCurrentUser(undefined);
+    profileOwner.current = null;
+    sessionRequest.current += 1;
+    resetSecurity();
+    setUser(null);
+    setEditingNickname(false);
+    setNicknameDraft("");
+    setSection("profile");
+    setSessions(null);
+    setAccount(null);
+    setEntries(null);
+    setRecentOrders(null);
+    setCheckinStatus(null);
+  }, [resetSecurity]);
+
+  const loadAll = useCallback(
+    async ({ background = false }: { background?: boolean } = {}) => {
+      if (document.hidden || (background && accountRequest.current)) return;
+      accountRequest.current?.abort();
+      const controller = new AbortController();
+      accountRequest.current = controller;
+      const revision = profileRevision.current;
+      if (!background) {
+        setLoading(true);
+        setLoadError("");
       }
-      setLoaded(true);
-    } finally {
-      if (accountRequest.current === controller) {
-        accountRequest.current = null;
-        if (!background) setLoading(false);
+      const { signal } = controller;
+      try {
+        const [profile, credits, ledger, orders, checkin] = await Promise.allSettled([
+          apiFetch<{ user: User }>("/api/users/me", { signal }),
+          apiFetch<{ account: CreditAccount }>("/api/users/me/credits", { signal }),
+          apiFetch<{ entries: CreditLedgerEntry[] }>("/api/users/me/credit-ledger?limit=50", { signal }),
+          apiFetch<{ orders: Order[] }>("/api/orders?limit=12", { signal }),
+          apiFetch<{
+            checkedInToday: boolean;
+            date: string;
+            todayCredits: number | null;
+            nextResetAt: string;
+            minCredits: number;
+            maxCredits: number;
+          }>("/api/users/me/checkin", { signal })
+        ]);
+        if (signal.aborted || revision !== profileRevision.current) return;
+        if (profile.status === "rejected") {
+          clearAccount();
+          setLoadError("暂时无法读取个人资料，请重新加载账户。");
+          setLoaded(true);
+          return;
+        }
+        const nextUser = profile.value.user;
+        if (profileOwner.current !== nextUser.id) {
+          if (profileOwner.current) clearAccount();
+          profileOwner.current = nextUser.id;
+          void loadSessions();
+        }
+        setUser(nextUser);
+        setCurrentUser(nextUser);
+        const failures: string[] = [];
+        if (credits.status === "fulfilled") setAccount(credits.value.account);
+        else failures.push("积分余额");
+        if (ledger.status === "fulfilled") setEntries(ledger.value.entries);
+        else failures.push("积分流水");
+        if (orders.status === "fulfilled") setRecentOrders(orders.value.orders);
+        else failures.push("最近订单");
+        if (checkin.status === "fulfilled") setCheckinStatus(checkin.value);
+        if (!background || failures.length === 0) {
+          setLoadError(failures.length ? "暂时无法读取：" + failures.join("、") + "。" : "");
+        }
+        setLoaded(true);
+      } finally {
+        if (accountRequest.current === controller) {
+          accountRequest.current = null;
+          if (!background) setLoading(false);
+        }
       }
-    }
-  }, []);
+    },
+    [clearAccount, loadSessions]
+  );
 
   useEffect(() => {
-    void loadAll();
-    void loadSessions();
+    if (!document.hidden) void loadAll();
     function syncVisibleAccount() {
       if (document.visibilityState !== "visible") return;
       void loadAll({ background: true });
     }
 
+    // 重新确认身份前，旧账号的编辑结果不能写回页头或用户缓存。
+    function hideAccount() {
+      accountRequest.current?.abort();
+      accountRequest.current = null;
+      clearAccount();
+      setLoaded(false);
+    }
+    function onVisibilityChange() {
+      if (document.visibilityState === "hidden") hideAccount();
+      else void loadAll();
+    }
+    function restoreAccount(event: PageTransitionEvent) {
+      if (event.persisted && !document.hidden && !accountRequest.current) void loadAll();
+    }
+
     const intervalId = window.setInterval(syncVisibleAccount, ACCOUNT_SYNC_INTERVAL_MS);
+    window.addEventListener("pagehide", hideAccount);
+    window.addEventListener("pageshow", restoreAccount);
     window.addEventListener("focus", syncVisibleAccount);
-    document.addEventListener("visibilitychange", syncVisibleAccount);
+    document.addEventListener("visibilitychange", onVisibilityChange);
 
     return () => {
       window.clearInterval(intervalId);
+      window.removeEventListener("pagehide", hideAccount);
+      window.removeEventListener("pageshow", restoreAccount);
       window.removeEventListener("focus", syncVisibleAccount);
-      document.removeEventListener("visibilitychange", syncVisibleAccount);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
       accountRequest.current?.abort();
       accountRequest.current = null;
       sessionRequest.current += 1;
+      profileOwner.current = null;
     };
-  }, [loadAll, loadSessions]);
+  }, [clearAccount, loadAll]);
+
+  function applyProfileUpdate(updated: User) {
+    if (document.hidden || updated.id !== profileOwner.current || updated.id !== user?.id) return false;
+    profileRevision.current += 1;
+    setUser(updated);
+    setCurrentUser(updated);
+    return true;
+  }
 
   async function submitChangePassword() {
-    const validationMessage = validateNewPassword(currentPasswordForPwd, newPassword, confirmNewPassword);
+    if (securityAction !== "password" || securityBusy) return;
+    const validationMessage = validateNewPassword(currentPassword, newPassword, confirmNewPassword);
     if (validationMessage) {
       setMessageTone("danger");
       setMessage(validationMessage);
@@ -228,10 +291,8 @@ export default function AccountPage() {
     setChangingPassword(true);
     setMessage("");
     try {
-      await changePassword(currentPasswordForPwd, newPassword);
-      setCurrentPasswordForPwd("");
-      setNewPassword("");
-      setConfirmNewPassword("");
+      await changePassword(currentPassword, newPassword);
+      resetSecurity();
       setMessageTone("success");
       setMessage("密码已更新，其他设备的登录状态已失效。");
       void loadSessions();
@@ -243,13 +304,8 @@ export default function AccountPage() {
     }
   }
 
-  async function submitChangeEmail() {
+  function confirmNewEmail() {
     const trimmed = newEmail.trim().toLowerCase();
-    if (!currentPasswordForEmail) {
-      setMessageTone("danger");
-      setMessage("请输入当前密码以确认身份。");
-      return;
-    }
     if (!isEmailLike(trimmed) || trimmed.length > 254) {
       setMessageTone("danger");
       setMessage("请输入有效的新邮箱地址。");
@@ -260,14 +316,19 @@ export default function AccountPage() {
       setMessage("新邮箱不能与当前邮箱相同。");
       return;
     }
+    setMessage("");
+    setNewEmail(trimmed);
+    setSecurityAction("confirmEmail");
+  }
+
+  async function submitChangeEmail() {
+    if (securityAction !== "confirmEmail" || securityBusy || !currentPassword) return;
     setChangingEmail(true);
     setMessage("");
     try {
-      const result = await changeEmail(currentPasswordForEmail, trimmed);
-      profileRevision.current += 1;
-      setUser(result.user);
-      setCurrentPasswordForEmail("");
-      setNewEmail("");
+      const result = await changeEmail(currentPassword, newEmail);
+      if (!applyProfileUpdate(result.user)) return;
+      resetSecurity();
       setMessageTone("success");
       setMessage("邮箱已更新，我们已向新邮箱发送验证邮件，请查收并完成验证。");
     } catch (error) {
@@ -297,7 +358,8 @@ export default function AccountPage() {
   }
 
   async function submitDeleteAccount() {
-    if (!deletePassword) {
+    if (securityAction !== "delete" || securityBusy) return;
+    if (!currentPassword) {
       setMessageTone("danger");
       setMessage("请输入当前密码以确认注销。");
       return;
@@ -305,7 +367,7 @@ export default function AccountPage() {
     setDeletingAccount(true);
     setMessage("");
     try {
-      await deleteAccount(deletePassword);
+      await deleteAccount(currentPassword);
       router.replace("/login?deleted=1");
     } catch (error) {
       setMessageTone("danger");
@@ -390,9 +452,7 @@ export default function AccountPage() {
         method: "PATCH",
         body: { nickname: trimmed }
       });
-      profileRevision.current += 1;
-      setUser(result.user);
-      setCurrentUser(result.user);
+      if (!applyProfileUpdate(result.user)) return;
       setEditingNickname(false);
       setNicknameDraft("");
       setMessageTone("success");
@@ -419,6 +479,7 @@ export default function AccountPage() {
 
   return (
     <WorkspacePage
+      accountUser={user}
       title="账户中心"
       description="管理个人资料、账户安全与积分。"
       actions={
@@ -518,8 +579,8 @@ export default function AccountPage() {
               items={accountSections}
               selected={section}
               onSelect={(value) => {
+                if (section !== value) resetSecurity();
                 setSection(value);
-                setMessage("");
                 if (value === "sessions") void loadSessions({ background: Boolean(sessions) });
               }}
             />
@@ -768,95 +829,138 @@ export default function AccountPage() {
                       <ShieldCheck className="size-5 text-[#c6e1cf]" aria-hidden="true" />
                       <h2 className="text-lg font-semibold">账户安全</h2>
                     </div>
-                    <div className="grid gap-4 xl:grid-cols-2">
-                      <Panel className="min-w-0 rounded-xl bg-[#181d1a]">
-                        <form
-                          className="space-y-4"
-                          onSubmit={(event) => {
-                            event.preventDefault();
-                            void submitChangePassword();
-                          }}
-                        >
-                          <div className="flex items-center gap-2 text-base font-semibold">
-                            <KeyRound className="size-4 text-white/60" aria-hidden="true" />
+                    <div className="grid items-start gap-4 xl:grid-cols-2">
+                      <Panel className="min-w-0 space-y-4 rounded-xl bg-[#181d1a]">
+                        <h3 className="flex items-center gap-2 text-base font-semibold">
+                          <KeyRound className="size-4 text-white/60" aria-hidden="true" />
+                          修改密码
+                        </h3>
+                        <p className="text-sm leading-6 text-white/60">修改成功后，其他设备需要重新登录。</p>
+                        {securityAction === "password" ? (
+                          <form
+                            autoComplete="off"
+                            className="space-y-4"
+                            onSubmit={(event) => {
+                              event.preventDefault();
+                              void submitChangePassword();
+                            }}
+                          >
+                            <AccountInput
+                              label="修改密码时的当前密码"
+                              type="password"
+                              value={currentPassword}
+                              onValue={setCurrentPassword}
+                            />
+                            <PasswordInput
+                              value={newPassword}
+                              onChange={(event) => setNewPassword(event.target.value)}
+                              autoComplete="new-password"
+                              maxLength={128}
+                              aria-label="新密码"
+                              placeholder="新密码（至少 12 位，含字母和数字）"
+                            />
+                            <PasswordInput
+                              value={confirmNewPassword}
+                              onChange={(event) => setConfirmNewPassword(event.target.value)}
+                              autoComplete="new-password"
+                              maxLength={128}
+                              aria-label="确认新密码"
+                              placeholder="确认新密码"
+                            />
+                            <div className="flex flex-wrap gap-2">
+                              <button
+                                className={workspaceButton}
+                                disabled={changingPassword || !currentPassword || !newPassword || !confirmNewPassword}
+                                type="submit"
+                              >
+                                <KeyRound className="size-4" aria-hidden="true" />
+                                {changingPassword ? "提交中..." : "更新密码"}
+                              </button>
+                              <button
+                                className={workspaceButton}
+                                disabled={securityBusy}
+                                onClick={() => resetSecurity()}
+                                type="button"
+                              >
+                                取消
+                              </button>
+                            </div>
+                          </form>
+                        ) : (
+                          <button
+                            className={workspaceButton}
+                            disabled={securityBusy}
+                            onClick={() => resetSecurity("password")}
+                            type="button"
+                          >
                             修改密码
-                          </div>
-                          <PasswordInput
-                            value={currentPasswordForPwd}
-                            onChange={(event) => setCurrentPasswordForPwd(event.target.value)}
-                            autoComplete="current-password"
-                            maxLength={128}
-                            aria-label="修改密码时的当前密码"
-                            placeholder="当前密码"
-                          />
-                          <PasswordInput
-                            value={newPassword}
-                            onChange={(event) => setNewPassword(event.target.value)}
-                            autoComplete="new-password"
-                            maxLength={128}
-                            aria-label="新密码"
-                            placeholder="新密码（至少 12 位，含字母和数字）"
-                          />
-                          <PasswordInput
-                            value={confirmNewPassword}
-                            onChange={(event) => setConfirmNewPassword(event.target.value)}
-                            autoComplete="new-password"
-                            maxLength={128}
-                            aria-label="确认新密码"
-                            placeholder="确认新密码"
-                          />
-                          <button
-                            className={workspaceButton}
-                            disabled={changingPassword || !currentPasswordForPwd || !newPassword || !confirmNewPassword}
-                            type="submit"
-                          >
-                            <KeyRound className="size-4" aria-hidden="true" />
-                            {changingPassword ? "提交中..." : "更新密码"}
                           </button>
-                        </form>
+                        )}
                       </Panel>
-                      <Panel className="min-w-0 rounded-xl bg-[#181d1a]">
-                        <form
-                          className="space-y-4"
-                          onSubmit={(event) => {
-                            event.preventDefault();
-                            void submitChangeEmail();
-                          }}
-                        >
-                          <div className="flex items-center gap-2 text-base font-semibold">
-                            <Mail className="size-4 text-white/60" aria-hidden="true" />
-                            修改邮箱
-                          </div>
-                          <p className="text-xs leading-5 text-white/46">
-                            更换邮箱后需重新验证，我们会向新邮箱发送验证邮件。
-                          </p>
-                          <input
-                            className={workspaceField + " w-full"}
-                            value={newEmail}
-                            onChange={(event) => setNewEmail(event.target.value)}
-                            autoComplete="email"
-                            maxLength={254}
-                            aria-label="新邮箱地址"
-                            placeholder="新邮箱地址"
-                            type="email"
-                          />
-                          <PasswordInput
-                            value={currentPasswordForEmail}
-                            onChange={(event) => setCurrentPasswordForEmail(event.target.value)}
-                            autoComplete="current-password"
-                            maxLength={128}
-                            aria-label="更换邮箱时的当前密码"
-                            placeholder="当前密码（确认身份）"
-                          />
+                      <Panel className="min-w-0 space-y-4 rounded-xl bg-[#181d1a]">
+                        <h3 className="flex items-center gap-2 text-base font-semibold">
+                          <Mail className="size-4 text-white/60" aria-hidden="true" />
+                          修改邮箱
+                        </h3>
+                        <p className="text-sm leading-6 text-white/60">更换后，我们会向新邮箱发送验证邮件。</p>
+                        {securityAction === "email" || securityAction === "confirmEmail" ? (
+                          <form
+                            key={securityAction}
+                            autoComplete="off"
+                            className="space-y-4"
+                            onSubmit={(event) => {
+                              event.preventDefault();
+                              if (securityAction === "email") confirmNewEmail();
+                              else void submitChangeEmail();
+                            }}
+                          >
+                            {securityAction === "email" ? (
+                              <AccountInput label="新邮箱地址" type="email" value={newEmail} onValue={setNewEmail} />
+                            ) : (
+                              <>
+                                <p className="break-all text-sm text-white/80">
+                                  新邮箱为 <strong>{newEmail}</strong>
+                                </p>
+                                <AccountInput
+                                  label="更换邮箱时的当前密码"
+                                  type="password"
+                                  value={currentPassword}
+                                  onValue={setCurrentPassword}
+                                />
+                              </>
+                            )}
+                            <div className="flex flex-wrap gap-2">
+                              <button
+                                className={workspaceButton}
+                                disabled={
+                                  securityBusy ||
+                                  !newEmail.trim() ||
+                                  (securityAction === "confirmEmail" && !currentPassword)
+                                }
+                                type="submit"
+                              >
+                                {securityAction === "email" ? "下一步" : changingEmail ? "提交中..." : "更新邮箱"}
+                              </button>
+                              <button
+                                className={workspaceButton}
+                                disabled={securityBusy}
+                                onClick={() => resetSecurity()}
+                                type="button"
+                              >
+                                取消
+                              </button>
+                            </div>
+                          </form>
+                        ) : (
                           <button
                             className={workspaceButton}
-                            disabled={changingEmail || !newEmail.trim() || !currentPasswordForEmail}
-                            type="submit"
+                            disabled={securityBusy}
+                            onClick={() => resetSecurity("email")}
+                            type="button"
                           >
-                            <Mail className="size-4" aria-hidden="true" />
-                            {changingEmail ? "提交中..." : "更新邮箱"}
+                            修改邮箱
                           </button>
-                        </form>
+                        )}
                       </Panel>
                     </div>
                     <Panel className="rounded-xl border-ember/25 bg-ember/[0.04]">
@@ -867,21 +971,19 @@ export default function AccountPage() {
                       <p className="mt-3 text-sm leading-6 text-white/60">
                         注销将停用账户和登录权限。积分、订单和历史记录会归档，此操作不可自助撤销。
                       </p>
-                      {deleteConfirming ? (
+                      {securityAction === "delete" ? (
                         <div className="mt-4 space-y-3 rounded-2xl border border-ember/30 bg-ember/8 p-4">
                           <p className="text-sm text-ember">请输入当前密码以确认注销。</p>
-                          <PasswordInput
-                            autoComplete="current-password"
-                            maxLength={128}
-                            onChange={(event) => setDeletePassword(event.target.value)}
-                            aria-label="确认注销的当前密码"
-                            placeholder="当前密码"
-                            value={deletePassword}
+                          <AccountInput
+                            label="确认注销的当前密码"
+                            type="password"
+                            value={currentPassword}
+                            onValue={setCurrentPassword}
                           />
                           <div className="flex gap-2">
                             <button
                               className="focus-ring inline-flex items-center gap-2 rounded-full bg-ember px-4 py-2 text-sm font-semibold text-ink transition-colors hover:bg-ember/80 disabled:opacity-60"
-                              disabled={deletingAccount || !deletePassword}
+                              disabled={deletingAccount || !currentPassword}
                               onClick={() => void submitDeleteAccount()}
                               type="button"
                             >
@@ -891,10 +993,7 @@ export default function AccountPage() {
                             <button
                               className="focus-ring rounded-full border border-white/12 px-4 py-2 text-sm text-white/60 transition-colors hover:bg-white/10 hover:text-white disabled:opacity-60"
                               disabled={deletingAccount}
-                              onClick={() => {
-                                setDeleteConfirming(false);
-                                setDeletePassword("");
-                              }}
+                              onClick={() => resetSecurity()}
                               type="button"
                             >
                               取消
@@ -904,7 +1003,8 @@ export default function AccountPage() {
                       ) : (
                         <button
                           className="focus-ring mt-4 inline-flex items-center gap-2 rounded-full border border-ember/40 px-4 py-2 text-sm font-semibold text-ember transition-colors hover:bg-ember/10"
-                          onClick={() => setDeleteConfirming(true)}
+                          disabled={securityBusy}
+                          onClick={() => resetSecurity("delete")}
                           type="button"
                         >
                           <Trash2 className="size-4" aria-hidden="true" />
@@ -984,6 +1084,47 @@ export default function AccountPage() {
         </>
       )}
     </WorkspacePage>
+  );
+}
+
+// 安全设置不复用登录表单。只在用户主动聚焦后允许输入，不展示已保存的密码。
+function AccountInput({
+  label,
+  type,
+  value,
+  onValue
+}: {
+  label: string;
+  type: "email" | "password";
+  value: string;
+  onValue: (value: string) => void;
+}) {
+  const [focused, setFocused] = useState(false);
+  return (
+    <label className="block text-sm text-white/70">
+      {label}
+      <input
+        className={workspaceField + " mt-2 w-full"}
+        type={type}
+        autoComplete="off"
+        spellCheck={false}
+        autoCapitalize="none"
+        maxLength={type === "email" ? 254 : 128}
+        readOnly={!focused}
+        required
+        value={value}
+        onFocus={() => setFocused(true)}
+        onBlur={() => setFocused(false)}
+        onChange={(event) => {
+          const field = event.currentTarget;
+          if (field.readOnly || (CSS.supports("selector(:autofill)") && field.matches(":autofill"))) {
+            field.value = value;
+            return;
+          }
+          onValue(field.value);
+        }}
+      />
+    </label>
   );
 }
 

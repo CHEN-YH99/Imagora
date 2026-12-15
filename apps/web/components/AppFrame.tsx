@@ -31,17 +31,21 @@ function isNavItemActive(pathname: string, href: string): boolean {
 export function AppFrame({
   title,
   subtitle,
+  accountUser,
   children,
   workspace = false,
   compact = false
 }: {
   title: string;
   subtitle: string;
+  accountUser?: User | null;
   children: React.ReactNode;
   workspace?: boolean;
   compact?: boolean;
 }) {
-  const [user, setUserState] = useState<User | null | undefined>(() => peekCurrentUser());
+  const [sessionUser, setUserState] = useState<User | null | undefined>(() => peekCurrentUser());
+  // 账户页的页头和资料区使用同一次请求的结果，加载中不显示缓存的邮箱。
+  const user = accountUser === undefined ? sessionUser : (accountUser ?? undefined);
   const [logoutConfirmOpen, setLogoutConfirmOpen] = useState(false);
   const [logoutLoading, setLogoutLoading] = useState(false);
   const [logoutMessage, setLogoutMessage] = useState("");
@@ -51,6 +55,7 @@ export function AppFrame({
   const pathname = usePathname();
 
   useEffect(() => {
+    if (accountUser !== undefined) return;
     let active = true;
 
     getCurrentUser()
@@ -68,7 +73,7 @@ export function AppFrame({
     return () => {
       active = false;
     };
-  }, []);
+  }, [accountUser]);
 
   // 会话过期时统一跳登录并带上回跳地址，避免受保护页只弹红字卡死
   useEffect(() => {

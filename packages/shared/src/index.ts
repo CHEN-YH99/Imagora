@@ -50,6 +50,17 @@ export interface EmailVerificationToken {
   createdAt: string;
 }
 
+export interface InviteCode {
+  id: string;
+  codeHash: string;
+  suffix: string;
+  createdById: string;
+  createdAt: string;
+  boundUserId: string | null;
+  boundAt: string | null;
+  revokedAt: string | null;
+}
+
 export interface Session {
   token: string;
   userId: string;
@@ -439,6 +450,7 @@ export interface AlertNotificationPayload {
 export interface StoreData {
   users: User[];
   sessions: Session[];
+  inviteCodes: InviteCode[];
   passwordResetTokens: PasswordResetToken[];
   emailVerificationTokens: EmailVerificationToken[];
   creditAccounts: UserCreditAccount[];
@@ -481,6 +493,7 @@ export type ErrorCode =
   | "CAPTCHA_UNAVAILABLE"
   | "CAPTCHA_DISABLED"
   | "INVALID_CREDENTIALS"
+  | "INVALID_INVITE_CODE"
   | "UNAUTHORIZED"
   | "FORBIDDEN"
   | "NOT_FOUND"
