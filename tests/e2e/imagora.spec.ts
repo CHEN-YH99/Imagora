@@ -1316,19 +1316,20 @@ test("生成进度显示真实阶段和耗时，不推算百分比，断线与�
   await page.clock.pauseAt(new Date("2026-09-25T12:00:01Z"));
   await page.goto("/generate?taskId=task-real-progress");
   const card = page.getByRole("status", { name: "第 1 张图片正在生成" });
-  const stages = card.getByRole("list", { name: "图片处理阶段" });
+  const cards = page.getByRole("status", { name: /第 \d+ 张图片正在生成/ });
   const activity = page.getByRole("region", { name: "任务进度" });
   const elapsed = activity.getByLabel("任务已用时间");
   const second = page.getByRole("status", { name: "第 2 张图片正在生成" });
-  await expect(page.getByRole("list", { name: "图片处理阶段" })).toHaveCount(4);
+  await expect(cards).toHaveCount(4);
+  await expect(cards.getByRole("list")).toHaveCount(0);
   await expect(page.getByRole("progressbar")).toHaveCount(0);
   await expect(card.getByText(/^\d+%$/)).toHaveCount(0);
-  await expect(stages.getByRole("listitem", { name: "生成：进行中" })).toHaveAttribute("aria-current", "step");
+  await expect(card.getByText("等待模型返回", { exact: true })).toBeVisible();
   await expect(second.getByText("等待生成", { exact: true })).toBeVisible();
   await expect(elapsed).toContainText("00:01");
   await expect(activity).toContainText("已接收 0 / 4 张");
   await page.clock.fastForward(30_000);
-  await expect(stages.getByRole("listitem", { name: "生成：进行中" })).toBeVisible();
+  await expect(card.getByText("等待模型返回", { exact: true })).toBeVisible();
   await expect(elapsed).toContainText("00:31");
   await expect(activity).toContainText("已接收 0 / 4 张");
   snapshot = {
@@ -1338,7 +1339,6 @@ test("生成进度显示真实阶段和耗时，不推算百分比，断线与�
   };
   await push();
   await expect(card.getByText("接收图片中", { exact: true })).toBeVisible();
-  await expect(stages.getByRole("listitem", { name: "接收：进行中" })).toBeVisible();
   await expect(activity).toContainText("已接收 0 / 4 张");
   snapshot = {
     ...snapshot,
@@ -1347,15 +1347,13 @@ test("生成进度显示真实阶段和耗时，不推算百分比，断线与�
   };
   const readsBeforePush = reads;
   await push();
-  await expect(stages.getByRole("listitem", { name: "接收：进行中" })).toBeVisible();
-  expect(reads).toBe(readsBeforePush);
   await expect(card.getByText("接收图片中", { exact: true })).toBeVisible();
   await expect(second).toContainText("等待模型返回");
+  expect(reads).toBe(readsBeforePush);
   await expect(activity).toContainText("已接收 1 / 4 张");
-  await expect(stages.getByRole("listitem", { name: "审核：未开始" })).toBeVisible();
   const beforeReload = await elapsed.innerText();
   await page.reload();
-  await expect(stages.getByRole("listitem", { name: "接收：进行中" })).toBeVisible();
+  await expect(card.getByText("接收图片中", { exact: true })).toBeVisible();
   await expect(elapsed).toHaveText(beforeReload);
   snapshot = {
     ...snapshot,
@@ -1364,7 +1362,7 @@ test("生成进度显示真实阶段和耗时，不推算百分比，断线与�
   };
   await push();
   await expect(card.getByText("图片审核中", { exact: true })).toBeVisible();
-  await expect(stages.getByRole("listitem", { name: "审核：进行中" })).toBeVisible();
+  await expect(second.getByText("接收图片中", { exact: true })).toBeVisible();
   await expect(activity).toContainText("已接收 4 / 4 张");
   snapshot = {
     ...snapshot,
@@ -1380,24 +1378,24 @@ test("生成进度显示真实阶段和耗时，不推算百分比，断线与�
   };
   await push();
   await expect(card.getByText("已保存，确认结果中", { exact: true })).toBeVisible();
-  await expect(stages.getByRole("listitem", { name: "保存：已完成" })).toBeVisible();
+  await expect(second.getByText("图片审核中", { exact: true })).toBeVisible();
   await expect(activity).toContainText("已保存 1 / 4 张");
   // 减少动态效果不会影响真实阶段或计时。
   await page.emulateMedia({ reducedMotion: "reduce" });
-  await expect(card.locator(".generation-processing-scan")).toHaveCSS("animation-name", "none");
+  await expect(card.getByText("已保存，确认结果中", { exact: true })).toBeVisible();
   await page.emulateMedia({ reducedMotion: "no-preference" });
   await expect(page.locator(".chat-image-card img")).toHaveCount(0);
   // 不再推送，超出心跳期限后只读轮询接回失败结果。
   snapshot = { ...snapshot, status: "FAILED", failureMessage: "测试保存失败", updatedAt: "2026-09-24T12:00:04.000Z" };
   await page.clock.runFor(22_100);
   await expect(page.locator(".chat-task-error").filter({ hasText: "测试保存失败" })).toBeVisible();
-  await expect(page.getByRole("list", { name: "图片处理阶段" })).toHaveCount(0);
+  await expect(cards).toHaveCount(0);
   await expect(page.locator(".chat-image-card img")).toHaveCount(0);
 
   // 重新进入进行中的任务，验证成功交接和刷新已完成结果。
   snapshot = { ...snapshot, status: "RUNNING", failureMessage: null, updatedAt: "2026-09-24T12:00:05.000Z" };
   await page.reload();
-  await expect(stages.getByRole("listitem", { name: "保存：已完成" })).toBeVisible();
+  await expect(card.getByText("已保存，确认结果中", { exact: true })).toBeVisible();
   const completedTask = {
     ...snapshot,
     status: "SUCCEEDED",
@@ -1415,7 +1413,7 @@ test("生成进度显示真实阶段和耗时，不推算百分比，断线与�
     { task: completedTask, images: completedImages }
   );
   // 时钟保持暂停，结果仍立即出现，不补播百分比或延迟交付。
-  await expect(page.getByRole("list", { name: "图片处理阶段" })).toHaveCount(0);
+  await expect(cards).toHaveCount(0);
   await expect(page.locator(".chat-image-card img")).toHaveCount(1);
   await expect(activity).toContainText("已交付 1 / 4 张图片");
   await expect(elapsed).toContainText("00:50");
@@ -1458,7 +1456,7 @@ test("真实阶段反馈在手机和宽幅图片中完整显示", async ({ page 
         return (
           element.scrollWidth <= element.clientWidth &&
           element.scrollHeight <= element.clientHeight &&
-          [...element.querySelectorAll("p, li")].every((child) => {
+          [...element.querySelectorAll("p, canvas")].every((child) => {
             const rect = child.getBoundingClientRect();
             return (
               rect.left >= bounds.left &&
@@ -1473,14 +1471,14 @@ test("真实阶段反馈在手机和宽幅图片中完整显示", async ({ page 
       expect(fits).toBe(true);
     }
     await expect(page.getByRole("progressbar")).toHaveCount(0);
-    await page.screenshot({ path: testInfo.outputPath(`generation-stages-${width}.png`), fullPage: true });
+    await page.screenshot({ path: testInfo.outputPath(`generation-core-${width}.png`), fullPage: true });
   }
 });
 
-test("生成卡片和阶段光带同步流光，等待阶段静止且支持减少动态效果", async ({ page }, testInfo) => {
+test("生成卡片的流体光核只在处理中播放，支持减少动态效果", async ({ page }, testInfo) => {
   await setupApiMocks(page);
   const task = {
-    ...createTask("task-stage-motion", "生成卡片流光反馈", "RUNNING"),
+    ...createTask("task-stage-motion", "生成卡片光核反馈", "RUNNING"),
     quantity: 4,
     startedAt: new Date().toISOString(),
     progress: {
@@ -1494,42 +1492,34 @@ test("生成卡片和阶段光带同步流光，等待阶段静止且支持减�
     }
   };
   await page.route("**/api/generation/tasks/task-stage-motion", (route) => fulfillData(route, { task, images: [] }));
-  await page.clock.install();
+  await page.clock.install({ time: new Date("2026-09-25T12:00:00Z") });
+  await page.clock.pauseAt(new Date("2026-09-25T12:00:01Z"));
   await page.setViewportSize({ width: 1440, height: 1000 });
   await page.goto("/generate?taskId=task-stage-motion");
   const active = page.getByRole("status", { name: "第 2 张图片正在生成" });
-  const waiting = page.getByRole("status", { name: "第 3 张图片正在生成" });
-  const received = page.getByRole("status", { name: "第 1 张图片正在生成" });
-  const cardLight = active.locator(".generation-processing-scan");
-  const stageLight = active.getByRole("listitem", { name: "生成：进行中" }).locator(".generation-stage-sheen");
-  await expect(cardLight).toHaveCSS("animation-name", "generation-light-sweep");
-  await expect(stageLight).toHaveCSS("animation-name", "generation-light-sweep");
-  await expect(cardLight).toHaveCSS("animation-duration", "3.2s");
-  await expect(stageLight).toHaveCSS("animation-duration", "3.2s");
-  await expect(waiting.locator(".generation-processing-scan")).toHaveCSS("animation-name", "none");
-  await expect(received.locator(".generation-stage-sheen").first()).toHaveCSS("animation-name", "none");
-  await active.evaluate((element) => {
-    for (const animation of element.getAnimations({ subtree: true })) {
-      animation.pause();
-      animation.currentTime = 700;
-    }
-  });
-  const before = await stageLight.evaluate((element) => getComputedStyle(element).transform);
+  const cores = page.getByRole("status", { name: /第 \d+ 张图片正在生成/ }).locator("canvas");
+  const frames = () => cores.evaluateAll((nodes: HTMLCanvasElement[]) => nodes.map((canvas) => canvas.toDataURL()));
+  await expect(cores).toHaveCount(4);
+  await active.scrollIntoViewIfNeeded();
+  await expect(active).toHaveText("第 2 张等待模型返回");
+  await expect(cores.nth(1)).toBeVisible();
+  const before = await frames();
   const bounds = await active.boundingBox();
   await page.screenshot({ path: testInfo.outputPath("generation-motion-start.png"), fullPage: true });
-  await active.evaluate((element) => {
-    for (const animation of element.getAnimations({ subtree: true })) animation.currentTime = 1700;
-  });
-  const after = await stageLight.evaluate((element) => getComputedStyle(element).transform);
-  expect(after).not.toBe(before);
+  await page.clock.runFor(500);
+  const after = await frames();
+  expect(after[0]).not.toBe(before[0]);
+  expect(after[1]).not.toBe(before[1]);
+  expect(after.slice(2)).toEqual(before.slice(2));
   expect(await active.boundingBox()).toEqual(bounds);
-  await expect(active.getByRole("listitem", { name: "生成：进行中" })).toBeVisible();
   await expect(page.getByRole("progressbar")).toHaveCount(0);
   await page.screenshot({ path: testInfo.outputPath("generation-motion-later.png"), fullPage: true });
   await page.emulateMedia({ reducedMotion: "reduce" });
-  await expect(cardLight).toHaveCSS("animation-name", "none");
-  await expect(stageLight).toHaveCSS("animation-name", "none");
-  await expect(active.getByRole("listitem", { name: "生成：进行中" })).toHaveAttribute("aria-current", "step");
+  await page.clock.runFor(100);
+  const reduced = await frames();
+  await page.clock.runFor(500);
+  expect(await frames()).toEqual(reduced);
+  await expect(active.getByText("等待模型返回", { exact: true })).toBeVisible();
   await page.screenshot({ path: testInfo.outputPath("generation-motion-reduced.png"), fullPage: true });
 });
 

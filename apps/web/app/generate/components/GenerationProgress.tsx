@@ -1,7 +1,7 @@
 "use client";
 
-import { memo, useEffect, useState } from "react";
-import { Check, Circle, Clock3, LoaderCircle, Sparkles } from "lucide-react";
+import { memo, useEffect, useRef, useState } from "react";
+import { Clock3 } from "lucide-react";
 import type { GeneratedImage, Task } from "../../../lib/api";
 import {
   isTerminalTaskStatus,
@@ -78,8 +78,6 @@ export const GenerationTaskActivity = memo(function GenerationTaskActivity({
   );
 });
 
-const stageStateLabels = { pending: "未开始", active: "进行中", complete: "已完成", unknown: "待同步" };
-
 export const GenerationProcessingPlaceholder = memo(function GenerationProcessingPlaceholder({
   index,
   processingAspectRatio,
@@ -89,71 +87,125 @@ export const GenerationProcessingPlaceholder = memo(function GenerationProcessin
   processingAspectRatio: string;
   task: Task | null;
 }) {
-  const aspectRatioValue = parseAspectRatioValue(processingAspectRatio);
-  const isWideFrame = (aspectRatioValue ?? 1) >= 1.5;
   const label = resolveImageProgressLabel(task, index);
   const stages = resolveImageProgressStages(task, index);
-  const waiting = stages.every((stage) => stage.state === "pending");
   const processing = stages.some((stage) => stage.state === "active");
-  const Icon = waiting ? Clock3 : Sparkles;
 
   return (
     <div
       aria-label={`第 ${index + 1} 张图片正在生成`}
       className="generation-processing-card relative flex w-full items-center justify-center overflow-hidden rounded-lg"
-      data-processing={processing ? "active" : waiting ? "waiting" : "settling"}
+      data-processing={processing ? "active" : "idle"}
       role="status"
       style={{ aspectRatio: processingAspectRatio }}
     >
-      <span className="generation-processing-scan" aria-hidden="true" />
-      <div className={`relative z-10 w-full max-w-64 px-3 ${isWideFrame ? "py-2" : "py-5"}`}>
-        <div className="flex min-w-0 items-center gap-2.5">
-          <span className="generation-processing-emblem" aria-hidden="true">
-            <Icon className="relative z-10 size-[18px]" />
-          </span>
-          <div className="min-w-0">
-            <p className="text-[10px] leading-4 text-white/55">第 {index + 1} 张</p>
-            <p className="break-words text-xs font-medium leading-5 text-white">{label}</p>
-          </div>
-        </div>
-        <ol aria-label="图片处理阶段" className={`grid grid-cols-4 gap-1.5 ${isWideFrame ? "mt-2" : "mt-4"}`}>
-          {stages.map(({ label: stageLabel, state }) => {
-            const StageIcon = state === "complete" ? Check : state === "active" ? LoaderCircle : Circle;
-            const description = `${stageLabel}：${stageStateLabels[state]}`;
-            return (
-              <li
-                key={stageLabel}
-                aria-label={description}
-                title={description}
-                aria-current={state === "active" ? "step" : undefined}
-                data-state={state}
-                className="generation-stage min-w-0 text-[10px] leading-4"
-              >
-                <span className="generation-stage-track" aria-hidden="true">
-                  <span className="generation-stage-sheen" />
-                </span>
-                <span className="mt-1.5 flex items-center justify-center gap-1">
-                  <StageIcon
-                    className={`size-3 shrink-0 ${state === "active" ? "motion-safe:animate-spin" : ""}`}
-                    aria-hidden="true"
-                  />
-                  {stageLabel}
-                </span>
-              </li>
-            );
-          })}
-        </ol>
-      </div>
+      <p className="absolute inset-x-3 top-2.5 flex items-center gap-2 text-xs text-white/80">
+        <span className="shrink-0 text-white/55">第 {index + 1} 张</span>
+        <span>{label}</span>
+      </p>
+      <FluidCore active={processing} />
     </div>
   );
 });
 
-function parseAspectRatioValue(value: string): number | null {
-  const [widthText, heightText] = value.split("/").map((segment) => segment.trim());
-  const width = Number(widthText);
-  const height = Number(heightText);
-  if (!Number.isFinite(width) || !Number.isFinite(height) || height <= 0) {
-    return null;
+function FluidCore({ active }: { active: boolean }) {
+  const ref = useRef<HTMLCanvasElement>(null);
+  useEffect(() => {
+    const canvas = ref.current;
+    const ctx = canvas?.getContext("2d");
+    if (!canvas || !ctx) return;
+    drawFluidCore(ctx, 0);
+    if (!active) return;
+
+    const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
+    let visible = false;
+    let frame = 0;
+    let last = 0;
+    const animate = (time: number) => {
+      if (time - last >= 1000 / 30 - 1) {
+        drawFluidCore(ctx, time);
+        last = time;
+      }
+      frame = requestAnimationFrame(animate);
+    };
+    const sync = () => {
+      cancelAnimationFrame(frame);
+      if (visible && !reducedMotion.matches) frame = requestAnimationFrame(animate);
+    };
+    const observer = new IntersectionObserver(([entry]) => {
+      visible = entry.isIntersecting;
+      sync();
+    });
+    observer.observe(canvas);
+    reducedMotion.addEventListener("change", sync);
+    return () => {
+      observer.disconnect();
+      reducedMotion.removeEventListener("change", sync);
+      cancelAnimationFrame(frame);
+    };
+  }, [active]);
+
+  return <canvas ref={ref} width={152} height={152} aria-hidden="true" />;
+}
+
+function drawFluidCore(ctx: CanvasRenderingContext2D, time: number) {
+  const { sin, cos, PI } = Math;
+  const phase = ((time % 6400) / 6400) * 2 * PI;
+  const radius = 17 + 1.1 * sin(2 * phase);
+  const x = cos(2 * phase - 0.8);
+  const y = sin(2 * phase - 0.8);
+
+  ctx.save();
+  ctx.clearRect(0, 0, ctx.canvas.width, ctx.canvas.height);
+  ctx.translate(ctx.canvas.width / 2, ctx.canvas.height / 2);
+  ctx.scale(2, 2);
+  ctx.lineJoin = "round";
+  const glow = (cx: number, cy: number, width: number, height: number, color: string, opacity: number) => {
+    ctx.save();
+    ctx.translate(cx, cy);
+    ctx.scale(width, height);
+    const gradient = ctx.createRadialGradient(0, 0, 0, 0, 0, 1);
+    gradient.addColorStop(0, color);
+    gradient.addColorStop(0.45, `${color}82`);
+    gradient.addColorStop(1, `${color}00`);
+    ctx.fillStyle = gradient;
+    ctx.globalAlpha = opacity;
+    ctx.fillRect(-1, -1, 2, 2);
+    ctx.restore();
+  };
+  glow(0, 0, 37, 35, "#3a96ed", 0.15);
+  glow(-4, -5, 25, 23, "#68fbcf", 0.17);
+
+  ctx.globalCompositeOperation = "lighter";
+  const ink = ctx.createLinearGradient(-22 * x, -22 * y, 22 * x, 22 * y);
+  ink.addColorStop(0, "#8c85ff");
+  ink.addColorStop(0.36, "#388aff");
+  ink.addColorStop(0.68, "#27d8c3");
+  ink.addColorStop(1, "#a8ffda");
+  ctx.strokeStyle = ctx.fillStyle = ink;
+
+  // 各层轮廓错相起伏，叠加处自然变亮，首尾两层勾出边缘。
+  for (let layer = 0; layer <= 25; layer++) {
+    const depth = layer / 25;
+    ctx.beginPath();
+    for (let i = 0; i < 80; i++) {
+      const angle = (2 * PI * i) / 80;
+      const r =
+        radius +
+        2.3 * sin(3 * angle - 2 * phase + 3.4 * depth) +
+        2.6 * cos(2 * angle + phase + 3.6 * depth) +
+        2.6 * sin(2 * PI * depth + angle + phase) -
+        2 * depth;
+      ctx.lineTo(r * cos(angle), r * sin(angle));
+    }
+    ctx.closePath();
+    const edge = layer === 0 || layer === 25;
+    ctx.lineWidth = edge ? 1.12 : 0.92;
+    ctx.globalAlpha = edge ? 0.72 : 0.145;
+    ctx.stroke();
+    ctx.globalAlpha = 0.008;
+    ctx.fill();
   }
-  return width / height;
+  glow(15 * x, 15 * y, 9, 9, "#71ffd4", 0.39);
+  ctx.restore();
 }

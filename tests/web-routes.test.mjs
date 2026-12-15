@@ -506,7 +506,7 @@ test("each chat turn owns its real progress and proportional placeholders", asyn
   assert.match(turn, /<GenerationProcessingPlaceholder/);
   assert.match(turn, /processingAspectRatio=\{`\$\{task\.width\} \/ \$\{task\.height\}`\}/);
   assert.match(progress, /aria-label=\{`第 \$\{index \+ 1\} 张图片正在生成`\}/);
-  assert.match(progress, /motion-safe:animate-spin/);
+  assert.match(progress, /prefers-reduced-motion: reduce/);
   assert.match(progress, /resolveGenerationProgress/);
   assert.match(turn, /task\.status === "SUCCEEDED" && !images\.length/);
 });
