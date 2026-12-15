@@ -27,6 +27,7 @@ function RegisterForm() {
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
+  const [inviteCode, setInviteCode] = useState("");
   const [message, setMessage] = useState("");
   const [loading, setLoading] = useState(false);
   const [registered, setRegistered] = useState(false);
@@ -83,6 +84,10 @@ function RegisterForm() {
       setMessage(validationMessage);
       return;
     }
+    if (!inviteCode.trim()) {
+      setMessage("请输入管理员分发的邀请码。");
+      return;
+    }
     if (turnstileEnabled && !turnstileToken) {
       setMessage("请先完成人机验证。");
       return;
@@ -94,6 +99,7 @@ function RegisterForm() {
       const result = await register(
         email.trim().toLowerCase(),
         password,
+        inviteCode,
         turnstileEnabled ? { turnstileToken } : undefined
       );
       setEmailDelivered(result.emailDelivered);
@@ -125,22 +131,19 @@ function RegisterForm() {
           {emailDelivered ? (
             <p className="mt-3 text-sm leading-6 text-white/70">
               我们已向 <span className="font-medium text-white">{email.trim().toLowerCase()}</span>{" "}
-              发送了一封验证邮件，请查收并点击其中的链接完成邮箱验证后再开始生成图片。
+              发送了验证邮件。请点击邮件中的链接验证邮箱，再用邮箱和密码登录。
             </p>
           ) : (
             <p className="mt-3 rounded-2xl border border-ember/40 bg-ember/10 p-3 text-sm leading-6 text-ember">
-              账号已创建，但验证邮件发送失败。请稍后用下方按钮重新发送，或检查邮箱地址是否正确。
+              账号已创建，但验证邮件发送失败。请登录后在个人中心重新发送验证邮件。
             </p>
           )}
           <div className="mt-6 flex flex-col gap-3">
             <Link
-              className="focus-ring inline-flex w-full items-center justify-center gap-2 rounded-full bg-mint px-5 py-3 font-semibold text-ink transition-colors duration-200 hover:bg-volt"
-              href="/verify-email"
+              className="focus-ring inline-flex w-full items-center justify-center rounded-full bg-mint px-5 py-3 font-semibold text-ink hover:bg-volt"
+              href="/login"
             >
-              没收到？前往重新发送
-            </Link>
-            <Link className="focus-ring text-sm text-white/56 hover:text-mint" href="/generate">
-              先进入生成工作台
+              前往登录
             </Link>
           </div>
         </section>
@@ -157,14 +160,10 @@ function RegisterForm() {
         <h1 className="mt-6 text-3xl font-semibold">创建账号</h1>
         {fromDemo ? (
           <div className="mt-3 rounded-2xl border border-mint/30 bg-mint/8 px-4 py-3">
-            <p className="text-sm text-white/80">
-              注册并完成邮箱验证后即可进入生成工作台，你的当前预设会在本标签页内保留。
-            </p>
+            <p className="text-sm text-white/80">请使用管理员发放的邀请码注册。你的当前预设会在本标签页内保留。</p>
           </div>
         ) : (
-          <p className="mt-2 text-sm leading-6 text-white/62">
-            新用户可获得欢迎积分，用于体验图片生成、历史记录和下载流程。
-          </p>
+          <p className="mt-2 text-sm leading-6 text-white/62">请向管理员领取邀请码，注册成功后可获得 120 积分。</p>
         )}
         <form className="mt-6 space-y-4" noValidate onSubmit={submit}>
           <label className="block text-sm text-white/70">
@@ -199,6 +198,19 @@ function RegisterForm() {
               autoComplete="new-password"
               maxLength={128}
               minLength={12}
+              required
+            />
+          </label>
+          <label className="block text-sm text-white/70">
+            邀请码
+            <input
+              className="focus-ring mt-2 w-full rounded-2xl border border-white/12 bg-black/28 px-4 py-3 font-mono text-white placeholder:font-sans"
+              value={inviteCode}
+              onChange={(event) => setInviteCode(event.target.value)}
+              autoComplete="off"
+              spellCheck={false}
+              maxLength={64}
+              placeholder="输入管理员发放的邀请码"
               required
             />
           </label>
@@ -256,6 +268,7 @@ function RegisterForm() {
               !email.trim() ||
               !password ||
               !confirmPassword ||
+              !inviteCode.trim() ||
               (turnstileEnabled && !turnstileToken)
             }
           >

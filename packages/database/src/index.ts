@@ -50,6 +50,7 @@ import {
 } from "./store-scope.js";
 
 export type { StoreScope } from "./store-scope.js";
+export { issueInviteCode, redeemInviteCode } from "./invite-codes.js";
 export { createImageChannelConfigStore } from "./image-channel-config.js";
 export type {
   ImageChannelConfigStore,
@@ -1151,6 +1152,7 @@ export class PrismaStore implements Store {
     const [
       users,
       sessions,
+      inviteCodes,
       passwordResetTokens,
       emailVerificationTokens,
       creditAccounts,
@@ -1173,6 +1175,7 @@ export class PrismaStore implements Store {
     ] = await Promise.all([
       client.user.findMany(),
       client.session.findMany(),
+      client.inviteCode.findMany(),
       client.passwordResetToken.findMany(),
       client.emailVerificationToken.findMany(),
       client.userCreditAccount.findMany(),
@@ -1209,6 +1212,12 @@ export class PrismaStore implements Store {
         createdAt: user.createdAt.toISOString(),
         updatedAt: user.updatedAt.toISOString(),
         lastLoginAt: user.lastLoginAt?.toISOString() ?? null
+      })),
+      inviteCodes: inviteCodes.map((invite) => ({
+        ...invite,
+        createdAt: invite.createdAt.toISOString(),
+        boundAt: invite.boundAt?.toISOString() ?? null,
+        revokedAt: invite.revokedAt?.toISOString() ?? null
       })),
       sessions: sessions.map((session) => ({
         token: session.token,
@@ -1828,6 +1837,7 @@ export function createSeedData(): StoreData {
       }
     ],
     sessions: [],
+    inviteCodes: [],
     passwordResetTokens: [],
     emailVerificationTokens: [],
     creditAccounts: [
@@ -1876,6 +1886,7 @@ function createBootstrapAdminData(email: string, password: string): StoreData {
       }
     ],
     sessions: [],
+    inviteCodes: [],
     passwordResetTokens: [],
     emailVerificationTokens: [],
     creditAccounts: [{ userId: adminId, balance: 9999, totalEarned: 9999, totalSpent: 0, updatedAt: now }],
@@ -2036,6 +2047,7 @@ function normalizeStoreData(data: Partial<StoreData>): StoreData {
   return {
     users: data.users ?? [],
     sessions: data.sessions ?? [],
+    inviteCodes: data.inviteCodes ?? [],
     passwordResetTokens: data.passwordResetTokens ?? [],
     emailVerificationTokens: data.emailVerificationTokens ?? [],
     creditAccounts: data.creditAccounts ?? [],

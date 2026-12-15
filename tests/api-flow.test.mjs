@@ -1,3 +1,4 @@
+import { testInvite } from "./invite-fixture.mjs";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHmac, randomUUID } from "node:crypto";
@@ -190,7 +191,12 @@ test("auth remains usable in local development when prisma database is unavailab
 
     const email = `local-${crypto.randomUUID()}@imagora.local`;
     const password = "LocalStrong123!";
-    const registered = await authPost(baseUrl, "/api/auth/register", { email, password }, browserOrigin);
+    const registered = await authPost(
+      baseUrl,
+      "/api/auth/register",
+      { email, password, inviteCode: await testInvite(storePath) },
+      browserOrigin
+    );
     assert.equal(registered.data.user.email, email);
 
     const firstFallbackProof = await verifyCaptcha(baseUrl, browserOrigin);
@@ -236,10 +242,12 @@ test("auth validates registration and login payloads at browser boundaries", asy
     const baseUrl = `http://127.0.0.1:${port}`;
     await waitForHealth(baseUrl, 12000);
 
+    const inviteCode = await testInvite(storePath);
     const injectedNickname = await rawAuthPost(
       baseUrl,
       "/api/auth/register",
       {
+        inviteCode,
         email: `nickname-${crypto.randomUUID()}@imagora.local`,
         password: "StrongLocal123!",
         nickname: "Injected"
@@ -253,6 +261,7 @@ test("auth validates registration and login payloads at browser boundaries", asy
       baseUrl,
       "/api/auth/register",
       {
+        inviteCode,
         email: `weak-${crypto.randomUUID()}@imagora.local`,
         password: "password"
       },
@@ -277,7 +286,7 @@ test("auth validates registration and login payloads at browser boundaries", asy
     const registered = await authPost(
       baseUrl,
       "/api/auth/register",
-      { email: `  ${email}  `, password: "StrongLocal123!" },
+      { inviteCode, email: `  ${email}  `, password: "StrongLocal123!" },
       origin
     );
     assert.equal(registered.data.user.email, email.toLowerCase());
@@ -300,7 +309,7 @@ test("auth validates registration and login payloads at browser boundaries", asy
     const duplicate = await rawAuthPost(
       baseUrl,
       "/api/auth/register",
-      { email: email.toLowerCase(), password: "StrongLocal123!" },
+      { inviteCode: await testInvite(storePath), email: email.toLowerCase(), password: "StrongLocal123!" },
       origin
     );
     assert.equal(duplicate.status, 409);
@@ -1166,7 +1175,7 @@ test("api and worker complete generation and enforce admin safety rules", async 
     assert.equal(duplicateReference.data.duplicate, true);
     assert.equal(duplicateReference.data.referenceImage.id, uploadedReference.data.referenceImage.id);
 
-    const otherUser = await register(baseUrl, {
+    const otherUser = await register(baseUrl, storePath, {
       email: `intruder-${crypto.randomUUID()}@imagora.local`,
       password: "Intruder123!"
     });
@@ -1179,6 +1188,16 @@ test("api and worker complete generation and enforce admin safety rules", async 
     const forbiddenAdminUsersPayload = await forbiddenAdminUsers.json();
     assert.equal(forbiddenAdminUsers.status, 403);
     assert.equal(forbiddenAdminUsersPayload.error.code, "FORBIDDEN");
+    const forbiddenRoleChange = await fetch(`${baseUrl}/api/admin/users/${otherUser.data.user.id}/role`, {
+      method: "PATCH",
+      headers: {
+        "Content-Type": "application/json",
+        Cookie: otherUserSession,
+        Origin: defaultWriteOrigin
+      },
+      body: JSON.stringify({ role: "ADMIN", reason: "越权测试" })
+    });
+    assert.equal(forbiddenRoleChange.status, 403);
 
     const foreignReferenceUse = await fetch(`${baseUrl}/api/generation/tasks`, {
       method: "POST",
@@ -1855,6 +1874,59 @@ test("api and worker complete generation and enforce admin safety rules", async 
 
     const adminUserSearch = await get(baseUrl, "/api/admin/users?search=demo%40imagora.local&limit=5", adminSession);
     assert.ok(adminUserSearch.data.users.some((user) => user.id === demo.data.user.id));
+    assert.equal(adminUserSearch.data.total, 1);
+    const sortedUsers = await get(baseUrl, "/api/admin/users?limit=100&sortBy=balance&direction=asc", adminSession);
+    const nextUser = await get(baseUrl, "/api/admin/users?offset=1&limit=1&sortBy=balance&direction=asc", adminSession);
+    assert.ok(sortedUsers.data.total >= 3);
+    assert.equal(nextUser.data.total, sortedUsers.data.total);
+    assert.deepEqual(nextUser.data.users, sortedUsers.data.users.slice(1, 2));
+    assert.ok(sortedUsers.data.users.every((user, i, all) => i === 0 || all[i - 1].balance <= user.balance));
+    const idSearch = `/api/admin/users?role=USER&status=ACTIVE&search=${demo.data.user.id.toUpperCase()}`;
+    const verified = Boolean(adminUserSearch.data.users[0].emailVerifiedAt);
+    const matchingUsers = await get(baseUrl, `${idSearch}&emailVerified=${verified}`, adminSession);
+    assert.equal(matchingUsers.data.total, 1);
+    assert.equal(matchingUsers.data.users[0].id, demo.data.user.id);
+    const unmatchingUsers = await get(baseUrl, `${idSearch}&emailVerified=${!verified}`, adminSession);
+    assert.deepEqual(unmatchingUsers.data, { users: [], total: 0 });
+    const emptyPage = await get(baseUrl, `${idSearch}&offset=1`, adminSession);
+    assert.deepEqual(emptyPage.data, { users: [], total: 1 });
+
+    const promotedOtherUser = await patch(
+      baseUrl,
+      `/api/admin/users/${otherUser.data.user.id}/role`,
+      { role: "ADMIN", reason: "授予管理员权限测试" },
+      adminSession
+    );
+    assert.equal(promotedOtherUser.data.user.role, "ADMIN");
+    const promotedAdminAccess = await fetch(`${baseUrl}/api/admin/users`, {
+      headers: { Cookie: otherUserSession }
+    });
+    assert.equal(promotedAdminAccess.status, 200);
+
+    const selfRoleChange = await fetch(`${baseUrl}/api/admin/users/${admin.data.user.id}/role`, {
+      method: "PATCH",
+      headers: {
+        "Content-Type": "application/json",
+        Cookie: adminSession,
+        Origin: defaultWriteOrigin
+      },
+      body: JSON.stringify({ role: "USER", reason: "防止管理员自行降权" })
+    });
+    const selfRoleChangePayload = await selfRoleChange.json();
+    assert.equal(selfRoleChange.status, 400);
+    assert.equal(selfRoleChangePayload.error.code, "VALIDATION_ERROR");
+
+    const demotedOtherUser = await patch(
+      baseUrl,
+      `/api/admin/users/${otherUser.data.user.id}/role`,
+      { role: "USER", reason: "撤销管理员权限测试" },
+      adminSession
+    );
+    assert.equal(demotedOtherUser.data.user.role, "USER");
+    const revokedAdminAccess = await fetch(`${baseUrl}/api/admin/users`, {
+      headers: { Cookie: otherUserSession }
+    });
+    assert.equal(revokedAdminAccess.status, 403);
 
     const suspendedUser = await patch(
       baseUrl,
@@ -1882,6 +1954,8 @@ test("api and worker complete generation and enforce admin safety rules", async 
       adminSession
     );
     assert.equal(adjustedCredits.data.account.balance, beforeAdminAdjustment.data.account.balance + 17);
+    const adjustedList = await get(baseUrl, `/api/admin/users?search=${demo.data.user.id}`, adminSession);
+    assert.equal(adjustedList.data.users[0].balance, adjustedCredits.data.account.balance);
     const ledgerAfterAdjustment = await get(baseUrl, "/api/users/me/credit-ledger?limit=100", demoSession);
     assert.ok(
       ledgerAfterAdjustment.data.entries.some(
@@ -2025,6 +2099,7 @@ test("api and worker complete generation and enforce admin safety rules", async 
 
     const auditLogs = await get(baseUrl, "/api/admin/audit-logs", adminSession);
     for (const action of [
+      "user.role.update",
       "user.status.update",
       "user.credits.adjust",
       "plan.create",
@@ -2039,6 +2114,8 @@ test("api and worker complete generation and enforce admin safety rules", async 
     for (const [action, reason] of [
       ["maintenance.reconcile", "补发已支付订单积分"],
       ["maintenance.reconcile", "回补漏记支付事件"],
+      ["user.role.update", "授予管理员权限测试"],
+      ["user.role.update", "撤销管理员权限测试"],
       ["user.status.update", "确认恢复正常使用"],
       ["user.credits.adjust", "QA manual adjustment"],
       ["plan.create", "新增测试套餐"],
@@ -3560,8 +3637,9 @@ async function login(baseUrl, email, password) {
   });
 }
 
-async function register(baseUrl, body) {
-  return authPost(baseUrl, "/api/auth/register", body);
+async function register(baseUrl, storePath, body) {
+  await authPost(baseUrl, "/api/auth/register", { ...body, inviteCode: await testInvite(storePath) });
+  return login(baseUrl, body.email, body.password);
 }
 
 async function authPost(baseUrl, path, body, origin) {
@@ -3571,6 +3649,10 @@ async function authPost(baseUrl, path, body, origin) {
   assert.ok(payload.data);
   assert.equal("token" in payload.data, false);
 
+  if (path === "/api/auth/register") {
+    assert.equal(response.headers.has("set-cookie"), false);
+    return payload;
+  }
   const setCookie = readSetCookie(response);
   assert.match(setCookie, /^imagora_session=/);
   assert.match(setCookie, /;\s*HttpOnly/i);

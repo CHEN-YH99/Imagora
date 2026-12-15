@@ -1,144 +1,499 @@
-import type { Dispatch, SetStateAction } from "react";
-import { BarChart3, Coins } from "lucide-react";
-import { EmptyState, Panel, StatusPill } from "../../../components/AppFrame";
-import { formatNickname, formatStatusLabel, type User } from "../../../lib/api";
+import { Fragment, useEffect, useRef, useState } from "react";
+import {
+  ArrowDown,
+  ArrowUp,
+  ArrowUpDown,
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  RefreshCw,
+  RotateCcw,
+  Search,
+  Users
+} from "lucide-react";
+import { Panel } from "../../../components/AppFrame";
+import { apiFetch, formatNickname, formatStatusLabel, type User } from "../../../lib/api";
 import type { CreditAdjustmentDraft } from "../admin-types";
+import { filterValue, withQuery } from "../admin-utils";
 import { Field } from "./AdminPrimitives";
 
 type AdminUsersPanelProps = {
-  users: User[];
-  userSearch: string;
-  setUserSearch: Dispatch<SetStateAction<string>>;
-  userStatusFilter: "ALL" | User["status"];
-  setUserStatusFilter: Dispatch<SetStateAction<"ALL" | User["status"]>>;
+  active: boolean;
+  revision: number;
+  currentAdminId: string | null;
   creditAdjustments: Record<string, CreditAdjustmentDraft>;
   onUpdateCreditDraft(userId: string, patch: Partial<CreditAdjustmentDraft>): void;
   onOpenDetail(userId: string): void;
+  onRequestRoleChange(user: User): void;
   onRequestStatusChange(user: User): void;
   onRequestCreditAdjustment(user: User): void;
   onRefresh(): void;
 };
 
-export function AdminUsersPanel({
-  users,
-  userSearch,
-  setUserSearch,
-  userStatusFilter,
-  setUserStatusFilter,
-  creditAdjustments,
-  onUpdateCreditDraft,
-  onOpenDetail,
-  onRequestStatusChange,
-  onRequestCreditAdjustment,
-  onRefresh
-}: AdminUsersPanelProps) {
+type UserRow = User & { balance: number };
+type UserPage = { users: UserRow[]; total: number };
+const columns = { balance: "积分余额", createdAt: "注册时间", lastLoginAt: "最近登录" } as const;
+type SortKey = keyof typeof columns;
+const sortKeys = Object.keys(columns) as SortKey[];
+const initialQuery = {
+  search: "",
+  role: "",
+  status: "",
+  emailVerified: "",
+  sortBy: "createdAt" as SortKey,
+  direction: "desc",
+  page: 1,
+  limit: 10
+};
+const dateFormat = new Intl.DateTimeFormat("zh-CN", {
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+  hour: "2-digit",
+  minute: "2-digit",
+  hour12: false
+});
+
+function UserTime({ value }: { value: string | null }) {
+  if (!value) return <span className="user-muted">从未登录</span>;
+  const [date, time] = dateFormat.format(new Date(value)).split(" ");
   return (
-    <Panel>
-      <div className="mb-4 flex flex-wrap items-start justify-between gap-4">
-        <h2 className="flex items-center gap-2 text-xl font-semibold">
-          <BarChart3 className="size-5 text-mint" aria-hidden="true" />
-          用户管理
-        </h2>
-        <div className="grid w-full min-w-0 gap-2 sm:w-auto sm:grid-cols-2">
-          <Field label="用户搜索">
-            <input
-              className="focus-ring w-full rounded-full border border-white/12 bg-black/28 px-3 py-2 text-sm text-white"
-              type="search"
-              placeholder="搜索邮箱或昵称"
-              value={userSearch}
-              onChange={(event) => setUserSearch(event.target.value)}
-            />
-          </Field>
-          <Field label="状态筛选">
-            <select
-              className="focus-ring w-full rounded-full border border-white/12 bg-black/28 px-3 py-2 text-sm text-white"
-              value={userStatusFilter}
-              onChange={(event) => setUserStatusFilter(event.target.value as "ALL" | User["status"])}
-            >
-              <option value="ALL">全部</option>
-              <option value="ACTIVE">启用</option>
-              <option value="SUSPENDED">停用</option>
-              <option value="DELETED">已删除</option>
-            </select>
-          </Field>
+    <time dateTime={value}>
+      {date} <span className="user-muted">{time}</span>
+    </time>
+  );
+}
+
+export function AdminUsersPanel(props: AdminUsersPanelProps) {
+  const { active, revision, currentAdminId, onRefresh } = props;
+  const [query, setQuery] = useState(initialQuery);
+  const [result, setResult] = useState<UserPage | null>(null);
+  const [error, setError] = useState(false);
+  const [expandedId, setExpandedId] = useState<string | null>(null);
+  const tableRegion = useRef<HTMLDivElement>(null);
+  const lastSearch = useRef("");
+  const { search, role, status, emailVerified, sortBy, direction, page, limit } = query;
+  const offset = (page - 1) * limit;
+  const loading = !result && !error;
+  const filtered = Boolean(search.trim() || role || status || emailVerified);
+
+  useEffect(() => {
+    if (!active) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    setExpandedId(null);
+    setError(false);
+    setResult(null);
+    const timer = window.setTimeout(
+      async () => {
+        lastSearch.current = search;
+        try {
+          const data = await apiFetch<UserPage>(
+            withQuery("/api/admin/users", {
+              search: filterValue(search),
+              role: role || undefined,
+              status: status || undefined,
+              emailVerified: emailVerified || undefined,
+              sortBy,
+              direction,
+              offset,
+              limit
+            }),
+            { signal }
+          );
+          if (signal.aborted) return;
+          const lastPage = Math.max(1, Math.ceil(data.total / limit));
+          if (page > lastPage) {
+            setQuery((current) => ({ ...current, page: lastPage }));
+            return;
+          }
+          setResult(data);
+          tableRegion.current?.scrollTo(0, 0);
+        } catch {
+          if (!signal.aborted) setError(true);
+        }
+      },
+      search && lastSearch.current !== search ? 250 : 0
+    );
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [active, revision, search, role, status, emailVerified, sortBy, direction, offset, limit, page]);
+
+  function changeFilters(patch: Partial<typeof query>) {
+    setQuery({ ...query, ...patch, page: 1 });
+  }
+  function reset() {
+    setQuery({ ...initialQuery, limit });
+  }
+
+  if (!active) return null;
+  return (
+    <Panel className="admin-users">
+      <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-2">
+          <h2 className="flex items-center gap-2 text-lg font-semibold">
+            <Users size={19} className="text-mint" aria-hidden="true" />
+            用户管理
+          </h2>
+          {result && (
+            <span className="user-muted text-sm font-normal">
+              {filtered ? "匹配" : "共"} {result.total} 人
+            </span>
+          )}
+        </div>
+        <button type="button" className="user-button" disabled={loading} onClick={onRefresh}>
+          <RefreshCw size={14} aria-hidden="true" />
+          刷新列表
+        </button>
+      </div>
+      <div className="user-filters">
+        <label className="user-search">
+          <Search size={16} aria-hidden="true" />
+          <input
+            aria-label="用户搜索"
+            type="search"
+            placeholder="搜索邮箱、昵称或用户 ID"
+            maxLength={120}
+            autoComplete="off"
+            value={search}
+            onChange={(event) => changeFilters({ search: event.target.value })}
+          />
+        </label>
+        <select aria-label="角色筛选" value={role} onChange={(event) => changeFilters({ role: event.target.value })}>
+          <option value="">全部角色</option>
+          <option value="USER">普通用户</option>
+          <option value="ADMIN">管理员</option>
+        </select>
+        <select
+          aria-label="状态筛选"
+          value={status}
+          onChange={(event) => changeFilters({ status: event.target.value })}
+        >
+          <option value="">全部状态</option>
+          <option value="ACTIVE">启用</option>
+          <option value="SUSPENDED">已停用</option>
+          <option value="DELETED">已删除</option>
+        </select>
+        <select
+          aria-label="邮箱验证筛选"
+          value={emailVerified}
+          onChange={(event) => changeFilters({ emailVerified: event.target.value })}
+        >
+          <option value="">邮箱验证</option>
+          <option value="true">已验证</option>
+          <option value="false">未验证</option>
+        </select>
+        <select
+          className="user-sort-compact"
+          aria-label="用户排序"
+          value={`${sortBy}:${direction}`}
+          onChange={(event) => {
+            const [key, order] = event.target.value.split(":");
+            changeFilters({ sortBy: key as SortKey, direction: order });
+          }}
+        >
+          {sortKeys.map((key) => (
+            <Fragment key={key}>
+              <option value={`${key}:desc`}>{columns[key]} ↓</option>
+              <option value={`${key}:asc`}>{columns[key]} ↑</option>
+            </Fragment>
+          ))}
+        </select>
+        <button type="button" className="user-button" onClick={reset}>
+          <RotateCcw size={14} aria-hidden="true" />
+          重置
+        </button>
+      </div>
+      <div className="user-table-region" ref={tableRegion} aria-busy={loading}>
+        <table className="user-table" aria-label="用户列表">
+          <thead>
+            <tr>
+              <th scope="col">用户 / 邮箱</th>
+              <th scope="col" className="user-role">
+                角色
+              </th>
+              <th scope="col" className="user-status">
+                账号状态
+              </th>
+              <th scope="col" className="user-verification">
+                邮箱验证
+              </th>
+              {sortKeys.map((key) => {
+                const sorted = sortBy === key;
+                const Icon = !sorted ? ArrowUpDown : direction === "asc" ? ArrowUp : ArrowDown;
+                return (
+                  <th
+                    key={key}
+                    scope="col"
+                    className={`user-${key}`}
+                    aria-sort={sorted ? (direction === "asc" ? "ascending" : "descending") : undefined}
+                  >
+                    <button
+                      type="button"
+                      onClick={() =>
+                        changeFilters({ sortBy: key, direction: sorted && direction === "desc" ? "asc" : "desc" })
+                      }
+                    >
+                      {columns[key]}
+                      <Icon size={13} aria-hidden="true" />
+                    </button>
+                  </th>
+                );
+              })}
+              <th scope="col" className="user-actions">
+                操作
+              </th>
+            </tr>
+          </thead>
+          <tbody>
+            {result?.users.map((user) => {
+              const self = user.id === currentAdminId;
+              const expanded = expandedId === user.id;
+              const verification = user.emailVerifiedAt ? "已验证" : "未验证";
+              return (
+                <Fragment key={user.id}>
+                  <tr className="user-row" data-expanded={expanded}>
+                    <th scope="row">
+                      <div className="flex items-center gap-2">
+                        <span className="truncate font-medium" title={user.nickname}>
+                          {formatNickname(user.nickname)}
+                        </span>
+                        {self && <span className="shrink-0 text-xs text-mint">本人</span>}
+                      </div>
+                      <div className="user-muted mt-1 truncate text-xs" title={user.email}>
+                        {user.email}
+                      </div>
+                      <div className="user-compact-info">
+                        {formatStatusLabel(user.role)} · {verification}
+                      </div>
+                    </th>
+                    <td className="user-role">
+                      <span className={user.role === "ADMIN" ? "text-mint" : undefined}>
+                        {formatStatusLabel(user.role)}
+                      </span>
+                    </td>
+                    <td className="user-status">
+                      <span data-status={user.status}>{formatStatusLabel(user.status)}</span>
+                    </td>
+                    <td className="user-verification">
+                      <span className={user.emailVerifiedAt ? "user-muted" : "text-amber-200"}>{verification}</span>
+                    </td>
+                    <td className="user-balance">{user.balance?.toLocaleString("zh-CN") ?? "—"}</td>
+                    <td className="user-createdAt">
+                      <UserTime value={user.createdAt} />
+                    </td>
+                    <td className="user-lastLoginAt">
+                      <UserTime value={user.lastLoginAt} />
+                    </td>
+                    <td className="user-actions">
+                      <button type="button" onClick={() => props.onOpenDetail(user.id)}>
+                        详情
+                      </button>
+                      <button
+                        type="button"
+                        aria-expanded={expanded}
+                        onClick={() => setExpandedId(expanded ? null : user.id)}
+                      >
+                        {expanded ? "收起" : "管理"}
+                        <ChevronDown size={13} aria-hidden="true" />
+                      </button>
+                    </td>
+                  </tr>
+                  {expanded && (
+                    <tr>
+                      <td colSpan={8}>
+                        <UserActions user={user} panel={props} />
+                      </td>
+                    </tr>
+                  )}
+                </Fragment>
+              );
+            })}
+          </tbody>
+        </table>
+        {!result?.users.length && (
+          <div className="user-table-message" role="status">
+            {loading ? "正在加载用户…" : error ? "用户列表加载失败" : "暂无符合条件的用户"}
+            {!loading && (
+              <button type="button" className="user-button" onClick={error || !filtered ? onRefresh : reset}>
+                {error ? "重试" : filtered ? "清空筛选" : "刷新用户列表"}
+              </button>
+            )}
+          </div>
+        )}
+      </div>
+      {result && result.total > 0 && (
+        <UserPagination
+          page={page}
+          limit={limit}
+          total={result.total}
+          onChangePage={(next) => setQuery({ ...query, page: next })}
+          onChangeLimit={(value) => changeFilters({ limit: value })}
+        />
+      )}
+    </Panel>
+  );
+}
+
+function UserActions({ user, panel }: { user: UserRow; panel: AdminUsersPanelProps }) {
+  const draft = panel.creditAdjustments[user.id];
+  const isAdmin = user.role === "ADMIN";
+  return (
+    <div className="grid gap-3">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="min-w-0 break-all">
+          <p className="font-medium">{user.email}</p>
+          <p className="user-muted mt-1 select-all text-xs">ID {user.id}</p>
+        </div>
+        <div className="flex flex-wrap gap-2 empty:hidden">
+          {isAdmin ? (
+            panel.currentAdminId &&
+            user.id !== panel.currentAdminId && (
+              <button
+                className="user-button text-red-200"
+                type="button"
+                onClick={() => panel.onRequestRoleChange(user)}
+              >
+                取消管理员
+              </button>
+            )
+          ) : (
+            <>
+              {user.status === "ACTIVE" && (
+                <button type="button" className="user-button" onClick={() => panel.onRequestRoleChange(user)}>
+                  设为管理员
+                </button>
+              )}
+              <button
+                type="button"
+                className={`user-button ${user.status === "ACTIVE" ? "text-red-200" : "text-mint"}`}
+                onClick={() => panel.onRequestStatusChange(user)}
+              >
+                {user.status === "ACTIVE" ? "停用" : "启用"}
+              </button>
+            </>
+          )}
         </div>
       </div>
-      <p className="mb-4 text-xs text-white/60">
-        在最近加载的 30 个账号中搜索，当前显示 {users.length} 位。点击详情查看积分与订单。
-      </p>
-      <div className="space-y-3">
-        {users.map((user) => (
-          <article key={user.id} className="rounded-2xl border border-white/10 bg-black/20 p-4">
-            <div className="flex flex-wrap items-start justify-between gap-4">
-              <div>
-                <p className="break-all font-medium">{user.email}</p>
-                <p className="mt-1 text-sm text-white/50">{formatNickname(user.nickname)}</p>
-              </div>
-              <div className="flex flex-wrap items-center gap-2">
-                <StatusPill>
-                  {formatStatusLabel(user.role)} · {formatStatusLabel(user.status)}
-                </StatusPill>
-                <button
-                  className="focus-ring rounded-full border border-white/12 bg-white/8 px-3 py-2 text-xs font-semibold text-white transition-colors hover:border-mint/70"
-                  onClick={() => onOpenDetail(user.id)}
-                  type="button"
-                >
-                  详情
-                </button>
-                {user.role !== "ADMIN" ? (
-                  <button
-                    className="focus-ring rounded-full border border-white/12 bg-white/8 px-3 py-2 text-xs font-semibold text-white transition-colors hover:border-mint/70"
-                    onClick={() => onRequestStatusChange(user)}
-                    type="button"
-                  >
-                    {user.status === "ACTIVE" ? "停用" : "启用"}
-                  </button>
-                ) : null}
-              </div>
-            </div>
-            {user.role !== "ADMIN" ? (
-              <details className="admin-disclosure">
-                <summary>调整积分</summary>
-                <div className="admin-form grid gap-3 sm:grid-cols-[100px_minmax(0,1fr)_auto]">
-                  <Field label="调整数量">
-                    <input
-                      className="focus-ring w-full rounded-full border border-white/12 bg-black/28 px-3 py-2 text-sm text-white"
-                      inputMode="numeric"
-                      value={creditAdjustments[user.id]?.amount ?? "10"}
-                      onChange={(event) => onUpdateCreditDraft(user.id, { amount: event.target.value })}
-                    />
-                  </Field>
-                  <Field label="调整原因">
-                    <input
-                      className="focus-ring w-full rounded-full border border-white/12 bg-black/28 px-3 py-2 text-sm text-white"
-                      value={creditAdjustments[user.id]?.reason ?? "人工调整积分"}
-                      onChange={(event) => onUpdateCreditDraft(user.id, { reason: event.target.value })}
-                    />
-                  </Field>
-                  <div className="flex items-end">
-                    <button
-                      className="focus-ring inline-flex w-full items-center justify-center gap-2 rounded-full bg-mint px-4 py-2 text-sm font-semibold text-ink transition-colors hover:bg-volt"
-                      onClick={() => onRequestCreditAdjustment(user)}
-                      type="button"
-                    >
-                      <Coins className="size-4" aria-hidden="true" />
-                      调整
-                    </button>
-                  </div>
-                </div>
-              </details>
-            ) : null}
-          </article>
-        ))}
-        {users.length === 0 ? (
-          <EmptyState
-            title="暂无符合条件的用户"
-            description="调整搜索词或状态筛选后再试，必要时刷新后台数据。"
-            actionLabel="刷新用户列表"
-            onAction={onRefresh}
-          />
-        ) : null}
+      <div className="user-compact-stats">
+        <span>余额 {user.balance?.toLocaleString("zh-CN") ?? "—"} 积分</span>
+        <span>
+          注册时间 <UserTime value={user.createdAt} />
+        </span>
+        <span>
+          最近登录 <UserTime value={user.lastLoginAt} />
+        </span>
       </div>
-    </Panel>
+      {!isAdmin && (
+        <form
+          className="user-credits"
+          onSubmit={(event) => {
+            event.preventDefault();
+            panel.onRequestCreditAdjustment(user);
+          }}
+        >
+          <Field label="调整数量">
+            <input
+              type="number"
+              required
+              step={1}
+              value={draft?.amount ?? "10"}
+              onChange={(event) => panel.onUpdateCreditDraft(user.id, { amount: event.target.value })}
+            />
+          </Field>
+          <Field label="调整原因">
+            <input
+              required
+              minLength={3}
+              value={draft?.reason ?? "人工调整积分"}
+              onChange={(event) => panel.onUpdateCreditDraft(user.id, { reason: event.target.value })}
+            />
+          </Field>
+          <button type="submit" className="user-button text-mint">
+            调整积分
+          </button>
+        </form>
+      )}
+    </div>
+  );
+}
+
+function UserPagination({
+  page,
+  limit,
+  total,
+  onChangePage,
+  onChangeLimit
+}: {
+  page: number;
+  limit: number;
+  total: number;
+  onChangePage(page: number): void;
+  onChangeLimit(limit: number): void;
+}) {
+  const pages = Math.ceil(total / limit);
+  const start = Math.max(1, Math.min(page - 2, pages - 4));
+  const numbers = Array.from({ length: Math.min(5, pages) }, (_, i) => start + i);
+  return (
+    <nav className="user-pagination" aria-label="用户分页">
+      <div className="flex items-center gap-3">
+        <span role="status">
+          {(page - 1) * limit + 1}–{Math.min(page * limit, total)} / 共 {total} 人
+        </span>
+        <select aria-label="每页条数" value={limit} onChange={(event) => onChangeLimit(Number(event.target.value))}>
+          {[10, 20, 50, 100].map((count) => (
+            <option key={count} value={count}>
+              {count} 条/页
+            </option>
+          ))}
+        </select>
+      </div>
+      <div className="user-page-buttons">
+        <button type="button" aria-label="上一页" disabled={page === 1} onClick={() => onChangePage(page - 1)}>
+          <ChevronLeft size={16} />
+        </button>
+        {numbers.map((number) => (
+          <button
+            key={number}
+            type="button"
+            aria-label={`第 ${number} 页`}
+            aria-current={number === page ? "page" : undefined}
+            onClick={() => onChangePage(number)}
+          >
+            {number}
+          </button>
+        ))}
+        <button type="button" aria-label="下一页" disabled={page === pages} onClick={() => onChangePage(page + 1)}>
+          <ChevronRight size={16} />
+        </button>
+      </div>
+      {pages > 1 && (
+        <form
+          className="flex items-center gap-2"
+          onSubmit={(event) => {
+            event.preventDefault();
+            const target = Number(new FormData(event.currentTarget).get("page"));
+            if (Number.isInteger(target) && target >= 1 && target <= pages) onChangePage(target);
+          }}
+        >
+          <input
+            aria-label="跳转页码"
+            type="number"
+            inputMode="numeric"
+            name="page"
+            defaultValue={page}
+            min={1}
+            max={pages}
+            required
+          />{" "}
+          / {pages} 页
+          <button type="submit" className="user-button">
+            跳转
+          </button>
+        </form>
+      )}
+    </nav>
   );
 }

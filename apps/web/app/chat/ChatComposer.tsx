@@ -80,6 +80,7 @@ export function ChatComposer({
           <label className="chat-model">
             <span className="sr-only">模型</span>
             <select
+              className="image-model-select"
               aria-label="模型"
               value={composer.model}
               disabled={

@@ -439,7 +439,10 @@ for (const path of ["/login", "/register"]) {
     try {
       await page.getByLabel("邮箱").fill("captcha-user@example.test");
       await page.getByLabel("密码", { exact: true }).fill("SecurePass123");
-      if (path === "/register") await page.getByLabel("确认密码").fill("SecurePass123");
+      if (path === "/register") {
+        await page.getByLabel("确认密码").fill("SecurePass123");
+        await page.getByLabel("邀请码").fill("  test-invite  ");
+      }
       await expect(submit).toBeDisabled();
     } finally {
       releaseConfig();
@@ -463,6 +466,7 @@ for (const path of ["/login", "/register"]) {
     await submit.click();
     await expect.poll(() => submissions.length).toBe(1);
     expect(submissions[0].turnstileToken).toBe("fresh-token");
+    expect(submissions[0].inviteCode).toBe(path === "/register" ? "test-invite" : undefined);
     expect(submissions[0].captchaVerificationIds).toBeUndefined();
     expect(svgRequests).toBe(0);
   });
@@ -544,22 +548,22 @@ test("Turnstile 脚本失败可重新加载，验证服务错误会清除登录 
 });
 
 test("认证流程覆盖注册、双轮图片验证登录、退出、找回和重置", async ({ page }) => {
-  await setupApiMocks(page);
+  await setupApiMocks(page, { initialSessionUser: null });
 
   await page.goto("/register");
   await page.getByLabel("邮箱").fill("new-user@imagora.test");
   await page.getByLabel("密码", { exact: true }).fill("SecurePass123");
   await page.getByLabel("确认密码").fill("SecurePass123");
-  await page.getByRole("button", { name: "创建账号" }).click();
+  const createAccount = page.getByRole("button", { name: "创建账号" });
+  await expect(createAccount).toBeDisabled();
+  await page.getByLabel("邀请码").fill("test-invite");
+  await createAccount.click();
   await expect(page.getByRole("heading", { name: "账号创建成功" })).toBeVisible();
-  await expect(page.getByText("验证邮件，请查收并点击其中的链接完成邮箱验证")).toBeVisible();
-  await page.getByRole("link", { name: "先进入生成工作台" }).click();
-  await expect(page).toHaveURL(/\/chat$/);
-  await expect(page.getByRole("heading", { name: "新建对话" })).toBeVisible();
-
-  await page.getByRole("button", { name: "退出" }).click();
-  await page.getByRole("dialog").getByRole("button", { name: "确认退出" }).click();
-  await expect(page).toHaveURL(/\/login$/);
+  await expect(page.getByText(/请点击邮件中的链接验证邮箱/)).toBeVisible();
+  await expect(page.getByRole("link", { name: "先进入生成工作台" })).toHaveCount(0);
+  await page.getByRole("link", { name: "前往登录" }).click();
+  await expect(page).toHaveURL("/login");
+  await expect(page.getByLabel("邀请码")).toHaveCount(0);
 
   await page.goto("/login?next=%2Fadmin");
   await page.getByLabel("邮箱").fill("creator@imagora.test");
@@ -599,6 +603,7 @@ test("管理员登录默认进入管理系统，已登录管理员访问登录�
   await setupApiMocks(page, { initialSessionUser: null });
 
   await page.goto("/login");
+  await expect(page.getByLabel("邀请码")).toHaveCount(0);
   await page.getByLabel("邮箱").fill("admin@imagora.test");
   await page.getByLabel("密码", { exact: true }).fill("SecurePass123");
   await page.getByLabel(/登录安全准则/).check();
@@ -617,6 +622,76 @@ test("管理员登录默认进入管理系统，已登录管理员访问登录�
 
   await page.goto("/login");
   await expect(page).toHaveURL(/\/admin$/);
+});
+
+test("管理员分发注册邀请码，可以复制、筛选和撤销未使用的码", async ({ page }) => {
+  await setupApiMocks(page);
+  const codes = [
+    { id: "invite-one", code: "111111-222222-333333-444444" },
+    { id: "invite-two", code: "555555-666666-777777-888888" }
+  ];
+  let created = false;
+  let used = false;
+  let revoked = false;
+  const now = new Date().toISOString();
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, "clipboard", {
+      value: {
+        writeText: async (text: string) => {
+          document.body.dataset.copied = text;
+        }
+      }
+    });
+  });
+  await page.route("**/api/admin/invite-codes**", async (route) => {
+    const request = route.request();
+    if (request.method() === "GET") {
+      const invites = codes.map(({ id, code }, index) => ({
+        id,
+        suffix: code.slice(-6),
+        createdAt: now,
+        boundAt: index === 0 && used ? now : null,
+        boundEmail: index === 0 && used ? creatorUser.email : null,
+        revokedAt: index === 1 && revoked ? now : null
+      }));
+      return fulfillData(route, { invites: created ? invites : [] });
+    }
+    if (request.url().endsWith("/invite-one/revoke")) {
+      used = true;
+      return route.fulfill({ status: 409, json: { error: { code: "CONFLICT" } } });
+    }
+    if (request.url().endsWith("/invite-two/revoke")) {
+      revoked = true;
+      return fulfillData(route, { ok: true });
+    }
+    expect(request.postDataJSON()).toEqual({ count: 2 });
+    created = true;
+    return fulfillData(route, { codes });
+  });
+  await page.goto("/admin");
+  await page.getByRole("button", { name: "邀请码", exact: true }).click();
+  const panel = page.getByRole("region", { name: "邀请码管理" });
+  await expect(panel.getByText("暂无分发记录")).toBeVisible();
+  await panel.getByLabel(/生成数量/).fill("2");
+  await panel.getByRole("button", { name: "生成邀请码" }).click();
+  await panel.getByRole("button", { name: "复制全部" }).click();
+  await expect(page.locator("body")).toHaveAttribute("data-copied", codes.map(({ code }) => code).join("\n"));
+  await panel.getByRole("button", { name: "已保存，关闭" }).click();
+  await expect(panel.getByText(codes[0].code)).toHaveCount(0);
+  await panel.getByRole("listitem").filter({ hasText: "444444" }).getByRole("button", { name: "撤销" }).click();
+  await page.getByRole("dialog").getByRole("button", { name: "确认撤销" }).click();
+  await expect(panel.getByText("该邀请码已被用于注册，无法撤销。")).toBeVisible();
+  const search = panel.getByRole("searchbox");
+  await search.fill(creatorUser.email);
+  await expect(panel.getByText("已使用", { exact: true }).filter({ visible: true })).toBeVisible();
+  await expect(panel.getByRole("button", { name: "撤销" })).toHaveCount(0);
+  await search.clear();
+  await panel.getByRole("combobox").selectOption({ label: "未使用" });
+  await panel.getByRole("button", { name: "撤销" }).click();
+  await page.getByRole("dialog").getByRole("button", { name: "确认撤销" }).click();
+  await expect(panel.getByText("没有匹配的邀请码")).toBeVisible();
+  await panel.getByRole("combobox").selectOption({ label: "已撤销" });
+  await expect(panel.getByText("•••• 888888")).toBeVisible();
 });
 
 test("管理员可配置持久生图线路，编辑保留 Key，试连、启停和删除可完成", async ({ page }) => {
@@ -841,6 +916,45 @@ test("所有模型与 API 线路开放全部比例，切换模型保留选择", 
   await page.getByRole("button", { name: "发送生成", exact: true }).first().click();
   await expect.poll(() => submissions.length).toBe(1);
   expect(submissions[0]).toMatchObject({ model: "image:future-image-model", aspectRatio: "4:5", channel: "backup" });
+});
+
+test.describe("触屏模型列表", () => {
+  test.use({ hasTouch: true, isMobile: true });
+
+  for (const [pathname, width, height] of [
+    ["/chat", 320, 568],
+    ["/chat", 375, 667],
+    ["/chat", 844, 390],
+    ["/chat", 768, 1024],
+    ["/", 390, 844]
+  ] as const) {
+    test(`长列表末项可以完整显示并点选 ${pathname} ${width}x${height}`, async ({ page }) => {
+      await page.setViewportSize({ width, height });
+      await setupApiMocks(page);
+      const models = Array.from({ length: 24 }, (_, index) => ({
+        id: `image:model-${index}`,
+        label: index === 23 ? "Image-Model-24-Ultra-High-Resolution-Extended-Edition" : `Image Model ${index + 1}`,
+        qualities: ["standard"],
+        aspectRatios: ["1:1"],
+        maxQuantity: 4
+      }));
+      await page.route("**/api/generation/models*", (route) =>
+        fulfillData(route, { defaultModel: models[0].id, models })
+      );
+      await page.goto(pathname);
+      const selector = page.getByRole("combobox", { name: pathname === "/" ? "选择模型" : "模型", exact: true });
+      await expect(selector).toHaveValue(models[0].id);
+      await selector.tap();
+      const last = selector.locator("option").last();
+      await last.scrollIntoViewIfNeeded();
+      await expect(last).toBeInViewport({ ratio: 1 });
+      await last.tap();
+      await expect(selector).toHaveValue(models.at(-1)!.id);
+      await selector.tap();
+      await selector.locator("option").first().tap();
+      await expect(selector).toHaveValue(models[0].id);
+    });
+  }
 });
 
 for (const pathname of ["/", "/generate"]) {
@@ -1202,19 +1316,20 @@ test("生成进度显示真实阶段和耗时，不推算百分比，断线与�
   await page.clock.pauseAt(new Date("2026-09-25T12:00:01Z"));
   await page.goto("/generate?taskId=task-real-progress");
   const card = page.getByRole("status", { name: "第 1 张图片正在生成" });
-  const stages = card.getByRole("list", { name: "图片处理阶段" });
+  const cards = page.getByRole("status", { name: /第 \d+ 张图片正在生成/ });
   const activity = page.getByRole("region", { name: "任务进度" });
   const elapsed = activity.getByLabel("任务已用时间");
   const second = page.getByRole("status", { name: "第 2 张图片正在生成" });
-  await expect(page.getByRole("list", { name: "图片处理阶段" })).toHaveCount(4);
+  await expect(cards).toHaveCount(4);
+  await expect(cards.getByRole("list")).toHaveCount(0);
   await expect(page.getByRole("progressbar")).toHaveCount(0);
   await expect(card.getByText(/^\d+%$/)).toHaveCount(0);
-  await expect(stages.getByRole("listitem", { name: "生成：进行中" })).toHaveAttribute("aria-current", "step");
+  await expect(card.getByText("等待模型返回", { exact: true })).toBeVisible();
   await expect(second.getByText("等待生成", { exact: true })).toBeVisible();
   await expect(elapsed).toContainText("00:01");
   await expect(activity).toContainText("已接收 0 / 4 张");
   await page.clock.fastForward(30_000);
-  await expect(stages.getByRole("listitem", { name: "生成：进行中" })).toBeVisible();
+  await expect(card.getByText("等待模型返回", { exact: true })).toBeVisible();
   await expect(elapsed).toContainText("00:31");
   await expect(activity).toContainText("已接收 0 / 4 张");
   snapshot = {
@@ -1224,7 +1339,6 @@ test("生成进度显示真实阶段和耗时，不推算百分比，断线与�
   };
   await push();
   await expect(card.getByText("接收图片中", { exact: true })).toBeVisible();
-  await expect(stages.getByRole("listitem", { name: "接收：进行中" })).toBeVisible();
   await expect(activity).toContainText("已接收 0 / 4 张");
   snapshot = {
     ...snapshot,
@@ -1233,15 +1347,13 @@ test("生成进度显示真实阶段和耗时，不推算百分比，断线与�
   };
   const readsBeforePush = reads;
   await push();
-  await expect(stages.getByRole("listitem", { name: "接收：进行中" })).toBeVisible();
-  expect(reads).toBe(readsBeforePush);
   await expect(card.getByText("接收图片中", { exact: true })).toBeVisible();
   await expect(second).toContainText("等待模型返回");
+  expect(reads).toBe(readsBeforePush);
   await expect(activity).toContainText("已接收 1 / 4 张");
-  await expect(stages.getByRole("listitem", { name: "审核：未开始" })).toBeVisible();
   const beforeReload = await elapsed.innerText();
   await page.reload();
-  await expect(stages.getByRole("listitem", { name: "接收：进行中" })).toBeVisible();
+  await expect(card.getByText("接收图片中", { exact: true })).toBeVisible();
   await expect(elapsed).toHaveText(beforeReload);
   snapshot = {
     ...snapshot,
@@ -1250,7 +1362,7 @@ test("生成进度显示真实阶段和耗时，不推算百分比，断线与�
   };
   await push();
   await expect(card.getByText("图片审核中", { exact: true })).toBeVisible();
-  await expect(stages.getByRole("listitem", { name: "审核：进行中" })).toBeVisible();
+  await expect(second.getByText("接收图片中", { exact: true })).toBeVisible();
   await expect(activity).toContainText("已接收 4 / 4 张");
   snapshot = {
     ...snapshot,
@@ -1266,24 +1378,24 @@ test("生成进度显示真实阶段和耗时，不推算百分比，断线与�
   };
   await push();
   await expect(card.getByText("已保存，确认结果中", { exact: true })).toBeVisible();
-  await expect(stages.getByRole("listitem", { name: "保存：已完成" })).toBeVisible();
+  await expect(second.getByText("图片审核中", { exact: true })).toBeVisible();
   await expect(activity).toContainText("已保存 1 / 4 张");
   // 减少动态效果不会影响真实阶段或计时。
   await page.emulateMedia({ reducedMotion: "reduce" });
-  await expect(card.locator(".generation-processing-scan")).toHaveCSS("animation-name", "none");
+  await expect(card.getByText("已保存，确认结果中", { exact: true })).toBeVisible();
   await page.emulateMedia({ reducedMotion: "no-preference" });
   await expect(page.locator(".chat-image-card img")).toHaveCount(0);
   // 不再推送，超出心跳期限后只读轮询接回失败结果。
   snapshot = { ...snapshot, status: "FAILED", failureMessage: "测试保存失败", updatedAt: "2026-09-24T12:00:04.000Z" };
   await page.clock.runFor(22_100);
   await expect(page.locator(".chat-task-error").filter({ hasText: "测试保存失败" })).toBeVisible();
-  await expect(page.getByRole("list", { name: "图片处理阶段" })).toHaveCount(0);
+  await expect(cards).toHaveCount(0);
   await expect(page.locator(".chat-image-card img")).toHaveCount(0);
 
   // 重新进入进行中的任务，验证成功交接和刷新已完成结果。
   snapshot = { ...snapshot, status: "RUNNING", failureMessage: null, updatedAt: "2026-09-24T12:00:05.000Z" };
   await page.reload();
-  await expect(stages.getByRole("listitem", { name: "保存：已完成" })).toBeVisible();
+  await expect(card.getByText("已保存，确认结果中", { exact: true })).toBeVisible();
   const completedTask = {
     ...snapshot,
     status: "SUCCEEDED",
@@ -1301,7 +1413,7 @@ test("生成进度显示真实阶段和耗时，不推算百分比，断线与�
     { task: completedTask, images: completedImages }
   );
   // 时钟保持暂停，结果仍立即出现，不补播百分比或延迟交付。
-  await expect(page.getByRole("list", { name: "图片处理阶段" })).toHaveCount(0);
+  await expect(cards).toHaveCount(0);
   await expect(page.locator(".chat-image-card img")).toHaveCount(1);
   await expect(activity).toContainText("已交付 1 / 4 张图片");
   await expect(elapsed).toContainText("00:50");
@@ -1344,7 +1456,7 @@ test("真实阶段反馈在手机和宽幅图片中完整显示", async ({ page 
         return (
           element.scrollWidth <= element.clientWidth &&
           element.scrollHeight <= element.clientHeight &&
-          [...element.querySelectorAll("p, li")].every((child) => {
+          [...element.querySelectorAll("p, canvas")].every((child) => {
             const rect = child.getBoundingClientRect();
             return (
               rect.left >= bounds.left &&
@@ -1359,14 +1471,14 @@ test("真实阶段反馈在手机和宽幅图片中完整显示", async ({ page 
       expect(fits).toBe(true);
     }
     await expect(page.getByRole("progressbar")).toHaveCount(0);
-    await page.screenshot({ path: testInfo.outputPath(`generation-stages-${width}.png`), fullPage: true });
+    await page.screenshot({ path: testInfo.outputPath(`generation-core-${width}.png`), fullPage: true });
   }
 });
 
-test("生成卡片和阶段光带同步流光，等待阶段静止且支持减少动态效果", async ({ page }, testInfo) => {
+test("生成卡片的流体光核只在处理中播放，支持减少动态效果", async ({ page }, testInfo) => {
   await setupApiMocks(page);
   const task = {
-    ...createTask("task-stage-motion", "生成卡片流光反馈", "RUNNING"),
+    ...createTask("task-stage-motion", "生成卡片光核反馈", "RUNNING"),
     quantity: 4,
     startedAt: new Date().toISOString(),
     progress: {
@@ -1380,42 +1492,34 @@ test("生成卡片和阶段光带同步流光，等待阶段静止且支持减�
     }
   };
   await page.route("**/api/generation/tasks/task-stage-motion", (route) => fulfillData(route, { task, images: [] }));
-  await page.clock.install();
+  await page.clock.install({ time: new Date("2026-09-25T12:00:00Z") });
+  await page.clock.pauseAt(new Date("2026-09-25T12:00:01Z"));
   await page.setViewportSize({ width: 1440, height: 1000 });
   await page.goto("/generate?taskId=task-stage-motion");
   const active = page.getByRole("status", { name: "第 2 张图片正在生成" });
-  const waiting = page.getByRole("status", { name: "第 3 张图片正在生成" });
-  const received = page.getByRole("status", { name: "第 1 张图片正在生成" });
-  const cardLight = active.locator(".generation-processing-scan");
-  const stageLight = active.getByRole("listitem", { name: "生成：进行中" }).locator(".generation-stage-sheen");
-  await expect(cardLight).toHaveCSS("animation-name", "generation-light-sweep");
-  await expect(stageLight).toHaveCSS("animation-name", "generation-light-sweep");
-  await expect(cardLight).toHaveCSS("animation-duration", "3.2s");
-  await expect(stageLight).toHaveCSS("animation-duration", "3.2s");
-  await expect(waiting.locator(".generation-processing-scan")).toHaveCSS("animation-name", "none");
-  await expect(received.locator(".generation-stage-sheen").first()).toHaveCSS("animation-name", "none");
-  await active.evaluate((element) => {
-    for (const animation of element.getAnimations({ subtree: true })) {
-      animation.pause();
-      animation.currentTime = 700;
-    }
-  });
-  const before = await stageLight.evaluate((element) => getComputedStyle(element).transform);
+  const cores = page.getByRole("status", { name: /第 \d+ 张图片正在生成/ }).locator("canvas");
+  const frames = () => cores.evaluateAll((nodes: HTMLCanvasElement[]) => nodes.map((canvas) => canvas.toDataURL()));
+  await expect(cores).toHaveCount(4);
+  await active.scrollIntoViewIfNeeded();
+  await expect(active).toHaveText("第 2 张等待模型返回");
+  await expect(cores.nth(1)).toBeVisible();
+  const before = await frames();
   const bounds = await active.boundingBox();
   await page.screenshot({ path: testInfo.outputPath("generation-motion-start.png"), fullPage: true });
-  await active.evaluate((element) => {
-    for (const animation of element.getAnimations({ subtree: true })) animation.currentTime = 1700;
-  });
-  const after = await stageLight.evaluate((element) => getComputedStyle(element).transform);
-  expect(after).not.toBe(before);
+  await page.clock.runFor(500);
+  const after = await frames();
+  expect(after[0]).not.toBe(before[0]);
+  expect(after[1]).not.toBe(before[1]);
+  expect(after.slice(2)).toEqual(before.slice(2));
   expect(await active.boundingBox()).toEqual(bounds);
-  await expect(active.getByRole("listitem", { name: "生成：进行中" })).toBeVisible();
   await expect(page.getByRole("progressbar")).toHaveCount(0);
   await page.screenshot({ path: testInfo.outputPath("generation-motion-later.png"), fullPage: true });
   await page.emulateMedia({ reducedMotion: "reduce" });
-  await expect(cardLight).toHaveCSS("animation-name", "none");
-  await expect(stageLight).toHaveCSS("animation-name", "none");
-  await expect(active.getByRole("listitem", { name: "生成：进行中" })).toHaveAttribute("aria-current", "step");
+  await page.clock.runFor(100);
+  const reduced = await frames();
+  await page.clock.runFor(500);
+  expect(await frames()).toEqual(reduced);
+  await expect(active.getByText("等待模型返回", { exact: true })).toBeVisible();
   await page.screenshot({ path: testInfo.outputPath("generation-motion-reduced.png"), fullPage: true });
 });
 
@@ -2009,14 +2113,427 @@ test("账户工作区可切换资料、积分、安全和设备模块", async ({
 
   await page.getByRole("button", { name: "账户安全" }).click();
   await expect(page.getByRole("heading", { name: "账户安全", exact: true })).toBeVisible();
-  await expect(page.getByRole("button", { name: "更新密码" })).toBeVisible();
+  await expect(page.locator("input[type=password]")).toHaveCount(0);
+  await page.getByRole("button", { name: "修改密码" }).click();
+  await expect(page.getByRole("button", { name: "更新密码" })).toBeDisabled();
+  await page.getByLabel("修改密码时的当前密码").click();
+  await page.getByLabel("修改密码时的当前密码").fill("test-current");
   await page.getByRole("button", { name: "注销账户" }).click();
-  await expect(page.getByLabel("确认注销的当前密码")).toBeVisible();
+  await expect(page.getByLabel("确认注销的当前密码")).toHaveValue("");
+  await expect(page.getByLabel("修改密码时的当前密码")).toHaveCount(0);
   await page.getByRole("button", { name: "取消" }).click();
 
   await page.getByRole("button", { name: "登录设备" }).click();
   await expect(page.getByRole("heading", { name: "登录设备", exact: true })).toBeVisible();
   await expect(page.getByText("暂无登录设备记录。")).toBeVisible();
+});
+
+test("普通账户更换邮箱时分步输入，自动回填、取消与离开栏目均不保留敏感内容", async ({ page }) => {
+  await setupApiMocks(page, { initialSessionUser: creatorUser });
+  const replacement = "replacement@imagora.test";
+  let submitted = 0;
+  let profile = creatorUser;
+  await page.route("**/api/users/me", (route) => fulfillData(route, { user: profile }));
+  await page.route("**/api/auth/change-email", (route) => {
+    submitted++;
+    expect(route.request().postDataJSON()).toEqual({ currentPassword: "test-current", newEmail: replacement });
+    profile = { ...creatorUser, email: replacement, emailVerifiedAt: null };
+    return fulfillData(route, { user: profile });
+  });
+  await page.goto("/account");
+  const security = page.getByRole("button", { name: "账户安全" });
+  const edit = page.getByRole("button", { name: "修改邮箱" });
+  const email = page.getByLabel("新邮箱地址");
+  const password = page.getByLabel("更换邮箱时的当前密码");
+  const next = page.getByRole("button", { name: "下一步" });
+  const save = page.getByRole("button", { name: "更新邮箱" });
+  await security.click();
+  await expect(page.locator("header")).toContainText(creatorUser.email);
+  await expect(page.locator("body")).not.toContainText(adminUser.email);
+  await expect(page.locator("input")).toHaveCount(0);
+  await edit.click();
+  await expect(email).toHaveValue("");
+  await expect(page.locator("input[type=password]")).toHaveCount(0);
+  // 模拟未聚焦时的表单回填，只使用虚构测试数据。
+  await email.evaluate((field, value) => {
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+    setter.call(field, value);
+    field.dispatchEvent(new Event("input", { bubbles: true }));
+  }, adminUser.email);
+  await expect(email).toHaveValue("");
+  await expect(next).toBeDisabled();
+  await email.click();
+  await email.fill(replacement);
+  await next.click();
+  await expect(email).toHaveCount(0);
+  await expect(password).toHaveValue("");
+  await expect(page.getByRole("button", { name: "显示密码" })).toHaveCount(0);
+  await password.click();
+  await password.fill("not-submitted");
+  await page.getByRole("button", { name: "取消", exact: true }).click();
+  await edit.click();
+  await expect(email).toHaveValue("");
+  await email.click();
+  await email.fill(replacement);
+  await page.getByRole("button", { name: "个人资料" }).click();
+  await security.click();
+  await expect(email).toHaveCount(0);
+  await edit.click();
+  await expect(email).toHaveValue("");
+  await email.click();
+  await email.fill(replacement);
+  await next.click();
+  await expect(password).toHaveValue("");
+  await expect(save).toBeDisabled();
+  expect(submitted).toBe(0);
+  await password.click();
+  await password.fill("test-current");
+  await save.click();
+  await expect(page.locator("header")).toContainText(replacement);
+  await expect(page.locator("input")).toHaveCount(0);
+  expect(submitted).toBe(1);
+});
+
+test("账户页同步到另一账号时丢弃前一账号的编辑内容和页头邮箱", async ({ page }) => {
+  await setupApiMocks(page);
+  let profile = adminUser;
+  await page.route("**/api/users/me", (route) => fulfillData(route, { user: profile }));
+  await page.goto("/account");
+  await expect(page.locator("header")).toContainText(adminUser.email);
+  const security = page.getByRole("button", { name: "账户安全" });
+  const edit = page.getByRole("button", { name: "修改邮箱" });
+  const email = page.getByLabel("新邮箱地址");
+  await security.click();
+  await edit.click();
+  await email.click();
+  await email.fill("private-draft@example.test");
+  await page.getByRole("button", { name: "下一步" }).click();
+  const password = page.getByLabel("更换邮箱时的当前密码");
+  await password.click();
+  await password.fill("previous-draft");
+  profile = creatorUser;
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await expect(page.locator("header")).toContainText(creatorUser.email);
+  await expect(page.locator("body")).not.toContainText(adminUser.email);
+  await expect(page.locator("body")).not.toContainText("private-draft@example.test");
+  await expect(password).toHaveCount(0);
+  await security.click();
+  await edit.click();
+  await expect(email).toHaveValue("");
+});
+
+test("账户页恢复期间不显示旧资料，迟到的邮箱修改响应不会覆盖新账号", async ({ page }) => {
+  await setupApiMocks(page);
+  const profileGate = deferred();
+  const updateGate = deferred();
+  const pendingEmail = "old-draft@imagora.test";
+  let switched = false;
+  await page.route("**/api/users/me", async (route) => {
+    if (!switched) return fulfillData(route, { user: adminUser });
+    await profileGate.promise;
+    return fulfillData(route, { user: creatorUser });
+  });
+  await page.route("**/api/auth/change-email", async (route) => {
+    await updateGate.promise;
+    return fulfillData(route, { user: { ...adminUser, email: pendingEmail } });
+  });
+  await page.goto("/account");
+  const header = page.locator("header");
+  await expect(header).toContainText(adminUser.email);
+  await page.getByRole("button", { name: "账户安全" }).click();
+  await page.getByRole("button", { name: "修改邮箱" }).click();
+  const email = page.getByLabel("新邮箱地址");
+  await email.click();
+  await email.fill(pendingEmail);
+  await page.getByRole("button", { name: "下一步" }).click();
+  const password = page.getByLabel("更换邮箱时的当前密码");
+  await password.click();
+  await password.fill("synthetic-input");
+  const updateStarted = page.waitForRequest("**/api/auth/change-email");
+  await page.getByRole("button", { name: "更新邮箱" }).click();
+  await updateStarted;
+  try {
+    await setPageHidden(page, true);
+    switched = true;
+    const profileStarted = page.waitForRequest("**/api/users/me");
+    await setPageHidden(page, false);
+    await profileStarted;
+    await expect(page.locator("body")).not.toContainText(adminUser.email);
+    await expect(password).toHaveCount(0);
+    const updateFinished = page.waitForResponse("**/api/auth/change-email");
+    updateGate.resolve();
+    await (await updateFinished).finished();
+    await expect(page.getByRole("status").filter({ hasText: "账户信息加载中" })).toBeVisible();
+    await expect(page.locator("body")).not.toContainText(pendingEmail);
+  } finally {
+    updateGate.resolve();
+    profileGate.resolve();
+  }
+  await expect(header).toContainText(creatorUser.email);
+  await expect(page.locator(".collection-frame-content")).toContainText(creatorUser.email);
+  await expect(page.locator("body")).not.toContainText(pendingEmail);
+});
+
+test("恢复账户资料失败后进入订单页不沿用上一账号的邮箱", async ({ page }) => {
+  await setupApiMocks(page, { initialSessionUser: creatorUser });
+  let switched = false;
+  await page.route("**/api/users/me", (route) =>
+    switched ? fulfillError(route, "Profile unavailable", 503) : fulfillData(route, { user: adminUser })
+  );
+  await page.goto("/account");
+  await expect(page.locator("header")).toContainText(adminUser.email);
+  switched = true;
+  await page.evaluate(() => {
+    window.dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true }));
+    window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true }));
+  });
+  await expect(page.getByRole("button", { name: "重新加载账户" })).toBeVisible();
+  await expect(page.locator("body")).not.toContainText(adminUser.email);
+  await page.getByRole("link", { name: "订单记录", exact: true }).click();
+  await expect(page).toHaveURL("/orders");
+  await expect(page.locator("header")).toContainText(creatorUser.email);
+  await expect(page.locator("header")).not.toContainText(adminUser.email);
+});
+
+test("用户表格按全量条件查询、排序、分页并在请求失败后重试", async ({ page }) => {
+  await setupApiMocks(page);
+  const users = Array.from({ length: 35 }, (_, i) => ({
+    ...creatorUser,
+    id: `member-${i + 1}`,
+    email: `member-${i + 1}@imagora.test`,
+    nickname: `创作者 ${i + 1}`,
+    balance: i + 1,
+    status: i === 34 ? "SUSPENDED" : "ACTIVE",
+    emailVerifiedAt: i === 34 ? null : now
+  }));
+  let failOnce = true;
+  await page.route("**/api/admin/users?*", async (route) => {
+    if (failOnce) {
+      failOnce = false;
+      return fulfillError(route, "Loading failed", 500);
+    }
+    const query = new URL(route.request().url()).searchParams;
+    const offset = Number(query.get("offset"));
+    const limit = Number(query.get("limit"));
+    const rows = users.filter(
+      (user) =>
+        (!query.has("role") || user.role === query.get("role")) &&
+        (!query.has("status") || user.status === query.get("status")) &&
+        (!query.has("emailVerified") || String(Boolean(user.emailVerifiedAt)) === query.get("emailVerified")) &&
+        user.id.includes(query.get("search") ?? "")
+    );
+    if (query.get("sortBy") === "balance" && query.get("direction") === "desc") rows.reverse();
+    await fulfillData(route, { users: rows.slice(offset, offset + limit), total: rows.length });
+  });
+  await page.goto("/admin?section=users");
+  await page.getByRole("button", { name: "重试", exact: true }).click();
+  const table = page.getByRole("table", { name: "用户列表" });
+  const pager = page.getByRole("navigation", { name: "用户分页" });
+  await expect(pager).toContainText("1–10 / 共 35 人");
+  await expect(pager.getByRole("button", { name: "上一页" })).toBeDisabled();
+  await pager.getByRole("button", { name: "下一页" }).click();
+  await expect(table).toContainText(users[10].email);
+  await pager.getByLabel("跳转页码").fill("4");
+  await pager.getByRole("button", { name: "跳转" }).click();
+  await expect(pager).toContainText("31–35 / 共 35 人");
+  await expect(pager.getByRole("button", { name: "下一页" })).toBeDisabled();
+  await page.getByLabel("每页条数").selectOption("20");
+  await expect(pager).toContainText("1–20 / 共 35 人");
+  await table.getByRole("button", { name: "积分余额" }).click();
+  await expect(table.getByRole("rowheader").first()).toContainText(users[34].email);
+  await pager.getByRole("button", { name: "第 2 页" }).click();
+  await expect(pager).toContainText("21–35 / 共 35 人");
+  await page.getByLabel("角色筛选").selectOption("USER");
+  await page.getByLabel("状态筛选").selectOption("SUSPENDED");
+  await page.getByLabel("邮箱验证筛选").selectOption("false");
+  await page.getByLabel("用户搜索").fill("member-35");
+  await expect(pager).toContainText("1–1 / 共 1 人");
+  await expect(table).toContainText(users[34].email);
+  await page.getByLabel("角色筛选").selectOption("ADMIN");
+  await expect(page.getByText("暂无符合条件的用户")).toBeVisible();
+  await page.getByRole("button", { name: "清空筛选" }).click();
+  await expect(pager).toContainText("1–20 / 共 35 人");
+  await expect(page.getByLabel("用户搜索")).toHaveValue("");
+  await expect(table.getByRole("rowheader").first()).toContainText(users[0].email);
+});
+
+test("用户表格确认操作后刷新余额，末页变空后回退并保留筛选", async ({ page }) => {
+  await setupApiMocks(page);
+  let balance = 980;
+  let total = 11;
+  await page.route("**/api/admin/users?*", async (route) => {
+    const query = new URL(route.request().url()).searchParams;
+    const offset = Number(query.get("offset"));
+    const rows = [
+      { ...adminUser, balance: 0 },
+      ...Array.from({ length: 9 }, (_, i) => ({
+        ...creatorUser,
+        email: `sample${i}@imagora.test`,
+        id: `sample${i}`,
+        balance: 0
+      })),
+      { ...creatorUser, balance }
+    ];
+    await fulfillData(route, { users: rows.slice(offset, Math.min(offset + 10, total)), total });
+  });
+  await page.route("**/api/admin/users/user-creator/credits/adjust", async (route) => {
+    balance += route.request().postDataJSON().amount;
+    await fulfillData(route, { account: { balance } });
+  });
+  await page.route("**/api/admin/users/user-creator/status", async (route) => {
+    if (route.request().postDataJSON().status === "SUSPENDED") total = 10;
+    await fulfillData(route, { user: { ...creatorUser, status: "SUSPENDED" } });
+  });
+  await page.goto("/admin?section=users");
+  const table = page.getByRole("table", { name: "用户列表" });
+  const pager = page.getByRole("navigation", { name: "用户分页" });
+  await page.getByLabel("状态筛选").selectOption("ACTIVE");
+  await table.getByRole("row").filter({ hasText: adminUser.email }).getByRole("button", { name: "管理" }).click();
+  await expect(table.getByText("取消管理员")).toHaveCount(0);
+  await pager.getByRole("button", { name: "下一页" }).click();
+  const row = table.getByRole("row").filter({ hasText: creatorUser.email }).first();
+  await row.getByRole("button", { name: "管理" }).click();
+  await table.getByRole("button", { name: "设为管理员" }).click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog.getByRole("button", { name: "确认设为管理员" })).toBeDisabled();
+  await dialog.getByRole("button", { name: "取消" }).click();
+  await table.getByLabel("调整数量").fill("12");
+  await table.getByRole("button", { name: "调整积分" }).click();
+  await dialog.getByRole("button", { name: "确认调整" }).click();
+  await expect(row).toContainText("992");
+  await row.getByRole("button", { name: "管理" }).click();
+  await table.getByRole("button", { name: "停用", exact: true }).click();
+  await dialog.getByLabel("处理原因").fill("测试账号暂停使用");
+  await dialog.getByRole("button", { name: "确认停用" }).click();
+  await expect(pager).toContainText("1–10 / 共 10 人");
+  await expect(page.getByLabel("状态筛选")).toHaveValue("ACTIVE");
+  await expect(table).not.toContainText(creatorUser.email);
+});
+
+test("用户表格在窄屏上可以筛选和操作长邮箱账号", async ({ page }) => {
+  await setupApiMocks(page);
+  const user = {
+    ...creatorUser,
+    nickname: "长昵称".repeat(12),
+    email: `${"account".repeat(7)}@imagora.test`,
+    balance: 125
+  };
+  await page.route("**/api/admin/users?*", (route) => fulfillData(route, { users: [user], total: 1 }));
+  await page.goto("/admin?section=users");
+  const table = page.getByRole("table", { name: "用户列表" });
+  const toggle = table.getByRole("button", { name: /^(管理|收起)$/ });
+  const measureWidths = () =>
+    table.evaluate((node) => ({ table: node.clientWidth, userColumn: node.querySelector("th")!.clientWidth }));
+  for (const width of [1440, 1024, 768, 375]) {
+    await page.setViewportSize({ width, height: 850 });
+    if ((await toggle.getAttribute("aria-expanded")) === "true") await toggle.click();
+    const widthsBeforeExpand = await measureWidths();
+    await toggle.click();
+    await expect(table.getByRole("button", { name: "调整积分" })).toBeVisible();
+    await expect.poll(measureWidths).toEqual(widthsBeforeExpand);
+    await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+    await expect
+      .poll(() => table.evaluate((node) => node.parentElement!.scrollWidth <= node.parentElement!.clientWidth))
+      .toBe(true);
+  }
+  await page.getByLabel("用户排序").selectOption("balance:asc");
+  await expect(table.getByRole("button", { name: "管理", exact: true })).toBeVisible();
+  await table.getByRole("button", { name: "详情" }).click();
+  await expect(page.getByRole("dialog", { name: "用户详情" })).toBeVisible();
+});
+
+test("管理概览按分类查看指标，直达已付订单和失败任务", async ({ page }) => {
+  const state = await setupApiMocks(page);
+  state.tasks.push(createTask("task-failed", "生成失败的测试任务", "FAILED"));
+  await page.route("**/api/admin/orders?*", (route) => {
+    const status = new URL(route.request().url()).searchParams.get("status");
+    return fulfillData(route, { orders: state.orders.filter((order) => !status || order.status === status) });
+  });
+  await page.goto("/admin");
+  const table = page.getByRole("table", { name: "分类指标" });
+  const alerts = page.getByRole("table", { name: "运营告警" });
+  await expect(table.getByRole("rowheader")).toHaveCount(8);
+  await page.getByRole("button", { name: "业务数据" }).click();
+  await expect(table.getByRole("rowheader")).toHaveCount(4);
+  await expect(alerts).toBeHidden();
+  await table.getByRole("button", { name: "已付订单" }).click();
+  await expect(page.getByLabel("订单状态")).toHaveValue("PAID");
+  await expect(page.getByText("IG-E2E-PAID", { exact: true })).toBeVisible();
+  await expect(page.getByText("IG-E2E-PENDING", { exact: true })).toBeHidden();
+  await page.goBack();
+  await expect(page.getByRole("button", { name: "业务数据" })).toHaveAttribute("aria-pressed", "true");
+  await page.getByRole("button", { name: "运行指标" }).click();
+  await expect(table.getByRole("rowheader")).toHaveCount(4);
+  await expect(alerts).toContainText("2% / 1%");
+  const failedTasks = page.waitForRequest(/\/api\/admin\/generation\/tasks\?.*status=FAILED/);
+  await table.getByRole("button", { name: "失败任务" }).click();
+  await failedTasks;
+  await expect(page.getByLabel("任务状态")).toHaveValue("FAILED");
+  await expect(page.getByText("生成失败的测试任务")).toBeVisible();
+  await expect(page.getByText(state.tasks[0].prompt, { exact: true })).toBeHidden();
+});
+
+test("管理概览在窄屏筛选待办，打开异常详情并定位待复核事件", async ({ page }) => {
+  const state = await setupApiMocks(page);
+  await page.route("**/api/admin/generation/tasks/task-history", (route) =>
+    fulfillData(route, { task: state.tasks[0], user: creatorUser, images: state.images })
+  );
+  await page.setViewportSize({ width: 320, height: 680 });
+  await page.goto("/admin");
+  await page.getByRole("button", { name: "只看待处理" }).click();
+  await expect(page.getByRole("table", { name: "分类指标" }).getByRole("rowheader")).toHaveText(["安全审核"]);
+  await expect(page.getByRole("table", { name: "运营告警" })).toBeVisible();
+  const incidents = page.getByRole("table", { name: "最近异常" });
+  await incidents.getByText(/PROVIDER_TIMEOUT/).click();
+  await expect(incidents).toContainText("req-e2e");
+  await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+  await incidents.getByRole("button", { name: "任务详情" }).click();
+  await expect(page.getByRole("dialog", { name: "任务详情" })).toContainText(state.tasks[0].prompt);
+  await page.keyboard.press("Escape");
+  const reviews = page.waitForRequest(/\/api\/admin\/safety-events\?.*status=REVIEW_REQUIRED/);
+  await page.getByRole("button", { name: "去复核" }).click();
+  await reviews;
+  await expect(page.getByRole("checkbox", { name: "只看待复核" })).toBeChecked();
+  const heading = page.getByRole("heading", { name: "安全事件" });
+  await expect(heading).toBeFocused();
+  await expect(heading).toBeInViewport({ ratio: 1 });
+  await expect(heading).toBeVisible();
+  await heading.click({ trial: true });
+  await expect(page.getByRole("button", { name: "复核通过" })).toBeVisible();
+});
+
+test("管理概览部分加载失败时保留业务数据，恢复后排除已解决异常", async ({ page }) => {
+  const state = await setupApiMocks(page);
+  state.safetyEvents = [];
+  await page.route("**/api/admin/metrics", (route) => fulfillError(route, "指标暂时不可用", 503), { times: 1 });
+  await page.goto("/admin");
+  await expect(page.getByRole("table", { name: "分类指标" })).toContainText("用户与积分");
+  await page.getByRole("button", { name: "只看待处理" }).click();
+  await expect(page.getByText("运行指标暂不可用")).toBeVisible();
+  await expect(page.getByText("暂无待处理事项")).toBeHidden();
+  await page.route("**/api/admin/metrics", (route) =>
+    fulfillData(route, {
+      http: {},
+      domain: {},
+      maintenance: {},
+      alerts: [],
+      alertNotifications: [],
+      recentIncidents: [
+        {
+          id: "resolved",
+          status: "RESOLVED",
+          message: "已恢复的服务异常",
+          area: "generation",
+          severity: "warning",
+          createdAt: now
+        }
+      ]
+    })
+  );
+  await page.getByRole("button", { name: "刷新指标" }).click();
+  await expect(page.getByText("暂无待处理事项")).toBeVisible();
+  await page.getByRole("button", { name: "全部", exact: true }).click();
+  await expect(page.getByRole("table", { name: "最近异常" })).toContainText("已恢复的服务异常");
 });
 
 test("管理后台关键操作覆盖详情、对账和安全规则", async ({ page }) => {
@@ -2044,8 +2561,8 @@ test("管理后台关键操作覆盖详情、对账和安全规则", async ({ pa
   await expect(page.getByText(/对账完成：关闭过期订单/)).toBeVisible();
 
   await page.getByRole("button", { name: "用户", exact: true }).click();
-  const userCard = page.locator("article").filter({ hasText: "creator@imagora.test" }).first();
-  await userCard.getByRole("button", { name: "详情" }).click();
+  const userRow = page.getByRole("table", { name: "用户列表" }).getByRole("row").filter({ hasText: creatorUser.email });
+  await userRow.getByRole("button", { name: "详情" }).click();
   await expect(page.getByRole("dialog", { name: "用户详情" })).toBeVisible();
   await expect(page.getByRole("dialog", { name: "用户详情" }).getByText("creator@imagora.test")).toBeVisible();
   await page.keyboard.press("Escape");
@@ -2450,7 +2967,6 @@ async function setupApiMocks(page: Pick<Page, "route">, options: MockOptions = {
       return;
     }
     if (method === "POST" && path === "/api/auth/register") {
-      sessionUser = creatorUser;
       await fulfillData(route, { user: creatorUser, emailDelivered: true });
       return;
     }
@@ -2861,7 +3377,13 @@ async function handleAdminRoute(route: Route, state: MockState, path: string, me
     return true;
   }
   if (method === "GET" && path === "/api/admin/users") {
-    await fulfillData(route, { users: [adminUser, creatorUser] });
+    await fulfillData(route, {
+      users: [
+        { ...adminUser, balance: 0 },
+        { ...creatorUser, balance: 980 }
+      ],
+      total: 2
+    });
     return true;
   }
   if (method === "GET" && path === "/api/admin/users/user-creator") {

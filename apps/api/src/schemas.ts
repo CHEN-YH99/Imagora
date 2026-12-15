@@ -44,6 +44,7 @@ export const registerSchema = z
   .object({
     email: emailSchema,
     password: newPasswordSchema,
+    inviteCode: z.string().trim().min(1).max(64),
     turnstileToken: z.string().min(1).max(2048).optional()
   })
   .strict()
@@ -253,7 +254,10 @@ export const taskBatchQuerySchema = z
   })
   .strict();
 
-export const adminUserQuerySchema = paginationSchema.extend({
+export const adminUserQuerySchema = offsetPaginationSchema.extend({
+  emailVerified: z.enum(["true", "false"]).optional(),
+  sortBy: z.enum(["createdAt", "lastLoginAt", "balance"]).default("createdAt"),
+  direction: z.enum(["asc", "desc"]).default("desc"),
   status: userStatusSchema.optional(),
   role: userRoleSchema.optional(),
   search: z.string().trim().max(120).optional()
@@ -330,6 +334,7 @@ const planSchema = z.object({
 });
 const planPatchSchema = planSchema.partial();
 export const adminStatusSchema = statusSchema.merge(adminReasonSchema);
+export const adminRoleSchema = z.object({ role: userRoleSchema }).merge(adminReasonSchema).strict();
 export const adminVisibilitySchema = visibilitySchema.merge(adminReasonSchema);
 export const adminPlanSchema = planSchema.merge(adminReasonSchema);
 export const adminPlanPatchSchema = planPatchSchema.merge(adminReasonSchema);

@@ -13,6 +13,7 @@ export interface ApiRouteContext {
   // Routes are split out while main.ts remains the owner of the shared helper bag.
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   [key: string]: any;
+  adminUserQuerySchema: typeof import("../schemas.js").adminUserQuerySchema;
   store: ReturnType<typeof createStore>;
   mailer: ReturnType<typeof createMailer>;
   paymentProvider: ReturnType<typeof createPaymentProvider>;

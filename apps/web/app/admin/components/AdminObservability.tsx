@@ -1,225 +1,415 @@
-import { AlertTriangle } from "lucide-react";
-import { EmptyState, Panel, StatusPill } from "../../../components/AppFrame";
+import { useState } from "react";
+import {
+  Activity,
+  ArrowRight,
+  Bell,
+  ChevronRight,
+  CircleAlert,
+  Coins,
+  Gauge,
+  Image,
+  ReceiptText,
+  ShieldCheck,
+  Users,
+  Wrench,
+  type LucideIcon
+} from "lucide-react";
+import { StatusPill } from "../../../components/AppFrame";
 import {
   formatMetricLabel,
   formatMoney,
   formatOperationalAlertMessage,
   formatOperationalRunbook,
-  formatStatusLabel,
   type AdminMetrics,
   type AdminOperationalMetrics
 } from "../../../lib/api";
 import { formatMilliseconds } from "../admin-utils";
-import { Metric } from "./AdminPrimitives";
-import { workspaceButton } from "../../../components/WorkspacePage";
 import type { AdminSection } from "./AdminNavigation";
 
 type AdminObservabilityProps = {
   metrics: AdminMetrics | null;
   operationalMetrics: AdminOperationalMetrics | null;
   onRefresh(): void;
-  onNavigate(section: AdminSection): void;
+  onNavigate(section: AdminSection, status?: "FAILED" | "PAID" | "REVIEW_REQUIRED"): void;
+  onOpenTask(id: string): void;
+  onOpenOrder(id: string): void;
 };
 
-function percentage(value: number | null | undefined): string {
-  return value === null || value === undefined ? "-" : `${Math.round(value * 100)}%`;
+const views = ["全部", "业务数据", "运行指标", "只看待处理"] as const;
+type Metric = [label: string, value: number | string | undefined];
+type MetricRow = {
+  name: string;
+  icon: LucideIcon;
+  primary: Metric;
+  related: Metric[];
+  action?: [label: string, run: () => void];
+  pending?: boolean;
+};
+
+function percentage(value: number | null | undefined) {
+  return value == null ? "—" : value.toLocaleString("zh-CN", { style: "percent", maximumFractionDigits: 2 });
 }
 
-export function AdminObservability({ metrics, operationalMetrics, onRefresh, onNavigate }: AdminObservabilityProps) {
+function money(cents?: number) {
+  return cents == null ? "—" : formatMoney(cents, "CNY");
+}
+
+function MetricValue({ metric: [label, value] }: { metric: Metric }) {
   return (
-    <>
-      <h2 className="sr-only">运营概览</h2>
-      <div className="admin-metrics">
-        {[
-          ["用户数", metrics?.users ?? "—"],
-          ["已支付订单", metrics?.paidOrders ?? "—"],
-          ["收入", metrics ? formatMoney(metrics.paidRevenueCents, "CNY") : "—"],
-          ["生成成功率", percentage(operationalMetrics?.domain.generationSuccessRate)],
-          ["生成失败率", percentage(operationalMetrics?.domain.generationFailureRate)]
-        ].map(([label, value]) => (
-          <div className="admin-metric" key={label}>
-            <p>{label}</p>
-            <strong>{value}</strong>
-          </div>
-        ))}
+    <span className="overview-value">
+      <span>{label}</span>
+      <strong>{value?.toLocaleString("zh-CN") ?? "—"}</strong>
+    </span>
+  );
+}
+
+export function AdminObservability({
+  metrics,
+  operationalMetrics,
+  onRefresh,
+  onNavigate,
+  onOpenTask,
+  onOpenOrder
+}: AdminObservabilityProps) {
+  const [view, setView] = useState<(typeof views)[number]>("全部");
+  const pendingOnly = view === "只看待处理";
+  const domain = operationalMetrics?.domain;
+  const maintenance = operationalMetrics?.maintenance;
+  const alerts = operationalMetrics?.alerts ?? [];
+  const incidents =
+    operationalMetrics?.recentIncidents.filter((incident) => !pendingOnly || incident.status !== "RESOLVED") ?? [];
+  const notifications = operationalMetrics?.alertNotifications ?? [];
+  const hasReviews = (metrics?.reviewRequiredSafetyEvents ?? 0) > 0;
+  const business: MetricRow[] = [
+    {
+      name: "安全审核",
+      icon: ShieldCheck,
+      pending: hasReviews,
+      primary: ["待复核事件", metrics?.reviewRequiredSafetyEvents],
+      related: [["安全拦截", metrics?.blockedSafetyEvents]],
+      action: hasReviews
+        ? ["去复核", () => onNavigate("moderation", "REVIEW_REQUIRED")]
+        : ["查看事件", () => onNavigate("moderation")]
+    },
+    {
+      name: "用户与积分",
+      icon: Users,
+      primary: ["用户数", metrics?.users],
+      related: [
+        ["在途积分", domain?.creditsOutstanding],
+        ["7 天内到期", domain?.creditsExpiringSoon],
+        ["累计过期", domain?.creditsExpiredTotal]
+      ],
+      action: ["管理用户", () => onNavigate("users")]
+    },
+    {
+      name: "生成与图片",
+      icon: Image,
+      primary: ["任务数", metrics?.tasks],
+      related: [
+        ["图片数", metrics?.images],
+        ["参考图", domain?.referenceImagesTotal]
+      ],
+      action: ["查看任务", () => onNavigate("generation")]
+    },
+    {
+      name: "订单与收入",
+      icon: ReceiptText,
+      primary: ["已支付订单", metrics?.paidOrders],
+      related: [
+        ["收入", money(metrics?.paidRevenueCents ?? domain?.paidRevenueCents)],
+        ["AI 成本", money(metrics?.aiCostCents ?? domain?.aiCostCents)],
+        ["毛利", money(metrics?.grossProfitCents ?? domain?.grossProfitCents)]
+      ],
+      action: ["已付订单", () => onNavigate("orders", "PAID")]
+    }
+  ];
+  const operations: MetricRow[] = [
+    {
+      name: "生成质量",
+      icon: Gauge,
+      primary: ["生成成功率", percentage(domain?.generationSuccessRate)],
+      related: [
+        ["生成失败率", percentage(domain?.generationFailureRate)],
+        ["平均耗时", formatMilliseconds(domain?.averageGenerationDurationMs)],
+        ["平均排队", formatMilliseconds(domain?.averageQueueWaitMs)]
+      ],
+      action: ["失败任务", () => onNavigate("generation", "FAILED")]
+    },
+    {
+      name: "支付与退回",
+      icon: Coins,
+      primary: ["支付事件", domain?.paymentEventsTotal],
+      related: [
+        ["支付失败", domain?.paymentFailuresTotal],
+        ["积分退回异常", domain?.refundFailuresTotal]
+      ],
+      action: ["查询订单", () => onNavigate("orders")]
+    },
+    {
+      name: "订单维护",
+      icon: Wrench,
+      primary: ["关闭过期订单", maintenance?.closedExpiredOrders],
+      related: [
+        ["补发积分订单", maintenance?.reconciledPaidOrders],
+        ["补处理事件", maintenance?.reconciledPaymentEvents]
+      ],
+      action: ["前往对账", () => onNavigate("orders")]
+    },
+    {
+      name: "接口运行",
+      icon: Activity,
+      primary: ["请求总数", operationalMetrics?.http.requestsTotal],
+      related: [["接口失败", operationalMetrics?.http.failuresTotal]]
+    }
+  ];
+  const rows = pendingOnly
+    ? business.filter((row) => row.pending)
+    : view === "业务数据"
+      ? business
+      : view === "运行指标"
+        ? operations
+        : [...business, ...operations];
+  const showOperations = view !== "业务数据";
+  const missingMetrics = [
+    view !== "运行指标" && !metrics && "业务数据",
+    showOperations && !operationalMetrics && "运行指标"
+  ].filter(Boolean);
+  return (
+    <div className="admin-overview">
+      <div className="admin-section-heading">
+        <h2>运营概览</h2>
+        <div className="overview-switch" role="group" aria-label="概览分类">
+          {views.map((item) => (
+            <button
+              key={item}
+              type="button"
+              className="focus-ring"
+              aria-pressed={view === item}
+              onClick={() => setView(item)}
+            >
+              {item}
+            </button>
+          ))}
+        </div>
       </div>
-      <div className="admin-quick-actions" aria-label="常用操作">
-        <button className={workspaceButton} onClick={() => onNavigate("moderation")} type="button">
-          待复核事件 · {metrics?.reviewRequiredSafetyEvents ?? "—"}
-        </button>
-        <button className={workspaceButton} onClick={() => onNavigate("orders")} type="button">
-          查询订单
-        </button>
-        <button className={workspaceButton} onClick={() => onNavigate("generation")} type="button">
-          查看生成任务
-        </button>
-      </div>
-      {!operationalMetrics ? (
-        <Panel className="mt-5">
-          <EmptyState
-            title="运行指标暂不可用"
-            description="暂时无法判断告警与服务状态，请重新加载。"
-            actionLabel="刷新指标"
-            onAction={onRefresh}
-          />
-        </Panel>
-      ) : (
-        <>
-          <Panel className="mt-5">
-            <h2 className="mb-4 flex items-center gap-2 text-xl font-semibold">
-              <AlertTriangle className="size-5 text-volt" aria-hidden="true" />
-              运营告警
-            </h2>
-            {operationalMetrics?.alerts.length ? (
-              <div className="grid gap-3 lg:grid-cols-2">
-                {operationalMetrics.alerts.map((alert) => (
-                  <article key={alert.id} className="rounded-2xl border border-white/10 bg-black/20 p-4">
-                    <div className="flex flex-wrap items-start justify-between gap-3">
-                      <div>
-                        <p className="font-medium">{formatOperationalAlertMessage(alert.message)}</p>
-                        <p className="mt-1 text-sm text-white/50">
-                          {formatMetricLabel(alert.metric)}：{alert.value} / {alert.threshold}
-                        </p>
-                      </div>
-                      <StatusPill>{alert.severity}</StatusPill>
+      {rows.length > 0 && (
+        <div className="overview-table-wrap">
+          <table aria-label="分类指标" className="overview-table overview-metrics">
+            <thead>
+              <tr>
+                <th scope="col">分类</th>
+                <th scope="col">核心指标</th>
+                <th scope="col">关联指标</th>
+                <th scope="col">操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map(({ name, icon: Icon, primary, related, action, pending }) => (
+                <tr key={name} data-pending={pending}>
+                  <th scope="row">
+                    <span className="overview-name">
+                      <Icon size={16} aria-hidden="true" />
+                      {name}
+                    </span>
+                  </th>
+                  <td>
+                    <MetricValue metric={primary} />
+                  </td>
+                  <td>
+                    <div className="overview-related">
+                      {related.map((metric) => (
+                        <MetricValue key={metric[0]} metric={metric} />
+                      ))}
                     </div>
-                    <p className="mt-3 text-sm text-white/60">{formatOperationalRunbook(alert.runbook)}</p>
-                  </article>
-                ))}
-              </div>
-            ) : (
-              <EmptyState
-                title="暂无运营告警"
-                description="当前服务指标没有触发阈值告警，继续关注失败率、积压和支付异常即可。"
-                actionLabel="刷新指标"
-                onAction={onRefresh}
-              />
-            )}
-          </Panel>
-
-          <div className="mt-5 grid gap-5 xl:grid-cols-2">
-            <Panel>
-              <h2 className="mb-4 flex items-center gap-2 text-xl font-semibold">
-                <AlertTriangle className="size-5 text-volt" aria-hidden="true" />
-                最近异常
-              </h2>
-              {operationalMetrics?.recentIncidents.length ? (
-                <div className="space-y-3">
-                  {operationalMetrics.recentIncidents.map((incident) => (
-                    <article key={incident.id} className="rounded-2xl border border-white/10 bg-black/20 p-4">
-                      <div className="flex flex-wrap items-start justify-between gap-3">
-                        <div>
-                          <p className="font-medium">{incident.message}</p>
-                          <p className="mt-1 text-sm text-white/50">
-                            {formatMetricLabel(incident.area)} · {incident.errorCode ?? "UNKNOWN"} ·{" "}
-                            {new Date(incident.createdAt).toLocaleString("zh-CN")}
-                          </p>
-                        </div>
-                        <StatusPill>{incident.severity}</StatusPill>
-                      </div>
-                      <div className="mt-3 grid gap-2 text-xs text-white/50 sm:grid-cols-2">
-                        <p>处理状态：{formatStatusLabel(incident.status)}</p>
-                        <p className="break-all">requestId：{incident.requestId ?? "-"}</p>
-                        <p className="break-all">taskId：{incident.taskId ?? "-"}</p>
-                        <p className="break-all">orderId：{incident.orderId ?? "-"}</p>
-                      </div>
-                    </article>
-                  ))}
+                  </td>
+                  <td>
+                    {action ? (
+                      <button className="focus-ring overview-link" type="button" onClick={action[1]}>
+                        {action[0]}
+                        <ArrowRight size={14} aria-hidden="true" />
+                      </button>
+                    ) : (
+                      "—"
+                    )}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+      {missingMetrics.length > 0 && (
+        <p className="overview-empty" role="status">
+          {missingMetrics.join("、")}暂不可用{" "}
+          <button type="button" className="focus-ring overview-link" onClick={onRefresh}>
+            刷新指标
+          </button>
+        </p>
+      )}
+      {pendingOnly && metrics && operationalMetrics && !rows.length && !alerts.length && !incidents.length && (
+        <p className="overview-empty" role="status">
+          暂无待处理事项
+        </p>
+      )}
+      {showOperations && operationalMetrics && (
+        <>
+          {(!pendingOnly || alerts.length > 0) && (
+            <section aria-label="运营告警">
+              <h3>
+                <Bell size={17} aria-hidden="true" />
+                运营告警 <span aria-hidden="true">{alerts.length}</span>
+              </h3>
+              {alerts.length ? (
+                <div className="overview-table-wrap">
+                  <table className="overview-table overview-alerts" aria-label="运营告警">
+                    <thead>
+                      <tr>
+                        <th scope="col">告警内容</th>
+                        <th scope="col">当前值 / 阈值</th>
+                        <th scope="col">处理建议</th>
+                        <th scope="col">级别</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {alerts.map((alert) => {
+                        const format = alert.metric.endsWith("Rate")
+                          ? percentage
+                          : (value: number) => value.toLocaleString("zh-CN");
+                        return (
+                          <tr key={alert.id}>
+                            <th scope="row">{formatOperationalAlertMessage(alert.message)}</th>
+                            <td>
+                              <span className="sr-only">{formatMetricLabel(alert.metric)}：</span>
+                              <strong>{format(alert.value)}</strong> / {format(alert.threshold)}
+                            </td>
+                            <td>{formatOperationalRunbook(alert.runbook)}</td>
+                            <td>
+                              <StatusPill>{alert.severity}</StatusPill>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
                 </div>
               ) : (
-                <EmptyState
-                  title="暂无最近异常"
-                  description="生成、支付和接口错误会在这里保留最近记录，便于按 requestId、taskId 或 orderId 追踪。"
-                  actionLabel="刷新异常"
-                  onAction={onRefresh}
-                />
+                <p className="overview-empty">暂无运营告警</p>
               )}
-            </Panel>
-
-            <Panel>
-              <h2 className="mb-4 flex items-center gap-2 text-xl font-semibold">
-                <AlertTriangle className="size-5 text-mint" aria-hidden="true" />
-                告警通知
-              </h2>
-              {operationalMetrics?.alertNotifications.length ? (
-                <div className="space-y-3">
-                  {operationalMetrics.alertNotifications.map((notification) => (
-                    <article key={notification.id} className="rounded-2xl border border-white/10 bg-black/20 p-4">
-                      <div className="flex flex-wrap items-start justify-between gap-3">
-                        <div>
-                          <p className="font-medium">{formatOperationalAlertMessage(notification.message)}</p>
-                          <p className="mt-1 text-sm text-white/50">
-                            本地通道 · {notification.alertId} · {new Date(notification.sentAt).toLocaleString("zh-CN")}
-                          </p>
-                        </div>
-                        <StatusPill>{notification.status}</StatusPill>
-                      </div>
-                      <p className="mt-3 break-all text-xs text-white/42">dedupeKey：{notification.dedupeKey}</p>
-                    </article>
-                  ))}
+            </section>
+          )}
+          {(!pendingOnly || incidents.length > 0) && (
+            <section aria-label="最近异常">
+              <h3>
+                <CircleAlert size={17} aria-hidden="true" />
+                最近异常 <span aria-hidden="true">{incidents.length}</span>
+              </h3>
+              {incidents.length ? (
+                <div className="overview-table-wrap">
+                  <table className="overview-table overview-incidents" aria-label="最近异常">
+                    <thead>
+                      <tr>
+                        <th scope="col">异常信息</th>
+                        <th scope="col">发生时间</th>
+                        <th scope="col">处理状态</th>
+                        <th scope="col">关联记录</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {incidents.map((incident) => (
+                        <tr key={incident.id}>
+                          <th scope="row">
+                            <div className="overview-name">
+                              <StatusPill>{incident.severity}</StatusPill>
+                              {incident.message}
+                            </div>
+                            <details>
+                              <summary>
+                                {formatMetricLabel(incident.area)} · {incident.errorCode ?? "未知错误"}
+                              </summary>
+                              <p>requestId：{incident.requestId ?? "—"}</p>
+                              <p>taskId：{incident.taskId ?? "—"}</p>
+                              <p>orderId：{incident.orderId ?? "—"}</p>
+                            </details>
+                          </th>
+                          <td>{new Date(incident.createdAt).toLocaleString("zh-CN")}</td>
+                          <td>
+                            <StatusPill>{incident.status}</StatusPill>
+                          </td>
+                          <td>
+                            {incident.taskId && (
+                              <button
+                                type="button"
+                                className="focus-ring overview-link"
+                                onClick={() => onOpenTask(incident.taskId!)}
+                              >
+                                任务详情
+                                <ChevronRight size={14} aria-hidden="true" />
+                              </button>
+                            )}
+                            {incident.orderId && (
+                              <button
+                                type="button"
+                                className="focus-ring overview-link"
+                                onClick={() => onOpenOrder(incident.orderId!)}
+                              >
+                                订单详情
+                                <ChevronRight size={14} aria-hidden="true" />
+                              </button>
+                            )}
+                            {!incident.taskId && !incident.orderId && "—"}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
                 </div>
               ) : (
-                <EmptyState
-                  title="暂无告警通知"
-                  description="当运营告警触发时，本地通知通道会记录发送状态和去重键。"
-                  actionLabel="刷新通知"
-                  onAction={onRefresh}
-                />
+                <p className="overview-empty">暂无最近异常</p>
               )}
-            </Panel>
-          </div>
+            </section>
+          )}
+          {!pendingOnly && (
+            <details className="admin-disclosure">
+              <summary>告警通知（{notifications.length}）</summary>
+              {notifications.length ? (
+                <div className="overview-table-wrap">
+                  <table className="overview-table overview-notifications" aria-label="告警通知">
+                    <thead>
+                      <tr>
+                        <th scope="col">通知内容</th>
+                        <th scope="col">发送时间</th>
+                        <th scope="col">通道</th>
+                        <th scope="col">发送状态</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {notifications.map((notification) => (
+                        <tr key={notification.id}>
+                          <th scope="row">
+                            {formatOperationalAlertMessage(notification.message)}
+                            <details>
+                              <summary>{notification.alertId}</summary>
+                              <p>dedupeKey：{notification.dedupeKey}</p>
+                            </details>
+                          </th>
+                          <td>{new Date(notification.sentAt).toLocaleString("zh-CN")}</td>
+                          <td>本地通道</td>
+                          <td>
+                            <StatusPill>{notification.status}</StatusPill>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              ) : (
+                <p className="overview-empty">暂无告警通知</p>
+              )}
+            </details>
+          )}
         </>
       )}
-      <details className="admin-disclosure">
-        <summary>更多业务与运行指标</summary>
-        <div className="mt-4">
-          <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
-            <Metric label="用户数" value={metrics?.users ?? "—"} />
-            <Metric label="任务数" value={metrics?.tasks ?? "—"} />
-            <Metric label="图片数" value={metrics?.images ?? "—"} />
-            <Metric label="已支付订单" value={metrics?.paidOrders ?? "—"} />
-            <Metric label="收入" value={metrics ? formatMoney(metrics.paidRevenueCents, "CNY") : "—"} />
-            <Metric label="安全拦截" value={metrics?.blockedSafetyEvents ?? "—"} />
-            <Metric label="待复核" value={metrics?.reviewRequiredSafetyEvents ?? "—"} />
-          </div>
-
-          <div className="mt-4 grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
-            <Metric label="请求总数" value={operationalMetrics?.http.requestsTotal ?? "—"} />
-            <Metric label="接口失败" value={operationalMetrics?.http.failuresTotal ?? "—"} />
-            <Metric label="生成成功率" value={percentage(operationalMetrics?.domain.generationSuccessRate)} />
-            <Metric label="生成失败率（详细）" value={percentage(operationalMetrics?.domain.generationFailureRate)} />
-            <Metric
-              label="平均生成耗时"
-              value={formatMilliseconds(operationalMetrics?.domain.averageGenerationDurationMs)}
-            />
-            <Metric label="平均排队等待" value={formatMilliseconds(operationalMetrics?.domain.averageQueueWaitMs)} />
-            <Metric label="支付失败" value={operationalMetrics?.domain.paymentFailuresTotal ?? "—"} />
-            <Metric label="退回异常" value={operationalMetrics?.domain.refundFailuresTotal ?? "—"} />
-            <Metric label="参考图" value={operationalMetrics?.domain.referenceImagesTotal ?? "—"} />
-            <Metric label="支付事件" value={operationalMetrics?.domain.paymentEventsTotal ?? "—"} />
-          </div>
-
-          <div className="mt-4 grid gap-4 md:grid-cols-3">
-            <Metric label="关闭过期订单" value={operationalMetrics?.maintenance.closedExpiredOrders ?? "—"} />
-            <Metric label="补发积分订单" value={operationalMetrics?.maintenance.reconciledPaidOrders ?? "—"} />
-            <Metric label="补处理事件" value={operationalMetrics?.maintenance.reconciledPaymentEvents ?? "—"} />
-          </div>
-
-          <div className="mt-4 grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
-            <Metric label="在途积分" value={operationalMetrics?.domain.creditsOutstanding ?? "—"} />
-            <Metric label="7天内到期积分" value={operationalMetrics?.domain.creditsExpiringSoon ?? "—"} />
-            <Metric label="累计已过期积分" value={operationalMetrics?.domain.creditsExpiredTotal ?? "—"} />
-            <Metric
-              label="AI成本"
-              value={operationalMetrics ? formatMoney(operationalMetrics.domain.aiCostCents, "CNY") : "—"}
-            />
-            <Metric
-              label="毛利"
-              value={operationalMetrics ? formatMoney(operationalMetrics.domain.grossProfitCents, "CNY") : "—"}
-            />
-          </div>
-        </div>
-      </details>
-    </>
+    </div>
   );
 }

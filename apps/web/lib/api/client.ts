@@ -27,6 +27,7 @@ export async function apiFetch<T>(
     const response = await fetch(`${resolveApiBaseUrl()}${path}`, {
       method: options.method ?? "GET",
       credentials: "include",
+      cache: path === "/api/auth/me" || path === "/api/users/me" ? "no-store" : undefined,
       headers: {
         "Content-Type": "application/json",
         ...(imageChannelLeaseId ? { "X-Image-Channel-Lease": imageChannelLeaseId } : {})

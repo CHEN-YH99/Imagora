@@ -64,9 +64,9 @@ function VerifyEmailForm() {
             </p>
             <Link
               className="focus-ring mt-6 inline-flex w-full items-center justify-center rounded-full bg-mint px-5 py-3 font-semibold text-ink transition-colors hover:bg-volt"
-              href="/generate"
+              href="/login"
             >
-              开始创作
+              前往登录
             </Link>
           </>
         ) : (

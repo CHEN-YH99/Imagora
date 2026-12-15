@@ -17,7 +17,8 @@ export function peekCurrentUser(): User | null | undefined {
   return currentUserCache;
 }
 
-export function setCurrentUser(user: User | null): void {
+// null 表示已退出，undefined 表示身份待确认，下次读取时重新请求。
+export function setCurrentUser(user: User | null | undefined): void {
   currentUserCache = user;
   currentUserPromise = null;
 }
@@ -30,12 +31,15 @@ export async function getCurrentUser(options: { force?: boolean } = {}): Promise
     return currentUserPromise;
   }
 
-  currentUserPromise = apiFetch<{ user: User }>("/api/auth/me")
+  const pending: Promise<User | null> = apiFetch<{ user: User }>("/api/auth/me")
     .then((result) => {
+      // 登录、退出或账户刷新后，不再采纳旧请求的用户信息。
+      if (currentUserPromise !== pending) return currentUserCache ?? null;
       currentUserCache = result.user;
       return result.user;
     })
     .catch((error) => {
+      if (currentUserPromise !== pending) return currentUserCache ?? null;
       if (error instanceof ApiRequestError && (error.status === 401 || error.status === 403)) {
         currentUserCache = null;
         return null;
@@ -43,9 +47,10 @@ export async function getCurrentUser(options: { force?: boolean } = {}): Promise
       throw error;
     })
     .finally(() => {
-      currentUserPromise = null;
+      if (currentUserPromise === pending) currentUserPromise = null;
     });
-  return currentUserPromise;
+  currentUserPromise = pending;
+  return pending;
 }
 
 export async function getCaptchaConfig(): Promise<CaptchaConfig> {
@@ -97,14 +102,13 @@ export async function login(
 export async function register(
   email: string,
   password: string,
+  inviteCode: string,
   options?: { turnstileToken?: string }
 ): Promise<{ user: User; emailDelivered: boolean }> {
-  const result = await apiFetch<{ user: User; emailDelivered: boolean }>("/api/auth/register", {
+  return apiFetch<{ user: User; emailDelivered: boolean }>("/api/auth/register", {
     method: "POST",
-    body: { email, password, turnstileToken: options?.turnstileToken }
+    body: { email, password, inviteCode: inviteCode.trim(), turnstileToken: options?.turnstileToken }
   });
-  setCurrentUser(result.user);
-  return result;
 }
 
 export async function logout(): Promise<void> {
@@ -123,12 +127,10 @@ export async function changePassword(currentPassword: string, newPassword: strin
 }
 
 export async function changeEmail(currentPassword: string, newEmail: string): Promise<{ user: User }> {
-  const result = await apiFetch<{ user: User }>("/api/auth/change-email", {
+  return apiFetch<{ user: User }>("/api/auth/change-email", {
     method: "POST",
     body: { currentPassword, newEmail }
   });
-  setCurrentUser(result.user);
-  return result;
 }
 
 export async function getSessions(): Promise<{ sessions: UserSession[] }> {

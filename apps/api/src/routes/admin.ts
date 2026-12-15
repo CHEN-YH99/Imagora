@@ -133,6 +133,7 @@ export function registerAdminRoutes(app: ApiRouteApp, context: ApiRouteContext):
     adminPlanPatchSchema,
     adminPlanSchema,
     adminReasonSchema,
+    adminRoleSchema,
     adminStatusSchema,
     adminTaskQuerySchema,
     adminUserQuerySchema,
@@ -760,20 +761,29 @@ export function registerAdminRoutes(app: ApiRouteApp, context: ApiRouteContext):
   app.get("/api/admin/users", async (request) => {
     const { data } = await requireAdmin(request);
     const query = adminUserQuerySchema.parse(request.query);
+    const { sortBy, direction, offset, limit } = query;
     const search = query.search?.toLowerCase();
-    const users = data.users
-      .filter((user) => !query.status || user.status === query.status)
-      .filter((user) => !query.role || user.role === query.role)
-      .filter((user) => {
-        if (!search) {
-          return true;
-        }
-        return user.email.toLowerCase().includes(search) || user.nickname.toLowerCase().includes(search);
-      })
-      .sort(descCreated)
-      .slice(0, query.limit)
-      .map(withoutPassword);
-    return envelope(request, { users, total: data.users.length });
+    const balances = new Map(data.creditAccounts.map((account) => [account.userId, account.balance]));
+    const matches = data.users.filter((user) => {
+      if (query.status && user.status !== query.status) return false;
+      if (query.role && user.role !== query.role) return false;
+      if (query.emailVerified && Boolean(user.emailVerifiedAt) !== (query.emailVerified === "true")) return false;
+      return !search || [user.email, user.nickname, user.id].some((value) => value.toLowerCase().includes(search));
+    });
+    matches.sort((a, b) => {
+      const left = sortBy === "balance" ? (balances.get(a.id) ?? 0) : a[sortBy];
+      const right = sortBy === "balance" ? (balances.get(b.id) ?? 0) : b[sortBy];
+      // 从未登录的账号排在最后，同值时用 ID 保证跨页顺序稳定。
+      if (left === right) return a.id.localeCompare(b.id);
+      if (left === null) return 1;
+      if (right === null) return -1;
+      return (left < right ? -1 : 1) * (direction === "asc" ? 1 : -1);
+    });
+    const users = matches.slice(offset, offset + limit).map((user) => ({
+      ...withoutPassword(user),
+      balance: balances.get(user.id) ?? 0
+    }));
+    return envelope(request, { users, total: matches.length });
   });
 
   app.get("/api/admin/users/:userId", async (request) => {
@@ -836,6 +846,47 @@ export function registerAdminRoutes(app: ApiRouteApp, context: ApiRouteContext):
         input.reason,
         before,
         { status: target.status },
+        request
+      );
+      return envelope(request, { user: withoutPassword(target) });
+    });
+  });
+
+  app.patch("/api/admin/users/:userId/role", async (request) => {
+    const { user: admin } = await requireAdminSession(request);
+    const { userId } = userParamSchema.parse(request.params);
+    const input = adminRoleSchema.parse(request.body);
+    return store.update((data) => {
+      const target = mustFindUser(data, userId);
+      if (target.id === admin.id && input.role !== "ADMIN") {
+        throw new AppError("VALIDATION_ERROR", "Admin cannot remove their own role", 400);
+      }
+      if (target.role === input.role) {
+        return envelope(request, { user: withoutPassword(target) });
+      }
+      if (input.role === "ADMIN" && target.status !== "ACTIVE") {
+        throw new AppError("VALIDATION_ERROR", "Only active users can be promoted to administrator", 400);
+      }
+      if (target.role === "ADMIN" && input.role === "USER" && target.status === "ACTIVE") {
+        const otherActiveAdmins = data.users.filter(
+          (user) => user.id !== target.id && user.role === "ADMIN" && user.status === "ACTIVE"
+        );
+        if (otherActiveAdmins.length === 0) {
+          throw new AppError("VALIDATION_ERROR", "Cannot demote the last active administrator", 400);
+        }
+      }
+      const before = { role: target.role };
+      target.role = input.role;
+      target.updatedAt = new Date().toISOString();
+      audit(
+        data,
+        admin.id,
+        "user.role.update",
+        "USER",
+        target.id,
+        input.reason,
+        before,
+        { role: target.role },
         request
       );
       return envelope(request, { user: withoutPassword(target) });

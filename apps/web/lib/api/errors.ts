@@ -6,6 +6,7 @@ const apiErrorCodeMap: Record<string, string> = {
   CAPTCHA_REQUIRED: "请先完成图片验证。",
   CAPTCHA_UNAVAILABLE: "人机验证服务暂时不可用，请稍后重试。",
   CAPTCHA_DISABLED: "图片验证已停用，请重新加载人机验证配置。",
+  INVALID_INVITE_CODE: "邀请码无效、已使用或已撤销，请核对或联系管理员获取新码。",
   INVALID_CREDENTIALS: "邮箱或密码不正确。",
   CONTENT_BLOCKED: "内容未通过安全规则，请调整提示词或参考图后重试。",
   CONTENT_REVIEW_REQUIRED: "内容已提交人工复核，暂时无法生成。如认为是误判，可在下方发起申诉。",

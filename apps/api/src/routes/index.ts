@@ -1,3 +1,4 @@
+import { registerInviteRoutes } from "./invites.js";
 import { registerAdminRoutes } from "./admin.js";
 import { registerAuthRoutes } from "./auth.js";
 import { registerGenerationRoutes } from "./generation.js";
@@ -15,6 +16,7 @@ export function registerApiRoutes(app: ApiRouteApp, context: ApiRouteContext): v
   registerImageProjectRoutes(app, context);
   registerOrderRoutes(app, context);
   registerAdminRoutes(app, context);
+  registerInviteRoutes(app, context);
 }
 
 export type { ApiRouteContext } from "./types.js";

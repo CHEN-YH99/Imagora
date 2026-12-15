@@ -67,7 +67,7 @@ export function ImageModelSelect({
         ) : null}
       </div>
       <select
-        className={className}
+        className={`image-model-select ${className ?? ""}`}
         value={value}
         onChange={(event) => onChange(event.target.value)}
         disabled={loading || !models.length}

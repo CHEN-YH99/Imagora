@@ -253,6 +253,7 @@ async function createMetadataFixture() {
   const names = [
     "user",
     "session",
+    "inviteCode",
     "passwordResetToken",
     "emailVerificationToken",
     "userCreditAccount",
