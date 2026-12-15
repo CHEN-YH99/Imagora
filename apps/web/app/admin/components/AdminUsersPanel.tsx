@@ -302,9 +302,11 @@ export function AdminUsersPanel(props: AdminUsersPanelProps) {
                     </td>
                   </tr>
                   {expanded && (
-                    <div className="user-inline-actions">
-                      <UserActions user={user} panel={props} />
-                    </div>
+                    <tr>
+                      <td colSpan={8}>
+                        <UserActions user={user} panel={props} />
+                      </td>
+                    </tr>
                   )}
                 </Fragment>
               );

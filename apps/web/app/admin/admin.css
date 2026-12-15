@@ -611,27 +611,16 @@
   height: 44px;
   padding-block: 0;
 }
+.user-table thead th:first-child {
+  /* 隐藏部分列后，仍让用户列占满展开行跨列留下的空间。 */
+  width: 100%;
+}
 .user-table thead button {
   min-height: 36px;
 }
 .user-table th[aria-sort],
 .user-actions button:first-child {
   color: var(--admin-accent);
-}
-@container (max-width: 565px) {
-  .user-table {
-    table-layout: auto;
-  }
-  .user-table .user-identity {
-    width: calc(100% - 112px);
-    min-width: 0;
-  }
-  .user-table .user-status {
-    width: 66px;
-  }
-  .user-table .user-actions {
-    width: 111px;
-  }
 }
 .user-table tbody :is(th, td) {
   border-top: 1px solid var(--admin-line);
@@ -690,12 +679,6 @@
 }
 .user-actions button[aria-expanded="true"] svg {
   transform: rotate(180deg);
-}
-.user-inline-actions {
-  margin-top: 12px;
-  padding-top: 12px;
-  border-top: 1px solid var(--admin-line);
-  font-weight: 400;
 }
 .user-credits {
   grid-template-columns: 120px minmax(0, 1fr) auto;

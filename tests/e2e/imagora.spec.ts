@@ -2421,23 +2421,23 @@ test("用户表格在窄屏上可以筛选和操作长邮箱账号", async ({ pa
   await page.route("**/api/admin/users?*", (route) => fulfillData(route, { users: [user], total: 1 }));
   await page.goto("/admin?section=users");
   const table = page.getByRole("table", { name: "用户列表" });
+  const toggle = table.getByRole("button", { name: /^(管理|收起)$/ });
+  const measureWidths = () =>
+    table.evaluate((node) => ({ table: node.clientWidth, userColumn: node.querySelector("th")!.clientWidth }));
   for (const width of [1440, 1024, 768, 375]) {
     await page.setViewportSize({ width, height: 850 });
-    const toggle = table.getByRole("button", { name: /管理|收起/ });
     if ((await toggle.getAttribute("aria-expanded")) === "true") await toggle.click();
-    const widthBeforeExpand = await table.evaluate((node) => node.getBoundingClientRect().width);
+    const widthsBeforeExpand = await measureWidths();
     await toggle.click();
     await expect(table.getByRole("button", { name: "调整积分" })).toBeVisible();
-    await expect(
-      table.evaluate((node, width) => Math.abs(node.getBoundingClientRect().width - width) < 1, widthBeforeExpand)
-    ).toBeTruthy();
+    await expect.poll(measureWidths).toEqual(widthsBeforeExpand);
     await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
     await expect
       .poll(() => table.evaluate((node) => node.parentElement!.scrollWidth <= node.parentElement!.clientWidth))
       .toBe(true);
   }
   await page.getByLabel("用户排序").selectOption("balance:asc");
-  await expect(table.getByRole("button", { name: "管理" })).toBeVisible();
+  await expect(table.getByRole("button", { name: "管理", exact: true })).toBeVisible();
   await table.getByRole("button", { name: "详情" }).click();
   await expect(page.getByRole("dialog", { name: "用户详情" })).toBeVisible();
 });
