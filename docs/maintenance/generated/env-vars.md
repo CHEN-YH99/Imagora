@@ -4,8 +4,8 @@
 
 | 变量 | 引用位置 |
 | --- | --- |
-| `ADMIN_CREDIT_ADJUST_THRESHOLD` | `apps/api/src/routes/admin.ts:882` |
-| `ADMIN_REFUND_CONFIRM_THRESHOLD_CENTS` | `apps/api/src/routes/admin.ts:1035` |
+| `ADMIN_CREDIT_ADJUST_THRESHOLD` | `apps/api/src/routes/admin.ts:901` |
+| `ADMIN_REFUND_CONFIRM_THRESHOLD_CENTS` | `apps/api/src/routes/admin.ts:1054` |
 | `AI_PROVIDER` | `infra/scripts/release-drill.mjs:222`<br>`packages/ai-providers/src/model-discovery.ts:310` |
 | `ALERT_COOLDOWN_MS` | `apps/api/src/main.ts:1368` |
 | `ALERT_EMAIL_TO` | `apps/api/src/production-config.ts:69`<br>`infra/scripts/release-drill.mjs:87` |
@@ -97,7 +97,7 @@
 | `LOGIN_ATTEMPT_TTL_SECONDS` | `apps/api/src/captcha-runtime.ts:217` |
 | `MAILER_PROVIDER` | `apps/api/src/production-config.ts:58`<br>`packages/mailer/src/index.ts:187` |
 | `MOCK_RECONCILE_PAID_ORDERS` | `packages/payments/src/index.ts:132` |
-| `NEXT_PUBLIC_API_BASE_URL` | `apps/web/lib/api/client.ts:80` |
+| `NEXT_PUBLIC_API_BASE_URL` | `apps/web/lib/api/client.ts:81` |
 | `NEXT_PUBLIC_PAYMENT_PROVIDER` | `apps/web/app/pricing/page.tsx:22` |
 | `NODE_ENV` | `apps/api/src/auth-runtime.ts:92`<br>`apps/api/src/auth-runtime.ts:108`<br>`apps/api/src/auth-runtime.ts:130`<br>`apps/api/src/captcha-runtime.ts:198`<br>`apps/api/src/captcha-runtime.ts:236`<br>`apps/api/src/captcha-runtime.ts:264`<br>`apps/api/src/main.ts:148`<br>`apps/api/src/main.ts:1299`<br>`apps/api/src/runtime-state.ts:389`<br>`apps/api/src/turnstile-runtime.ts:18`<br>`apps/api/src/turnstile-runtime.ts:142`<br>`apps/web/next.config.mjs:15`<br>`apps/worker/src/main.ts:43`<br>`infra/scripts/rotate-image-channel-credentials.mjs:8`<br>`packages/ai-providers/src/channels.ts:81`<br>`packages/ai-providers/src/channels.ts:249`<br>`packages/ai-providers/src/channels.ts:255`<br>`packages/ai-providers/src/model-discovery.ts:326`<br>`packages/database/src/image-channel-config.ts:98`<br>`packages/database/src/image-channel-config.ts:417`<br>`packages/database/src/index.ts:1794`<br>`packages/database/src/index.ts:1804`<br>`packages/database/src/index.ts:2150`<br>`packages/database/src/index.ts:2157`<br>`packages/database/src/index.ts:2166`<br>`packages/storage/src/index.ts:142` |
 | `OPENAI_IMAGE_ALLOWED_HOSTS` | `packages/ai-providers/src/index.ts:1581` |
