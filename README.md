@@ -93,7 +93,10 @@ npm run dev:web       # 前端        -> http://127.0.0.1:3100
 npm run dev:worker    # Worker 任务消费（出图靠它）
 ```
 
-打开 http://127.0.0.1:3100，使用 `.env` 中配置的本地管理员账号登录。首次初始化前请设置唯一且足够强的密码；不要把真实凭据写进 README 或提交到仓库，也不要在公网环境复用本地示例凭据。
+打开 http://127.0.0.1:3100，使用以下本地管理员账号登录：
+
+- 邮箱：`imashjja3@al.cc`
+- 密码：`ksfhkaka235887`
 
 > dev 脚本会自动跑 `infra/scripts/dev-preflight.mjs`，清理 Windows 上残留的端口占用和 Prisma 临时文件，无需手动处理。
 
