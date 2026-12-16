@@ -12,6 +12,7 @@ import { addDays, envNumber } from "../apps/api/dist/runtime.js";
 import { referenceUploadSchema } from "../apps/api/dist/schemas.js";
 import { extensionForMime, inspectReferenceUpload } from "../apps/api/dist/image-upload.js";
 import { registerGenerationRoutes } from "../apps/api/dist/routes/generation.js";
+import { rateLimitRules } from "../apps/api/dist/rate-limit-runtime.js";
 import { registerAuthRoutes } from "../apps/api/dist/routes/auth.js";
 import * as authRuntime from "../apps/api/dist/auth-runtime.js";
 import * as captchaRuntime from "../apps/api/dist/captcha-runtime.js";
@@ -25,6 +26,14 @@ import { join } from "node:path";
 import test from "node:test";
 
 const root = process.cwd();
+
+test("reference uploads and image-to-reference copies share one rate limit bucket", () => {
+  const rule = rateLimitRules.find((item) => item.id === "reference-upload");
+  assert.equal(rule.method, "POST");
+  assert.ok(rule.pattern.test("/api/uploads/reference-images"));
+  assert.ok(rule.pattern.test("/api/images/own-image/reference"));
+  assert.ok(!rule.pattern.test("/api/images/own-image/preview-url"));
+});
 
 test("production auth hides SVG captcha and rejects proof bypasses before writing accounts or sessions", async (t) => {
   const fixture = await createTurnstileAuthFixture(t);
@@ -682,6 +691,9 @@ async function createUploadTransactionFixture(t) {
   const deleted = [];
   const flags = { uploads: true };
   const storage = {
+    async getSignedUrl(key) {
+      return "https://test-storage.example/" + key;
+    },
     async putObject(input) {
       objects.set(input.key, input.body);
       return { key: input.key, publicUrl: "test://" + input.key };

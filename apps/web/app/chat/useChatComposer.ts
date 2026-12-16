@@ -2,10 +2,19 @@
 
 import { useEffect, useRef, useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
-import { apiFetch, ApiRequestError, validateImageModelSelection, type Task } from "../../lib/api";
+import {
+  apiFetch,
+  ApiRequestError,
+  validateImageModelSelection,
+  uploadReferenceImage,
+  getReferenceImage,
+  createImageReference,
+  type ReferenceImage,
+  type Task
+} from "../../lib/api";
 import { consumeGenerationDraft, saveGenerationDraft } from "../../lib/generateDrafts";
 import { useImageModelCatalog } from "../generate/hooks/useImageModelCatalog";
-import { chatPath, isActiveChatTask, readChatDraft, saveChatDraft } from "./chatState";
+import { buildReferenceImageLabels, chatPath, isActiveChatTask, readChatDraft, saveChatDraft } from "./chatState";
 import type { useChatSession } from "./useChatSession";
 
 export function useChatComposer(
@@ -21,6 +30,11 @@ export function useChatComposer(
   const [aspectRatio, setAspectRatio] = useState(params.get("aspectRatio") ?? "1:1");
   const [quantity, setQuantity] = useState(Math.max(1, Math.min(4, Number(params.get("quantity")) || 1)));
   const [parentOverride, setParentOverride] = useState<Task | null | undefined>(undefined);
+  const [referenceImage, setReferenceImage] = useState<ReferenceImage | null>(null);
+  const [referenceImageId, setReferenceImageId] = useState<string>();
+  const [referenceBusy, setReferenceBusy] = useState(false);
+  const [referenceError, setReferenceError] = useState("");
+  const referenceRequest = useRef(0);
   const [quote, setQuote] = useState<{ key: string; cost: number } | null>(null);
   const [quoteError, setQuoteError] = useState("");
   const [quoteRevision, setQuoteRevision] = useState(0);
@@ -33,6 +47,10 @@ export function useChatComposer(
   const [draftReady, setDraftReady] = useState(false);
   const draftKey = `imagora:chat-draft:${session.user?.id ?? "guest"}:${conversationId ?? legacyTaskId ?? "new"}`;
   const lastTask = session.thread.tasks.at(-1);
+  const referenceImageLabels = buildReferenceImageLabels(session.thread.tasks);
+  const referenceImageLabel = referenceImageId
+    ? (referenceImageLabels.get(referenceImageId) ?? `图片${referenceImageLabels.size + 1}`)
+    : undefined;
   const parent = parentOverride === undefined ? (lastTask ?? null) : parentOverride;
   const model = requestedModel || catalogState.preferredModel || catalogState.catalog.defaultModel || "";
   const selectedModel = catalogState.catalog.models.find((item) => item.id === model);
@@ -40,10 +58,13 @@ export function useChatComposer(
     ? "standard"
     : (selectedModel?.qualities[0] ?? "standard");
   const active = session.thread.tasks.some(isActiveChatTask);
-  const modelError = catalogState.loading
+  const baseModelError = catalogState.loading
     ? "正在加载模型…"
     : (!catalogState.catalog.models.length && catalogState.error) ||
       validateImageModelSelection(selectedModel, { aspectRatio, quantity, quality });
+  const editingUnsupported =
+    !baseModelError && Boolean(referenceImageId || referenceImage) && !selectedModel?.supportsImageEditing;
+  const modelError = baseModelError || (editingUnsupported ? "请选择支持图生图的模型或线路，或移除参考图。" : "");
   const options = {
     prompt: prompt.trim(),
     userPrompt: prompt.trim(),
@@ -53,6 +74,7 @@ export function useChatComposer(
     quality,
     model,
     channel: catalogState.selectedChannel || undefined,
+    referenceImageId,
     conversationId: conversationId ?? undefined,
     parentTaskId: parent?.id ?? null,
     legacyTaskId: !conversationId ? (legacyTaskId ?? undefined) : undefined
@@ -62,7 +84,7 @@ export function useChatComposer(
   const promptError =
     prompt.trim().length > 7000
       ? "描述不能超过 7000 个字符。"
-      : prompt.trim() && !parent && prompt.trim().length < 6
+      : prompt.trim() && !parent && !referenceImageId && prompt.trim().length < 6
         ? "首次生成请至少输入 6 个字符，描述清楚画面内容。"
         : "";
 
@@ -83,6 +105,7 @@ export function useChatComposer(
       aspectRatio?: string;
       quantity?: number;
       parentId?: string | null;
+      referenceImageId?: string;
     } | null = null;
     const rawDraft = readChatDraft(draftKey);
     try {
@@ -92,6 +115,11 @@ export function useChatComposer(
       saved = { prompt: rawDraft };
     }
     setPrompt(incoming?.prompt ?? saved?.prompt ?? "");
+    const savedReferenceId = incoming?.referenceImageId ?? saved?.referenceImageId;
+    if (typeof savedReferenceId === "string" && savedReferenceId) {
+      setReferenceImageId(savedReferenceId);
+      void loadReference(() => getReferenceImage(savedReferenceId));
+    }
     if (incoming) {
       if (incoming.model) setRequestedModel(incoming.model);
       if (incoming.channel) catalogState.selectChannel(incoming.channel);
@@ -134,18 +162,29 @@ export function useChatComposer(
     if (draftReady)
       saveChatDraft(
         draftKey,
-        prompt
+        prompt || referenceImageId
           ? JSON.stringify({
               prompt,
               model,
               channel: catalogState.selectedChannel,
               aspectRatio,
               quantity,
+              referenceImageId,
               parentId: parent?.id ?? null
             })
           : ""
       );
-  }, [draftKey, prompt, draftReady, model, catalogState.selectedChannel, aspectRatio, quantity, parent?.id]);
+  }, [
+    draftKey,
+    prompt,
+    draftReady,
+    model,
+    catalogState.selectedChannel,
+    aspectRatio,
+    quantity,
+    parent?.id,
+    referenceImageId
+  ]);
   useEffect(() => {
     if (!selectedModel || catalogState.loading) return;
     if (selectedModel.aspectRatios.length && !selectedModel.aspectRatios.includes(aspectRatio))
@@ -154,7 +193,7 @@ export function useChatComposer(
   }, [selectedModel, catalogState.loading, aspectRatio, quantity]);
   useEffect(() => {
     setQuoteError("");
-    if (!prompt.trim() || promptError || modelError || !session.user) {
+    if (!prompt.trim() || promptError || modelError || referenceBusy || referenceError || !session.user) {
       setQuote(null);
       return;
     }
@@ -176,15 +215,16 @@ export function useChatComposer(
       clearTimeout(timer);
       controller.abort();
     };
-  }, [quoteKey, promptError, modelError, session.user, quoteRevision]);
+  }, [quoteKey, promptError, modelError, session.user, quoteRevision, referenceBusy, referenceError]);
 
   async function submit(retryTask?: Task, source?: { task: Task; prompt: string }) {
-    if (submittingRef.current || active || session.loading || !draftReady) return false;
+    if (submittingRef.current || active || session.loading || !draftReady || referenceBusy) return false;
     const requestOptions = source
       ? {
           ...options,
           prompt: source.prompt.trim(),
           userPrompt: source.prompt.trim(),
+          referenceImageId: source.task.referenceImageId ?? undefined,
           parentTaskId: source.task.parentTaskId ?? null
         }
       : options;
@@ -195,7 +235,8 @@ export function useChatComposer(
         quantity,
         model,
         quality,
-        channel: catalogState.selectedChannel
+        channel: catalogState.selectedChannel,
+        referenceImageId
       });
       router.push(`/login?next=${encodeURIComponent(window.location.pathname + window.location.search)}`);
       return false;
@@ -203,13 +244,16 @@ export function useChatComposer(
     const requestPromptError = source
       ? requestOptions.prompt.length > 7000
         ? "描述不能超过 7000 个字符。"
-        : !requestOptions.parentTaskId && requestOptions.prompt.length < 6
+        : !requestOptions.parentTaskId && !requestOptions.referenceImageId && requestOptions.prompt.length < 6
           ? "首次生成请至少输入 6 个字符，描述清楚画面内容。"
           : ""
       : promptError;
     if (
       !retryTask &&
-      (!requestOptions.prompt || requestPromptError || modelError || (!source && quotedCost === null))
+      (!requestOptions.prompt ||
+        requestPromptError ||
+        (source ? baseModelError : modelError || referenceError) ||
+        (!source && quotedCost === null))
     ) {
       if (source) session.setError(requestPromptError || modelError || "请输入图片描述。");
       return false;
@@ -255,6 +299,7 @@ export function useChatComposer(
       if (!mounted.current) return false;
       if (!source) {
         setPrompt("");
+        clearReference();
         setParentOverride(undefined);
       }
       session.applyTask({ task: result.task, images: [] });
@@ -290,8 +335,13 @@ export function useChatComposer(
     }
   }
 
-  function fillPrompt(value: string) {
+  async function fillPrompt(value: string, sourceReferenceImageId?: string) {
     setPrompt(value);
+    if (sourceReferenceImageId) {
+      setParentOverride(null);
+      clearReference();
+      await loadReference(() => getReferenceImage(sourceReferenceImageId));
+    }
     document.getElementById("chat-prompt")?.focus();
   }
 
@@ -300,6 +350,7 @@ export function useChatComposer(
   }
 
   function reuse(task: Task) {
+    clearReference();
     setParentOverride(task);
     setPrompt("");
     setAspectRatio(task.aspectRatio);
@@ -309,8 +360,71 @@ export function useChatComposer(
     document.getElementById("chat-prompt")?.focus();
   }
 
+  async function loadReference(load: () => Promise<ReferenceImage>) {
+    const version = ++referenceRequest.current;
+    setReferenceBusy(true);
+    setReferenceError("");
+    try {
+      const image = await load();
+      if (!mounted.current || version !== referenceRequest.current) return;
+      setReferenceImage(image);
+      setReferenceImageId(image.id);
+    } catch (cause) {
+      if (mounted.current && version === referenceRequest.current)
+        setReferenceError(cause instanceof Error ? cause.message : "参考图加载失败，请重新选择。");
+    } finally {
+      if (mounted.current && version === referenceRequest.current) setReferenceBusy(false);
+    }
+  }
+
+  function clearReference() {
+    referenceRequest.current += 1;
+    setReferenceImage(null);
+    setReferenceImageId(undefined);
+    setReferenceError("");
+    setReferenceBusy(false);
+  }
+
+  function attachReference(files: File[]) {
+    if (submittingRef.current || !draftReady) return;
+    if (!session.user) {
+      session.setError("请先登录后上传参考图。");
+      return;
+    }
+    if (files.length !== 1) {
+      setReferenceError("首期仅支持单张参考图，请一次选择一张图片。");
+      return;
+    }
+    return loadReference(() => uploadReferenceImage(files[0]));
+  }
+
+  async function editImage(imageId: string, task: Task, clearPrompt = true) {
+    if (submittingRef.current || active || !draftReady) return;
+    setParentOverride(task);
+    if (clearPrompt) setPrompt("");
+    await loadReference(() => createImageReference(imageId));
+    document.getElementById("chat-prompt")?.focus();
+  }
+
+  function useGeneratedImageAsReference(imageId: string) {
+    const image = session.thread.images.find((item) => item.id === imageId);
+    const task = image && session.thread.tasks.find((item) => item.id === image.taskId);
+    if (!task) return;
+    return editImage(imageId, task, false);
+  }
+
   return {
     prompt,
+    referenceImage,
+    referenceImageId,
+    referenceImageLabel,
+    referenceBusy,
+    referenceError,
+    editingUnsupported,
+    attachReference,
+    clearReference,
+    editImage,
+    useGeneratedImageAsReference,
     setPrompt,
     model,
     aspectRatio,

@@ -376,11 +376,14 @@ export function AdminImageModelsPanel() {
     }
   }
 
-  const rows = [
-    ...(data?.models.map((model) => ({ model, channel: data.discovery.primaryChannel ?? "默认线路" })) ?? []),
-    ...persistentChannels.flatMap((channel) => channel.models.map((model) => ({ model, channel: channel.name }))),
-    ...(data?.customModels.map((model) => ({ model, channel: "自定义 API" })) ?? [])
-  ];
+  const rows = new Map<string, { channel: string; model: ImageModelCatalog["models"][number] }>();
+  function addModels(channel: string, models: ImageModelCatalog["models"]) {
+    for (const model of models) rows.set(`${channel}:${model.id}`, { channel, model });
+  }
+  if (data) addModels(data.channel ?? data.discovery.primaryChannel ?? "默认线路", data.models);
+  // 主线路也可能是持久线路，同一模型以持久线路最新返回的数据为准。
+  for (const channel of persistentChannels) addModels(channel.name, channel.models);
+  if (data) addModels("自定义 API", data.customModels);
   const manualModel = data?.manualModel;
   const channelMessage = manualModel
     ? `模型目录暂不可用。已启用手动填写的型号 ${manualModel}，该型号尚未经目录验证。`
@@ -735,7 +738,7 @@ export function AdminImageModelsPanel() {
           {data.discovery.enabled
             ? "主线路：" + data.discovery.primaryChannel + " · 每 10 分钟自动同步"
             : "当前为静态模型配置"}
-          {" · " + (data.models.length + data.customModels.length) + " 个可选模型"}
+          {" · " + rows.size + " 个可选模型"}
           {data.discovery.updatedAt ? " · 最近成功：" + new Date(data.discovery.updatedAt).toLocaleString() : ""}
         </p>
       ) : null}
@@ -751,8 +754,8 @@ export function AdminImageModelsPanel() {
               </tr>
             </thead>
             <tbody className="text-white/75">
-              {rows.map(({ model, channel }) => (
-                <tr key={channel + ":" + model.id} className="border-t border-white/10">
+              {Array.from(rows, ([key, { model, channel }]) => (
+                <tr key={key} className="border-t border-white/10">
                   <td className="py-2 pr-4">{model.label}</td>
                   <td className="py-2 pr-4">{channel}</td>
                   <td className="py-2 pr-4">{model.aspectRatios.join("、") || "尚未确认，暂不可生成"}</td>

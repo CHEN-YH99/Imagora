@@ -1,5 +1,38 @@
 import { apiFetch, apiBaseUrl } from "./client";
-import type { GeneratedImage } from "./types";
+import type { GeneratedImage, ReferenceImage } from "./types";
+
+export async function uploadReferenceImage(file: File): Promise<ReferenceImage> {
+  if (!["image/png", "image/jpeg", "image/webp"].includes(file.type))
+    throw new Error("参考图仅支持 JPG、PNG、WebP 格式。");
+  if (!file.size || file.size > 5 * 1024 * 1024) throw new Error("参考图大小需在 5 MB 以内，且不能为空。");
+  const contentBase64 = await new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result).split(",")[1]);
+    reader.onerror = () => reject(new Error("读取图片失败，请重新选择。"));
+    reader.onabort = () => reject(new Error("读取图片已取消。"));
+    reader.readAsDataURL(file);
+  });
+  return (
+    await apiFetch<{ referenceImage: ReferenceImage }>("/api/uploads/reference-images", {
+      method: "POST",
+      body: { fileName: file.name, mimeType: file.type, contentBase64 }
+    })
+  ).referenceImage;
+}
+
+export async function getReferenceImage(id: string): Promise<ReferenceImage> {
+  return (await apiFetch<{ referenceImage: ReferenceImage }>(`/api/uploads/reference-images/${encodeURIComponent(id)}`))
+    .referenceImage;
+}
+
+export async function createImageReference(id: string): Promise<ReferenceImage> {
+  return (
+    await apiFetch<{ referenceImage: ReferenceImage }>(`/api/images/${encodeURIComponent(id)}/reference`, {
+      method: "POST",
+      body: {}
+    })
+  ).referenceImage;
+}
 
 export function imageListFilters(project: string | null, search: string, sort: string, favorite = false) {
   const query = new URLSearchParams();

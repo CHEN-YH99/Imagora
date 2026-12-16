@@ -694,6 +694,41 @@ test("管理员分发注册邀请码，可以复制、筛选和撤销未使用�
   await expect(panel.getByText("•••• 888888")).toBeVisible();
 });
 
+test("主线路与持久线路重合时，每条线路的同名模型只展示一次", async ({ page }) => {
+  await setupApiMocks(page);
+  const duplicateKeys: string[] = [];
+  page.on("console", (message) => {
+    if (message.text().includes("same key")) duplicateKeys.push(message.text());
+  });
+  const model = { id: "image:image-2.6-158b35d46a", label: "image-2.6", aspectRatios: ["1:1"] };
+  const channels = ["gpt-group1", "backup"].map((name) => ({
+    name,
+    baseUrl: "https://images.example.com",
+    enabled: true,
+    priority: 15,
+    models: [model],
+    discovery: { name, error: null, updatedAt: null }
+  }));
+  await page.route("**/api/admin/generation/models", (route) =>
+    fulfillData(route, {
+      channel: "gpt-group1",
+      models: [{ ...model, aspectRatios: ["16:9"] }],
+      customChannel: { baseUrl: "", apiKeyConfigured: false },
+      customModels: [],
+      discovery: { enabled: true, primaryChannel: "gpt-group1", updatedAt: null, channels: [] }
+    })
+  );
+  await page.route("**/api/admin/generation/channels", (route) => fulfillData(route, { channels }));
+  await page.goto("/admin");
+  await page.getByRole("button", { name: "模型与线路", exact: true }).click();
+  await expect(page.getByRole("row", { name: /image-2\.6 backup/ })).toHaveCount(1);
+  const primaryRow = page.getByRole("row", { name: /image-2\.6 gpt-group1/ });
+  await expect(primaryRow).toHaveCount(1);
+  await expect(primaryRow).toContainText("1:1");
+  await expect(page.getByText(/2 个可选模型/)).toBeVisible();
+  expect(duplicateKeys).toEqual([]);
+});
+
 test("管理员可配置持久生图线路，编辑保留 Key，试连、启停和删除可完成", async ({ page }) => {
   await setupApiMocks(page);
   const apiKey = "persistent-ui-key-never-store";
@@ -786,6 +821,10 @@ test("管理员可配置持久生图线路，编辑保留 Key，试连、启停�
   expect(await channelName.evaluate((input: HTMLInputElement) => input.validity.patternMismatch)).toBe(true);
   expect(createBody).toBeNull();
   await channelName.fill("primary-channel");
+  const editPath = form.getByLabel("持久线路图生图接口路径");
+  await editPath.fill("/images/edits");
+  await editPath.clear();
+  await expect(form.getByLabel("持久线路协议模板")).toHaveValue("legacy");
   await form.getByLabel("持久线路协议模板").selectOption("custom");
   await form.getByLabel("持久线路生成接口路径").fill("/custom/render");
   await save.click();
@@ -803,11 +842,20 @@ test("管理员可配置持久生图线路，编辑保留 Key，试连、启停�
   await expect(editForm.getByLabel("API Key")).toHaveValue("");
   await expect(editForm.getByLabel("持久线路生成接口路径")).toHaveValue("/custom/render");
   await expect(editForm.getByLabel("持久线路图片返回格式")).toHaveValue("url");
+  await expect(editPath).toHaveValue("");
+  await editPath.fill("/v1/images/edits");
   await editForm.getByLabel("OpenAI 兼容 Base URL").fill("https://images.example.com/v2");
   await editForm.getByRole("button", { name: "验证并保存" }).click();
   await expect(panel.getByRole("status")).toContainText("持久线路已保存");
   expect(editBody?.apiKey).toBeUndefined();
+  expect(editBody?.protocol).toMatchObject({ generationPath: "/custom/render", editPath: "/v1/images/edits" });
   await expect(panel.getByText("https://images.example.com/v2")).toBeVisible();
+  await panel.getByRole("button", { name: "编辑" }).click();
+  await expect(editPath).toHaveValue("/v1/images/edits");
+  await editPath.clear();
+  await editForm.getByRole("button", { name: "验证并保存" }).click();
+  await expect(panel.getByRole("status")).toContainText("持久线路已保存");
+  expect(editBody?.protocol).toEqual(createBody?.protocol);
 
   await panel.getByRole("button", { name: "试连" }).click();
   await expect(panel.getByRole("status")).toContainText("验证通过");

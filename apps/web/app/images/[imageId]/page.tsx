@@ -13,6 +13,7 @@ import {
 import {
   apiFetch,
   downloadGeneratedImage,
+  createImageReference,
   formatCredits,
   formatQualityLabel,
   formatStyleLabel,
@@ -39,6 +40,7 @@ export default function ImageDetailPage() {
   const [selectedPreviewImage, setSelectedPreviewImage] = useState<GeneratedImage | null>(null);
   const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
   const [deletingImage, setDeletingImage] = useState(false);
+  const [editingReference, setEditingReference] = useState(false);
 
   useEffect(() => {
     void loadDetail();
@@ -53,17 +55,30 @@ export default function ImageDetailPage() {
     saveImageGenerationDraft(metadata, "reuse");
   }
 
-  function createVariation() {
+  async function createVariation() {
+    if (!image || editingReference) return;
     const metadata = image?.generationMetadata ?? (task ? metadataFromTask(task) : null);
     if (!metadata) {
       router.push("/generate");
       return;
     }
-    saveImageGenerationDraft(metadata, "variation");
+    setEditingReference(true);
+    try {
+      const reference = await createImageReference(image.id);
+      saveImageGenerationDraft(metadata, "variation", reference.id);
+    } catch (cause) {
+      setMessage(cause instanceof Error ? cause.message : "参考图读取失败，请重试。");
+    } finally {
+      setEditingReference(false);
+    }
   }
 
-  function saveImageGenerationDraft(metadata: GenerationMetadata, mode: "reuse" | "variation") {
-    const prompt = mode === "variation" ? `${metadata.prompt}，保持主体一致，生成新的构图与细节变化` : metadata.prompt;
+  function saveImageGenerationDraft(
+    metadata: GenerationMetadata,
+    mode: "reuse" | "variation",
+    referenceImageId?: string
+  ) {
+    const prompt = mode === "variation" ? "" : metadata.prompt;
     saveGenerationDraft({
       prompt,
       negativePrompt: metadata.negativePrompt ?? undefined,
@@ -73,6 +88,7 @@ export default function ImageDetailPage() {
       quantity: mode === "variation" ? 1 : metadata.quantity,
       model: resolveSelectableImageModel(metadata.modelName),
       channel: metadata.channel,
+      referenceImageId,
       mode
     });
     router.push(
@@ -254,10 +270,11 @@ export default function ImageDetailPage() {
                 <button
                   className="focus-ring inline-flex items-center gap-2 rounded-full border border-mint/36 px-3 py-2 text-sm text-mint transition-colors duration-200 hover:bg-mint/10"
                   onClick={createVariation}
+                  disabled={editingReference}
                   type="button"
                 >
                   <Repeat2 className="size-4" aria-hidden="true" />
-                  生成变体
+                  {editingReference ? "正在读取原图…" : "基于此图编辑"}
                 </button>
                 <button
                   className="icon-action"

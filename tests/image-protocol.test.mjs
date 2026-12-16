@@ -6,6 +6,7 @@ import {
   buildImageProtocolBody,
   parseImageChannelProtocol,
   readImageProtocolValues,
+  resolveImageEditPath,
   resolveImageProtocolUrl
 } from "../packages/shared/dist/index.js";
 import {
@@ -126,6 +127,7 @@ test("protocol validation rejects cross-origin paths, scripts, credentials, over
   for (const invalid of [
     { version: 2 },
     { version: 1, generationPath: "//other.example/render" },
+    { version: 1, editPath: "https://other.example/edits" },
     { version: 1, generationPath: "/../render" },
     { version: 1, generationPath: "/%2e%2e/render" },
     { version: 1, generationPath: "/render?api_key=secret" },
@@ -159,6 +161,63 @@ test("protocol validation rejects cross-origin paths, scripts, credentials, over
       }
     ),
     { async: false, input: { model: "m", text: "p" } }
+  );
+});
+
+test("image editing capability requires GPT Image defaults or an explicit edit path", () => {
+  assert.equal(resolveImageEditPath("gpt-image-2"), "/images/edits");
+  assert.equal(resolveImageEditPath("image-2.6"), undefined);
+  assert.equal(resolveImageEditPath("gpt-image-2", { version: 1 }), undefined);
+  assert.equal(resolveImageEditPath("custom", { version: 1, editPath: "/edit" }), "/edit");
+  assert.equal(parseImageChannelProtocol({ version: 1, editPath: "/edit" }).editPath, "/edit");
+});
+
+test("image editing sends real multipart bytes and retries without falling back to generation", async () => {
+  let calls = 0;
+  await fixture(
+    { version: 1, editPath: "/images/edits" },
+    async (url, options) => {
+      calls += 1;
+      assert.equal(url, baseUrl + "/images/edits");
+      assert.equal(options.headers["Content-Type"], undefined);
+      assert.ok(options.body instanceof globalThis.FormData);
+      const image = options.body.get("image");
+      assert.equal(image.name, "reference.png");
+      assert.equal(image.type, "image/png");
+      assert.equal(Buffer.from(await image.arrayBuffer()).toString("base64"), png);
+      assert.equal(options.body.get("model"), "provider-image");
+      assert.match(options.body.get("prompt"), /synthetic image/);
+      return calls === 1 ? json({ error: { message: "busy" } }, 429) : json({ data: [{ b64_json: png }] });
+    },
+    async (provider, snapshot) => {
+      const result = await provider.generateImage({
+        ...input,
+        modelSnapshot: snapshot,
+        referenceImage: { bytes: png, mimeType: "image/png", fileName: "reference.png" }
+      });
+      assert.equal(result.images[0].bytes, png);
+      assert.equal(calls, 2);
+    }
+  );
+});
+
+test("custom generation-only channels reject image editing before making any request", async () => {
+  await fixture(
+    { version: 1 },
+    async () => {
+      assert.fail("unsupported edit must not make an upstream request");
+    },
+    async (provider, snapshot) => {
+      await assert.rejects(
+        () =>
+          provider.generateImage({
+            ...input,
+            modelSnapshot: snapshot,
+            referenceImage: { bytes: png, mimeType: "image/png", fileName: "reference.png" }
+          }),
+        /图生图接口/
+      );
+    }
   );
 });
 

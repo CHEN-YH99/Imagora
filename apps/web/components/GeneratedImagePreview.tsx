@@ -4,7 +4,7 @@ import Link from "next/link";
 import { ImageDialog } from "./ImageDialog";
 import { usePreviewGestures } from "./usePreviewGestures";
 import { ChevronLeft, ChevronRight, Download, Ellipsis, Heart, Info, Sparkles, X, ZoomIn, ZoomOut } from "lucide-react";
-import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type Ref } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type DragEventHandler, type Ref } from "react";
 import { apiFetch, resolveImageSrc, type GeneratedImage } from "../lib/api";
 
 export function GeneratedImagePreviewButton({
@@ -12,6 +12,9 @@ export function GeneratedImagePreviewButton({
   alt,
   ariaLabel,
   onOpen,
+  draggable = false,
+  onDragStart,
+  title,
   buttonRef,
   className = "",
   imageClassName = "object-cover"
@@ -20,6 +23,9 @@ export function GeneratedImagePreviewButton({
   alt: string;
   ariaLabel: string;
   onOpen: () => void;
+  draggable?: boolean;
+  onDragStart?: DragEventHandler<HTMLImageElement>;
+  title?: string;
   buttonRef?: Ref<HTMLButtonElement>;
   className?: string;
   imageClassName?: string;
@@ -30,11 +36,12 @@ export function GeneratedImagePreviewButton({
     <button
       aria-haspopup="dialog"
       aria-label={ariaLabel}
+      title={title}
       ref={buttonRef}
       className={`focus-ring group relative w-full cursor-zoom-in overflow-hidden rounded-2xl border border-white/12 bg-black/28 text-left motion-reduce:transform-none motion-reduce:transition-none transition duration-200 hover:-translate-y-0.5 hover:border-mint/60 hover:shadow-glow ${className}`}
       disabled={!thumbnailSrc}
       onClick={thumbnailSrc ? onOpen : undefined}
-      style={{ aspectRatio: `${image.width} / ${image.height}` }}
+      style={{ aspectRatio: `${image.width} / ${image.height}`, cursor: draggable ? "grab" : undefined }}
       type="button"
     >
       {thumbnailSrc ? (
@@ -42,8 +49,10 @@ export function GeneratedImagePreviewButton({
           alt={alt}
           className={`h-full w-full motion-reduce:transform-none motion-reduce:transition-none transition duration-300 group-hover:scale-[1.025] ${imageClassName}`}
           decoding="async"
+          draggable={draggable}
           height={image.height}
           loading="lazy"
+          onDragStart={onDragStart}
           src={thumbnailSrc}
           width={image.width}
         />

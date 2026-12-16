@@ -786,6 +786,15 @@ async function createRetryFixture(t, overrides = {}) {
     baseUrl,
     storePath,
     startApi,
+    startWorker(extra = {}) {
+      const child = spawn(process.execPath, ["apps/worker/dist/main.js"], {
+        env: { ...env, WORKER_POLL_INTERVAL_MS: "100", ...extra },
+        stdio: "ignore",
+        windowsHide: true
+      });
+      processes.push(child);
+      return child;
+    },
     session: demo.session,
     userId: demo.data.user.id,
     async seedFailed(changes = {}) {
@@ -1224,7 +1233,6 @@ test("api and worker complete generation and enforce admin safety rules", async 
     const clientRequestId = crypto.randomUUID();
     const generationPayload = {
       clientRequestId,
-      referenceImageId: uploadedReference.data.referenceImage.id,
       prompt: "A clean isometric creative dashboard",
       negativePrompt: "low quality",
       style: "illustration",
@@ -1237,7 +1245,7 @@ test("api and worker complete generation and enforce admin safety rules", async 
     const duplicateCreated = await post(baseUrl, "/api/generation/tasks", generationPayload, demoSession);
 
     assert.equal(duplicateCreated.data.task.id, created.data.task.id);
-    assert.equal(created.data.task.referenceImageId, uploadedReference.data.referenceImage.id);
+    assert.equal(created.data.task.referenceImageId, null);
     assert.equal(created.data.task.modelProvider, "mock");
     assert.equal(created.data.task.modelName, "mock:default");
     assert.equal(duplicateCreated.data.balanceAfter, created.data.balanceAfter);
@@ -2901,6 +2909,158 @@ test(
   }
 );
 
+for (const storageProvider of ["inline", "filesystem"]) {
+  test(`image editing uploads, previews, executes and refunds safely with ${storageProvider} storage`, async (t) => {
+    const gateway = createFakeOpenAiServer([{ status: 200, body: { data: [{ b64_json: onePixelPngBase64 }] } }]);
+    await gateway.listen();
+    t.after(() => gateway.close());
+    const fixture = await createRetryFixture(t, {
+      IMAGE_PROVIDER_DEFAULT: "openai",
+      IMAGE_MODEL_DEFAULT: "openai:gpt-image-2",
+      IMAGE_MODEL_DISCOVERY_CHANNEL: "main",
+      IMAGE_CHANNEL_HEALTH_PROVIDER: "memory",
+      OPENAI_MAX_RETRIES: "0",
+      OPENAI_TIMEOUT_MS: "3000",
+      IMAGE_CHANNELS: JSON.stringify([
+        { name: "main", baseUrl: `http://127.0.0.1:${gateway.port}/v1`, apiKey: "synthetic-edit-key", priority: 0 },
+        {
+          name: "generation-only",
+          baseUrl: `http://127.0.0.1:${gateway.port}/v1`,
+          apiKey: "synthetic-text-key",
+          priority: 10,
+          protocol: { version: 1 }
+        }
+      ]),
+      IMAGE_MODELS: JSON.stringify([
+        {
+          id: "openai:gpt-image-2",
+          label: "GPT Image",
+          upstreamModel: "gpt-image-2",
+          apiFormat: "gpt-image",
+          channels: ["main", "generation-only"],
+          creditsPerImage: 10,
+          costCentsPerImage: 4
+        }
+      ]),
+      STORAGE_PROVIDER: storageProvider,
+      LOCAL_STORAGE_DIR: join(tmpdir(), `imagora-edits-files-${randomUUID()}`),
+      LOCAL_STORAGE_SIGNING_SECRET: "synthetic-edit-signing-secret-at-least-32"
+    });
+    // 将磁盘对象限制在 fixture 目录，清理只触及测试生成物。
+    const filesDir = join(dirname(fixture.storePath), "files");
+    const baseUrl =
+      storageProvider === "filesystem" ? await fixture.startApi({ LOCAL_STORAGE_DIR: filesDir }) : fixture.baseUrl;
+    const session = fixture.session;
+    const upload = await post(
+      baseUrl,
+      "/api/uploads/reference-images",
+      { fileName: "reference.png", mimeType: "image/png", contentBase64: onePixelPngBase64 },
+      session
+    );
+    const reference = upload.data.referenceImage;
+    const restored = await get(baseUrl, `/api/uploads/reference-images/${reference.id}`, session);
+    assert.equal(restored.data.referenceImage.id, reference.id);
+    if (storageProvider === "filesystem") {
+      assert.match(restored.data.referenceImage.publicUrl, /^[/]api[/]files[/]/);
+      const preview = await fetch(baseUrl + restored.data.referenceImage.publicUrl);
+      assert.equal(preview.status, 200);
+      assert.equal(Buffer.from(await preview.arrayBuffer()).toString("base64"), onePixelPngBase64);
+    } else assert.equal(restored.data.referenceImage.publicUrl, `data:image/png;base64,${onePixelPngBase64}`);
+    const admin = await login(baseUrl, "admin@imagora.local", "Admin123!");
+    const foreign = await fetch(`${baseUrl}/api/uploads/reference-images/${reference.id}`, {
+      headers: sessionHeaders(admin.session)
+    });
+    assert.equal(foreign.status, 404);
+    const catalog = await get(baseUrl, "/api/generation/models?channel=main", session);
+    assert.equal(catalog.data.models[0].supportsImageEditing, true);
+    const generationOnly = await get(baseUrl, "/api/generation/models?channel=generation-only", session);
+    assert.equal(generationOnly.data.models[0].supportsImageEditing, false);
+    const input = {
+      clientRequestId: randomUUID(),
+      prompt: "改蓝色",
+      userPrompt: "改蓝色",
+      style: "none",
+      aspectRatio: "1:1",
+      quality: "standard",
+      quantity: 1,
+      model: "openai:gpt-image-2",
+      channel: "main",
+      referenceImageId: reference.id
+    };
+    const before = await get(baseUrl, "/api/users/me/credits", session);
+    for (const path of ["/api/generation/quote", "/api/generation/tasks"]) {
+      const rejected = await fetch(baseUrl + path, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...sessionHeaders(session) },
+        body: JSON.stringify({ ...input, channel: "generation-only" })
+      });
+      assert.equal(rejected.status, 400);
+      assert.match((await rejected.json()).error.message, /图生图/);
+    }
+    assert.equal(
+      (await get(baseUrl, "/api/users/me/credits", session)).data.account.balance,
+      before.data.account.balance
+    );
+    const quote = await post(baseUrl, "/api/generation/quote", input, session);
+    assert.equal(quote.data.creditCost, 10);
+    const created = await post(baseUrl, "/api/generation/tasks", input, session);
+    const duplicate = await post(baseUrl, "/api/generation/tasks", input, session);
+    assert.equal(created.data.task.id, duplicate.data.task.id);
+    const stored = await readStore(fixture.storePath);
+    assert.equal(
+      stored.generationTasks.find((item) => item.id === created.data.task.id).modelSnapshot.channels.length,
+      1
+    );
+    const missingId = randomUUID();
+    await updateStoreJson(fixture.storePath, (data) => {
+      data.referenceImages.push({ ...data.referenceImages.find((item) => item.id === reference.id), id: missingId });
+    });
+    const missing = await post(
+      baseUrl,
+      "/api/generation/tasks",
+      { ...input, clientRequestId: randomUUID(), userPrompt: undefined, referenceImageId: missingId },
+      session
+    );
+    await updateStoreJson(fixture.storePath, (data) => {
+      data.referenceImages = data.referenceImages.filter((item) => item.id !== missingId);
+      // 排队已受理的任务不因跨过上传有效期而丢失参考图。
+      data.referenceImages.find((item) => item.id === reference.id).expiresAt = new Date(0).toISOString();
+    });
+    fixture.startWorker({ LOCAL_STORAGE_DIR: filesDir });
+    const completed = await waitForTask(baseUrl, session, created.data.task.id);
+    assert.equal(completed.data.task.status, "SUCCEEDED", completed.data.task.failureMessage);
+    assert.equal(completed.data.task.referenceImageId, reference.id);
+    const failed = await waitForTask(baseUrl, session, missing.data.task.id);
+    assert.equal(failed.data.task.status, "FAILED");
+    assert.equal(failed.data.task.refundedCredits, failed.data.task.creditCost);
+    assert.equal(gateway.requests.length, 1, "missing inputs must not downgrade to text generation");
+    const request = gateway.requests[0];
+    assert.equal(request.path, "/v1/images/edits");
+    assert.match(request.contentType, /^multipart[/]form-data; boundary=/);
+    const form = await new Response(request.rawBody, { headers: { "Content-Type": request.contentType } }).formData();
+    assert.equal(form.get("model"), "gpt-image-2");
+    assert.match(form.get("prompt"), /改蓝色/);
+    assert.equal(Buffer.from(await form.get("image").arrayBuffer()).toString("base64"), onePixelPngBase64);
+    const copied = await post(baseUrl, `/api/images/${completed.data.images[0].id}/reference`, {}, session);
+    assert.notEqual(copied.data.referenceImage.id, reference.id);
+    assert.equal(copied.data.referenceImage.mimeType, "image/png");
+    const foreignCopy = await fetch(`${baseUrl}/api/images/${completed.data.images[0].id}/reference`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...sessionHeaders(admin.session) },
+      body: "{}"
+    });
+    assert.equal(foreignCopy.status, 404);
+    const after = await get(baseUrl, "/api/users/me/credits", session);
+    assert.equal(after.data.account.balance, before.data.account.balance - 10);
+    const expiredQuote = await fetch(baseUrl + "/api/generation/quote", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...sessionHeaders(session) },
+      body: JSON.stringify(input)
+    });
+    assert.equal(expiredQuote.status, 400);
+  });
+}
+
 test("api and worker complete generation with openai provider flow", async () => {
   const dir = await mkdtemp(join(tmpdir(), "imagora-api-openai-"));
   const port = 4700 + Math.floor(Math.random() * 400);
@@ -4177,6 +4337,8 @@ function createFakeOpenAiServer(responses, modelDirectory) {
         method: request.method,
         path: request.url,
         authorization: request.headers.authorization,
+        contentType: request.headers["content-type"],
+        rawBody: Buffer.concat(chunks),
         body: Buffer.concat(chunks).toString("utf8")
       });
       if (next.delayMs) {

@@ -46,6 +46,12 @@ const apiErrorMessageMap: Record<string, string> = {
   "Prompt was blocked by safety rules": "提示词未通过安全规则，请调整后重试。",
   "Reference image content is empty": "参考图内容为空，请重新上传。",
   "Reference image content is not valid base64": "参考图内容无法识别，请重新上传。",
+  "Reference image has expired": "参考图已过期，请重新上传或移除后重试。",
+  "Reference image is too large": "参考图超过大小限制，请压缩后重新上传。",
+  "Reference image signature is not supported": "参考图格式无法识别，请上传 JPG、PNG 或 WebP 图片。",
+  "Reference image MIME does not match file signature": "参考图格式与文件内容不一致，请重新导出后上传。",
+  "Reference image dimensions could not be read": "无法读取参考图尺寸，请更换图片。",
+  "Reference image dimensions are not allowed": "参考图尺寸超出限制，请缩小图片后上传。",
   "Reference image was blocked by safety rules": "参考图未通过安全规则，请更换图片后重试。",
   "Request failed": "请求失败，请稍后重试。",
   "Too many requests, please retry later": "操作过于频繁，请稍后再试。",
@@ -54,6 +60,9 @@ const apiErrorMessageMap: Record<string, string> = {
 
 // 仅显示服务端定义的固定验证文案，不能透传上游响应或拼接了凭据的异常消息。
 const publicValidationMessages = new Set([
+  "当前模型或线路尚未配置图生图接口，请选择支持图生图的线路和模型。",
+  "此图片暂不能作为参考图，请上传 JPG、PNG 或 WebP 图片。",
+  "无法读取原图，图片可能已失效或超过上传大小限制。",
   "当前上下文过长，请清除引用并输入完整描述，或新建对话。",
   "引用的生成记录不属于当前会话。",
   "旧记录不属于当前会话。",
@@ -94,7 +103,7 @@ export function formatApiErrorMessage(
   details?: unknown
 ): string {
   if (code === "VALIDATION_ERROR") {
-    const validationMessage = formatPromptValidationError(details);
+    const validationMessage = formatFieldValidationError(details);
     if (validationMessage) return validationMessage;
     if (message && apiErrorMessageMap[message]) return apiErrorMessageMap[message];
     if (message && (publicValidationMessages.has(message) || /^模型目录 HTTP [45]\d{2}$/.test(message))) {
@@ -110,10 +119,17 @@ export function formatApiErrorMessage(
   return status ? `请求失败，请稍后重试。（${status}）` : "请求失败，请稍后重试。";
 }
 
-function formatPromptValidationError(details: unknown): string | null {
+function formatFieldValidationError(details: unknown): string | null {
   if (!details || typeof details !== "object" || !("fieldErrors" in details)) return null;
   const fieldErrors = details.fieldErrors;
   if (!fieldErrors || typeof fieldErrors !== "object") return null;
+  if (
+    "protocol" in fieldErrors &&
+    Array.isArray(fieldErrors.protocol) &&
+    fieldErrors.protocol.includes("接口配置包含不支持的字段。")
+  ) {
+    return "当前服务不支持部分接口配置字段，请核对高级配置或联系管理员更新服务。";
+  }
   const fieldLabels = { prompt: "提示词", negativePrompt: "负向提示词" };
   for (const [field, label] of Object.entries(fieldLabels)) {
     const errors = (fieldErrors as Record<string, unknown>)[field];

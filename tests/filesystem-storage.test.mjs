@@ -8,7 +8,79 @@ import { join } from "node:path";
 import test from "node:test";
 
 const defaultWriteOrigin = "http://127.0.0.1:3100";
-import { FilesystemObjectStorage } from "../packages/storage/dist/index.js";
+import {
+  FilesystemObjectStorage,
+  InlineDataUrlStorage,
+  S3CompatibleObjectStorage,
+  readStoredImage
+} from "../packages/storage/dist/index.js";
+
+test("stored image reading is bounded and never downloads a supplied public URL", async () => {
+  const inline = new InlineDataUrlStorage();
+  const image = { storageKey: "reference/test.png", publicUrl: "data:image/png;base64,AQID" };
+  assert.deepEqual(await readStoredImage(inline, image, 3), Buffer.from([1, 2, 3]));
+  await assert.rejects(() => readStoredImage(inline, image, 2), /size limit/);
+  await assert.rejects(
+    () => readStoredImage(inline, { ...image, publicUrl: "https://attacker.example/image" }),
+    /Invalid stored image/
+  );
+});
+
+test("S3 reference reading uses a server-signed key and bounds streamed responses", async () => {
+  const previous = snapshotEnv(["S3_ENDPOINT", "S3_BUCKET", "S3_ACCESS_KEY_ID", "S3_SECRET_ACCESS_KEY"]);
+  const oldFetch = globalThis.fetch;
+  try {
+    Object.assign(process.env, {
+      S3_ENDPOINT: "https://storage.example",
+      S3_BUCKET: "test",
+      S3_ACCESS_KEY_ID: "synthetic",
+      S3_SECRET_ACCESS_KEY: "synthetic-secret"
+    });
+    const storage = new S3CompatibleObjectStorage();
+    const image = { storageKey: "reference/test.png", publicUrl: "https://attacker.example/not-used" };
+    globalThis.fetch = async (url, options) => {
+      assert.equal(new URL(url).origin, "https://storage.example");
+      assert.equal(new URL(url).pathname, "/test/reference/test.png");
+      assert.ok(new URL(url).searchParams.get("X-Amz-Signature"));
+      assert.equal(options.redirect, "error");
+      return new Response(new Uint8Array([1, 2, 3]));
+    };
+    assert.deepEqual(await readStoredImage(storage, image, 3), Buffer.from([1, 2, 3]));
+    await assert.rejects(() => readStoredImage(storage, image, 2), /size limit/);
+    globalThis.fetch = async () => new Response(null, { status: 302, headers: { location: image.publicUrl } });
+    await assert.rejects(() => readStoredImage(storage, image), /unavailable/);
+  } finally {
+    globalThis.fetch = oldFetch;
+    restoreEnv(previous);
+  }
+});
+
+test("filesystem reference reads enforce byte bounds and key containment", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "imagora-reference-read-"));
+  const previous = snapshotEnv(["LOCAL_STORAGE_DIR"]);
+  try {
+    process.env.LOCAL_STORAGE_DIR = dir;
+    const storage = new FilesystemObjectStorage();
+    const stored = await storage.putObject({
+      key: "reference/test.png",
+      body: "AQID",
+      bodyEncoding: "base64",
+      mimeType: "image/png"
+    });
+    const image = { storageKey: stored.key, publicUrl: stored.publicUrl };
+    assert.deepEqual(await readStoredImage(storage, image, 3), Buffer.from([1, 2, 3]));
+    await assert.rejects(() => readStoredImage(storage, image, 2), /size limit/);
+    await assert.rejects(
+      () => readStoredImage(storage, { ...image, storageKey: "../outside.png" }),
+      /escapes base dir/
+    );
+    await assert.rejects(() => readStoredImage(storage, { ...image, storageKey: "missing.png" }), /ENOENT/);
+  } finally {
+    restoreEnv(previous);
+    assert.equal(join(dir, "..").startsWith(tmpdir()), true);
+    await rm(dir, { recursive: true, force: true });
+  }
+});
 
 test("filesystem storage rejects missing or weak signing secrets in production", () => {
   const previous = snapshotEnv(["NODE_ENV", "LOCAL_STORAGE_SIGNING_SECRET"]);

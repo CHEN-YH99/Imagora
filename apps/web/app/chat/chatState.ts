@@ -1,5 +1,7 @@
 import type { GeneratedImage, Task } from "../../lib/api";
 
+export const CHAT_GENERATED_IMAGE_DRAG_TYPE = "application/x-imagora-generated-image";
+
 export function mergeChatTasks(current: Task[], incoming: Task[]): Task[] {
   const tasks = new Map(current.map((task) => [task.id, task]));
   for (const task of incoming) {
@@ -13,6 +15,16 @@ export function mergeChatTasks(current: Task[], incoming: Task[]): Task[] {
     tasks.set(task.id, task);
   }
   return [...tasks.values()].sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id));
+}
+
+export function buildReferenceImageLabels(tasks: Task[]) {
+  const labels = new Map<string, string>();
+  for (const task of tasks) {
+    if (task.referenceImageId && !labels.has(task.referenceImageId)) {
+      labels.set(task.referenceImageId, `图片${labels.size + 1}`);
+    }
+  }
+  return labels;
 }
 
 export function mergeChatImages(current: GeneratedImage[], incoming: GeneratedImage[], replacedTaskIds: string[] = []) {

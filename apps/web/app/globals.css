@@ -132,14 +132,48 @@ button {
   color: #ffffff;
 }
 
+@property --generation-card-angle {
+  syntax: "<angle>";
+  inherits: false;
+  initial-value: 0deg;
+}
+
 .generation-processing-card {
+  isolation: isolate;
   border: 1px solid color-mix(in srgb, var(--mint) 16%, transparent);
   background: linear-gradient(135deg, color-mix(in srgb, var(--mint) 4%, #101116), #0d1014);
 }
 
+.generation-processing-card::after {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  padding: 1px;
+  background: conic-gradient(
+    from var(--generation-card-angle),
+    transparent 0deg 270deg,
+    color-mix(in srgb, var(--cyan) 55%, transparent) 300deg,
+    var(--cyan) 325deg,
+    var(--mint) 348deg,
+    transparent 360deg
+  );
+  content: "";
+  opacity: 0;
+  pointer-events: none;
+  -webkit-mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+  -webkit-mask-composite: xor;
+  mask-composite: exclude;
+}
+
+.generation-processing-card[data-processing="active"]::after {
+  animation:
+    generation-card-border-turn 3s linear infinite,
+    generation-card-border-pulse 1.8s ease-in-out infinite;
+}
+
 .generation-processing-card[data-processing="active"] {
   border-color: color-mix(in srgb, var(--cyan) 34%, transparent);
-  box-shadow: 0 0 24px color-mix(in srgb, var(--mint) 5%, transparent);
+  animation: generation-card-aura 1.8s ease-in-out infinite;
 }
 
 .generation-processing-card canvas {
@@ -151,6 +185,46 @@ button {
 
 .generation-processing-card[data-processing="idle"] canvas {
   opacity: 0.45;
+}
+
+@keyframes generation-card-aura {
+  0%,
+  100% {
+    box-shadow: 0 0 24px color-mix(in srgb, var(--mint) 5%, transparent);
+  }
+  50% {
+    box-shadow:
+      0 0 12px color-mix(in srgb, var(--cyan) 30%, transparent),
+      0 0 34px color-mix(in srgb, var(--mint) 15%, transparent);
+  }
+}
+
+@keyframes generation-card-border-turn {
+  to {
+    --generation-card-angle: 360deg;
+  }
+}
+
+@keyframes generation-card-border-pulse {
+  0%,
+  100% {
+    opacity: 0.28;
+  }
+  50% {
+    opacity: 0.92;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .generation-processing-card[data-processing="active"] {
+    animation: none;
+    box-shadow: 0 0 24px color-mix(in srgb, var(--mint) 15%, transparent);
+  }
+
+  .generation-processing-card[data-processing="active"]::after {
+    animation: none;
+    opacity: 0.52;
+  }
 }
 
 .generation-ratio-control {

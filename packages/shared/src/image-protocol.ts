@@ -19,6 +19,7 @@ export type ImageRequestField =
 export interface ImageChannelProtocol {
   version: 1;
   generationPath?: string;
+  editPath?: string;
   modelsPath?: string;
   requestEncoding?: "json" | "form";
   responseFormat?: "b64_json" | "url";
@@ -147,6 +148,7 @@ export function parseImageChannelProtocol(value: unknown): ImageChannelProtocol 
   const config = record(value, [
     "version",
     "generationPath",
+    "editPath",
     "modelsPath",
     "requestEncoding",
     "responseFormat",
@@ -157,7 +159,7 @@ export function parseImageChannelProtocol(value: unknown): ImageChannelProtocol 
   ]);
   if (config.version !== 1) throw new Error("接口配置 version 必须是 1。");
   const result: ImageChannelProtocol = { version: 1 };
-  for (const name of ["generationPath", "modelsPath"] as const) {
+  for (const name of ["generationPath", "editPath", "modelsPath"] as const) {
     if (config[name] !== undefined) result[name] = validateImageEndpointPath(config[name] as string);
   }
   if (config.requestEncoding !== undefined) {
@@ -249,6 +251,13 @@ export function parseImageChannelProtocol(value: unknown): ImageChannelProtocol 
     result
   );
   return result;
+}
+
+/** 默认 GPT Image 使用标准文件编辑接口；自定义线路必须明确声明。 */
+export function resolveImageEditPath(upstreamModel: string, protocol?: ImageChannelProtocol): string | undefined {
+  return (
+    protocol?.editPath ?? (!protocol && /^gpt[-_]image(?:[-_]|$)/i.test(upstreamModel) ? "/images/edits" : undefined)
+  );
 }
 
 export function resolveImageProtocolUrl(baseUrl: string, path: string, taskId?: string): string {

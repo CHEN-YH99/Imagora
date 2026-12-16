@@ -1,5 +1,5 @@
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
-import { mkdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, open, rm, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -85,6 +85,20 @@ export class FilesystemObjectStorage implements ObjectStorage {
 
   async getSignedUrl(key: string, expiresInSeconds: number): Promise<string> {
     return this.buildSignedUrl(key, expiresInSeconds);
+  }
+
+  async readObject(key: string, maxBytes: number): Promise<Buffer> {
+    const file = await open(this.resolveKeyPath(key), "r");
+    try {
+      const size = (await file.stat()).size;
+      if (size > maxBytes) throw new Error("Stored image exceeds size limit");
+      const bytes = Buffer.alloc(size + 1);
+      const { bytesRead } = await file.read(bytes, 0, bytes.length, 0);
+      if (bytesRead !== size) throw new Error("Stored image changed while reading");
+      return bytes.subarray(0, size);
+    } finally {
+      await file.close();
+    }
   }
 
   /**
@@ -356,6 +370,46 @@ export class TencentCosStorage implements ObjectStorage {
       "TencentCosStorage delete not implemented yet.\n" +
         "  Reference: https://cloud.tencent.com/document/product/436/64961"
     );
+  }
+}
+
+/** 仅从服务端记录的对象键读取；禁止把客户端 URL 当成图片下载地址。 */
+export async function readStoredImage(
+  storage: ObjectStorage,
+  image: { storageKey: string; publicUrl: string },
+  maxBytes = 5 * 1024 * 1024
+): Promise<Buffer> {
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 1) throw new Error("Invalid image size limit");
+  if (storage instanceof FilesystemObjectStorage) return storage.readObject(image.storageKey, maxBytes);
+  if (storage instanceof InlineDataUrlStorage) {
+    const match = /^data:image[/](?:png|jpeg|webp);base64,([A-Za-z0-9+/=]+)$/.exec(image.publicUrl);
+    if (!match || match[1].length > Math.ceil(maxBytes / 3) * 4) throw new Error("Invalid stored image");
+    const bytes = Buffer.from(match[1], "base64");
+    if (!bytes.length || bytes.length > maxBytes) throw new Error("Stored image exceeds size limit");
+    return bytes;
+  }
+  if (!(storage instanceof S3CompatibleObjectStorage)) throw new Error("Storage image reading is unavailable");
+  const response = await fetch(await storage.getSignedUrl(image.storageKey, 60), {
+    signal: AbortSignal.timeout(30_000),
+    redirect: "error"
+  });
+  if (!response.ok || !response.body) throw new Error("Stored image is unavailable");
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    if (Number(response.headers.get("content-length")) > maxBytes) throw new Error("Stored image exceeds size limit");
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) throw new Error("Stored image exceeds size limit");
+      chunks.push(value);
+    }
+    return Buffer.concat(chunks, total);
+  } finally {
+    await reader.cancel().catch(() => {});
+    reader.releaseLock();
   }
 }
 
