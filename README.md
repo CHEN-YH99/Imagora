@@ -83,9 +83,9 @@ npm install
 # 3. 构建内部依赖包（shared/database 等是 api/web 的依赖，先编译一次）
 npm run build:packages
 
-# 4. 生成环境变量文件
+# 4. 生成本地环境变量文件，并配置仅供本机使用的管理员账号
 cp .env.example .env
-# 直接用默认值即可跑通全链路（见下方“默认能跑到什么程度”）
+# 修改 IMAGORA_BOOTSTRAP_ADMIN_EMAIL 和 IMAGORA_BOOTSTRAP_ADMIN_PASSWORD
 
 # 5. 分别在三个终端启动三个服务
 npm run dev:api       # API 服务   -> http://127.0.0.1:4100
@@ -93,16 +93,16 @@ npm run dev:web       # 前端        -> http://127.0.0.1:3100
 npm run dev:worker    # Worker 任务消费（出图靠它）
 ```
 
-打开 http://127.0.0.1:3100，用内置管理员账号登录：
+打开 http://127.0.0.1:3100，使用以下本地管理员账号登录：
 
-- 邮箱：`admin@imagora.local`
-- 密码：`ChangeMe123!`
+- 邮箱：``
+- 密码：``
 
 > dev 脚本会自动跑 `infra/scripts/dev-preflight.mjs`，清理 Windows 上残留的端口占用和 Prisma 临时文件，无需手动处理。
 
 ### 默认能跑到什么程度
 
-`.env.example` 的默认值全部走本地兜底，clone 后开箱可用：
+本地服务和 Mock 流程可使用 `.env.example` 中的本地兜底配置。首次初始化管理员账号前，仍需按上方说明设置本地邮箱和唯一密码；不要将示例凭据用于公网部署。
 
 | 能力 | 默认表现 |
 |---|---|
