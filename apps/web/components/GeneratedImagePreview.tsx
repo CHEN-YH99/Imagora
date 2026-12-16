@@ -4,7 +4,15 @@ import Link from "next/link";
 import { ImageDialog } from "./ImageDialog";
 import { usePreviewGestures } from "./usePreviewGestures";
 import { ChevronLeft, ChevronRight, Download, Ellipsis, Heart, Info, Sparkles, X, ZoomIn, ZoomOut } from "lucide-react";
-import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type DragEventHandler, type Ref } from "react";
+import {
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type CSSProperties,
+  type DragEventHandler,
+  type Ref
+} from "react";
 import { apiFetch, resolveImageSrc, type GeneratedImage } from "../lib/api";
 
 export function GeneratedImagePreviewButton({

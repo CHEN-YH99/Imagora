@@ -136,9 +136,7 @@ export function ChatComposer({
                 <strong>{composer.referenceBusy ? "正在读取并审核参考图…" : "图生图 · 单张参考图"}</strong>
               )}
               <span>
-                {composer.referenceError ||
-                  composer.referenceImageLabel ||
-                  "参考图暂不可用，请重新上传或移除。"}
+                {composer.referenceError || composer.referenceImageLabel || "参考图暂不可用，请重新上传或移除。"}
               </span>
             </div>
             <button
@@ -295,15 +293,10 @@ export function ChatComposer({
           </button>
         </div>
         {showModelEditingNotice && (
-          <div
-            id="chat-model-capability"
-            className="chat-model-capability"
-            role="status"
-            aria-live="polite"
-          >
+          <div id="chat-model-capability" className="chat-model-capability" role="status" aria-live="polite">
             <span>
-              当前分组「{selectedChannelLabel}」下的「{selectedModelLabel}」不支持图生图。
-              切换支持图生图的模型或 API 线路后即可上传参考图。
+              当前分组「{selectedChannelLabel}」下的「{selectedModelLabel}」不支持图生图。 切换支持图生图的模型或 API
+              线路后即可上传参考图。
             </span>
             {channels.length > 1 && (
               <button type="button" onClick={() => setSettings(true)}>
