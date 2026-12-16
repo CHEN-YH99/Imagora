@@ -42,8 +42,11 @@ export function ImageProtocolEditor({
   } catch {
     /* JSON 编辑期间仍保留文本。 */
   }
-  const update = (patch: Partial<ImageChannelProtocol>) =>
-    onChange(JSON.stringify({ ...(config ?? { version: 1 }), ...patch }, null, 2));
+  const update = (patch: Partial<ImageChannelProtocol>) => {
+    const next = { ...(config ?? { version: 1 }), ...patch };
+    const hasSettings = Object.entries(next).some(([key, value]) => key !== "version" && value !== undefined);
+    onChange(hasSettings ? JSON.stringify(next, null, 2) : "");
+  };
   return (
     <fieldset disabled={disabled} className="grid min-w-0 gap-3 rounded-xl border border-white/15 p-3 sm:grid-cols-2">
       <legend className="px-1 text-sm text-white/75">{label}</legend>
@@ -92,6 +95,16 @@ export function ImageProtocolEditor({
           aria-label={`${label}模型目录路径`}
           value={config?.modelsPath ?? "/models"}
           onChange={(event) => update({ modelsPath: event.target.value })}
+          className="focus-ring min-w-0 rounded-xl border border-white/15 bg-black/20 px-3 py-2"
+        />
+      </label>
+      <label className="grid gap-1.5 text-sm text-white/75 sm:col-span-2">
+        图生图接口路径（可选）
+        <input
+          aria-label={`${label}图生图接口路径`}
+          value={config?.editPath ?? ""}
+          onChange={(event) => update({ editPath: event.target.value || undefined })}
+          placeholder="填写服务商提供的相对路径，以 / 开头"
           className="focus-ring min-w-0 rounded-xl border border-white/15 bg-black/20 px-3 py-2"
         />
       </label>

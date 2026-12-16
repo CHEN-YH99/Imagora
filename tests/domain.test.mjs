@@ -938,7 +938,7 @@ test("openai provider downloads url-only image responses from compatible gateway
   }
 });
 
-test("openai provider refuses reference-image requests until an edits endpoint is explicitly implemented", async () => {
+test("openai provider refuses reference URLs without actual image bytes", async () => {
   const server = createFakeOpenAiServer([
     {
       status: 200,

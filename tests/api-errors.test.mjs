@@ -55,8 +55,14 @@ test("API client preserves validation details and explains prompt length failure
       }),
       "负向提示词最多支持 800 个字符，请精简后重试。"
     );
+    assert.equal(
+      formatApiErrorMessage("VALIDATION_ERROR", "Invalid request payload", 400, {
+        fieldErrors: { protocol: ["接口配置包含不支持的字段。"] }
+      }),
+      "当前服务不支持部分接口配置字段，请核对高级配置或联系管理员更新服务。"
+    );
     for (const invalidDetails of [null, [], { fieldErrors: null }, { fieldErrors: { prompt: "private value" } }, {
-      fieldErrors: { prompt: ["internal private value"] }
+      fieldErrors: { prompt: ["internal private value"], protocol: ["internal private value"] }
     }]) {
       assert.equal(
         formatApiErrorMessage("VALIDATION_ERROR", "Invalid request payload", 400, invalidDetails),
@@ -138,6 +144,9 @@ test("API validation displays reviewed channel errors without exposing upstream 
 
     const channelMessage = "无法发现生图模型，临时 Key 已清除。请检查 Base URL、API Key，以及 /models 返回的模型能力信息。";
     const safeMessages = [
+      "当前模型或线路尚未配置图生图接口，请选择支持图生图的线路和模型。",
+      "此图片暂不能作为参考图，请上传 JPG、PNG 或 WebP 图片。",
+      "无法读取原图，图片可能已失效或超过上传大小限制。",
       channelMessage,
       "页面会话已变化，请重新填写 API Key。",
       "临时会话已关闭，请重新填写 API Key。",
@@ -158,6 +167,7 @@ test("API validation displays reviewed channel errors without exposing upstream 
       assert.equal(formatApiErrorMessage("VALIDATION_ERROR", message, 400), message);
     }
     const configMessage = "生产服务尚未配置共享凭据加密密钥，暂时无法启用。";
+    assert.equal(formatApiErrorMessage("VALIDATION_ERROR", "Reference image has expired", 400), "参考图已过期，请重新上传或移除后重试。");
     assert.equal(formatApiErrorMessage("VALIDATION_ERROR", configMessage, 503), configMessage);
     assert.equal(
       formatApiErrorMessage("VALIDATION_ERROR", "Admin cannot change own status here", 400),

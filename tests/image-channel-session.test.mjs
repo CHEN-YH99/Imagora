@@ -153,7 +153,18 @@ test("temporary image channel API lifecycle", async (t) => {
         version: 1,
         generationPath: "/render",
         responseFormat: "url",
-        result: { path: "data.*.url", format: "url" }
+        extraBody: { async: true },
+        result: { path: "items[0].results[*].url", format: "url" },
+        polling: {
+          path: "/api/image-tasks?ids={taskId}",
+          taskIdPath: "task_id",
+          statusPath: "items[0].status",
+          pendingStatuses: ["queued", "running"],
+          successStatuses: ["success", "partial_success"],
+          failureStatuses: ["failed", "text_review", "cancelled"],
+          intervalMs: 2000,
+          timeoutMs: 300000
+        }
       };
       const input = { name: "configured", baseUrl, apiKey: "test-configured-secret", protocol };
       const invalid = await request("POST", path, undefined, {
@@ -167,11 +178,16 @@ test("temporary image channel API lifecycle", async (t) => {
       const savedSnapshot = imageModelDiscovery.snapshot("configured", "openai:gpt-image-2");
       assert.deepEqual(savedSnapshot.channels[0].protocol, protocol);
       assert.doesNotMatch(JSON.stringify(savedSnapshot), /test-configured-secret/);
-      const edited = await request("PATCH", path + "/configured", undefined, {
-        protocol: { ...protocol, generationPath: "/new-render" }
-      });
+      const editedProtocol = { ...protocol, generationPath: "/new-render", editPath: "/v1/images/edits" };
+      const edited = await request("PATCH", path + "/configured", undefined, { protocol: editedProtocol });
       assert.equal(edited.statusCode, 200, edited.body);
-      assert.equal(edited.json().data.channels[0].protocol.generationPath, "/new-render");
+      assert.deepEqual(edited.json().data.channels[0].protocol, editedProtocol);
+      assert.equal(edited.json().data.channels[0].models[0].supportsImageEditing, true);
+      const invalidEdit = await request("PATCH", path + "/configured", undefined, {
+        protocol: { ...editedProtocol, editPath: "https://other.example/edits" }
+      });
+      assert.equal(invalidEdit.statusCode, 400);
+      assert.deepEqual((await request("GET", path)).json().data.channels[0].protocol, editedProtocol);
       assert.equal(savedSnapshot.channels[0].protocol.generationPath, "/render");
       const reset = await request("PATCH", path + "/configured", undefined, { protocol: null });
       assert.equal(reset.statusCode, 200, reset.body);

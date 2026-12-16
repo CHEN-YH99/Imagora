@@ -13,6 +13,7 @@ export type GenerationDraft = {
   quantity?: number;
   model?: string;
   channel?: string;
+  referenceImageId?: string;
   mode?: "reuse" | "variation";
 };
 
@@ -53,7 +54,7 @@ export function buildGenerateTaskPath(taskId: string): string {
 export function saveGenerationDraft(input: string | GenerationDraft): void {
   const draft = typeof input === "string" ? { prompt: input } : input;
   const normalizedPrompt = draft.prompt.trim();
-  if (!normalizedPrompt || typeof window === "undefined") {
+  if ((!normalizedPrompt && !draft.referenceImageId) || typeof window === "undefined") {
     return;
   }
   sessionStorage.setItem(
@@ -77,7 +78,7 @@ export function consumeGenerationDraft(): GenerationDraft | null {
   }
   try {
     const parsed = JSON.parse(rawDraft) as Partial<GenerationDraft>;
-    if (typeof parsed.prompt !== "string" || !parsed.prompt.trim()) {
+    if (typeof parsed.prompt !== "string" || (!parsed.prompt.trim() && !parsed.referenceImageId)) {
       return null;
     }
     return {

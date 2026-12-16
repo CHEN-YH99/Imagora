@@ -9,6 +9,7 @@ import { Readable } from "node:stream";
 import { createHash } from "node:crypto";
 import type { FastifyReply, FastifyRequest } from "fastify";
 import type { StoreScope } from "@imagora/database";
+import { readStoredImage } from "@imagora/storage";
 import { generationInputSchema, generationRetrySchema, taskBatchQuerySchema } from "../schemas.js";
 import { sessionToken } from "../auth-runtime.js";
 import { createGenerationEventsRuntime } from "../generation-events-runtime.js";
@@ -16,6 +17,8 @@ import {
   createGenerationProgress,
   maxPromptLength,
   generationMetadataFromTask,
+  resolveImageEditPath,
+  type ImageGenerationSnapshot,
   type GenerationTask,
   type Conversation,
   type ReferenceImage,
@@ -36,9 +39,11 @@ export function registerGenerationRoutes(app: ApiRouteApp, context: ApiRouteCont
     envNumber,
     extensionForMime,
     idParamSchema,
+    imageParamSchema,
     inspectReferenceUpload,
     mustFindCreditAccount,
     mustFindOwnReferenceImage,
+    mustFindOwnImage,
     mustFindOwnTask,
     quote,
     randomUUID,
@@ -173,7 +178,7 @@ export function registerGenerationRoutes(app: ApiRouteApp, context: ApiRouteCont
     const userPrompt = input.userPrompt ?? input.prompt;
     const prompt = retry
       ? input.prompt
-      : parent
+      : parent && !input.referenceImageId
         ? `基础图片描述：\n${parent.prompt}\n\n本轮修改要求（与基础描述冲突时，以本轮要求为准）：\n${userPrompt}`
         : userPrompt;
     if (prompt.length > maxPromptLength) {
@@ -186,7 +191,7 @@ export function registerGenerationRoutes(app: ApiRouteApp, context: ApiRouteCont
     try {
       const channel = input.channel ?? imageModelDiscovery.catalog().channel;
       if (channel) {
-        const modelSnapshot = imageModelDiscovery.snapshot(channel, input.model);
+        const modelSnapshot = editableSnapshot(imageModelDiscovery.snapshot(channel, input.model), input);
         return {
           modelSnapshot,
           estimated: quoteImageGeneration({ ...input, model: modelSnapshot.model.modelId, modelSnapshot })
@@ -194,11 +199,26 @@ export function registerGenerationRoutes(app: ApiRouteApp, context: ApiRouteCont
       }
       const { model } = resolveGenerationProviderSelection(input.model);
       quote({ ...input, model });
-      const modelSnapshot = createImageGenerationSnapshot(model);
+      const modelSnapshot = editableSnapshot(createImageGenerationSnapshot(model), input);
       return { modelSnapshot, estimated: quoteImageGeneration({ ...input, model, modelSnapshot }) };
     } catch (error) {
       throw new AppError("VALIDATION_ERROR", error instanceof Error ? error.message : "模型或线路不可用。", 400);
     }
+  }
+
+  function editableSnapshot(snapshot: ImageGenerationSnapshot, input: z.infer<typeof generationInputSchema>) {
+    if (!input.referenceImageId) return snapshot;
+    const channels = snapshot.channels.filter((channel) =>
+      resolveImageEditPath(channel.upstreamModel ?? snapshot.model.upstreamModel, channel.protocol)
+    );
+    if (
+      snapshot.model.provider !== "openai" ||
+      !channels.length ||
+      (snapshot.model.primaryChannel && !channels.some((channel) => channel.name === snapshot.model.primaryChannel))
+    ) {
+      throw new Error("当前模型或线路尚未配置图生图接口，请选择支持图生图的线路和模型。");
+    }
+    return { ...snapshot, channels };
   }
 
   app.get("/api/generation/models", async (request, reply) => {
@@ -220,6 +240,11 @@ export function registerGenerationRoutes(app: ApiRouteApp, context: ApiRouteCont
     assertFeatureEnabled("generation");
     const { user } = await requireSession(request);
     const input = generationInputSchema.parse(request.body);
+    if (input.referenceImageId) {
+      await store.updateScoped({ referenceImages: { ids: [input.referenceImageId] } }, (data) =>
+        mustFindOwnReferenceImage(data, user.id, input.referenceImageId)
+      );
+    }
     await refreshManagedImageChannels();
     const estimatedCost = withRequestImageChannels(
       request,
@@ -326,8 +351,8 @@ export function registerGenerationRoutes(app: ApiRouteApp, context: ApiRouteCont
       );
       if (duplicate) return { input, safetyInput: null };
       input = resolveChatInput(data, user.id, input, retry);
-      resolveForPage(input);
       if (input.referenceImageId) mustFindOwnReferenceImage(data, user.id, input.referenceImageId);
+      resolveForPage(input);
       return { input, safetyInput: generationSafetyInput(data, input) };
     });
     const safety = prepared.safetyInput ? await safetyProvider.checkText(prepared.safetyInput) : null;
@@ -485,6 +510,57 @@ export function registerGenerationRoutes(app: ApiRouteApp, context: ApiRouteCont
     assertFeatureEnabled("uploads");
     const { user } = await requireSession(request);
     const input = referenceUploadSchema.parse(request.body);
+    return persistReferenceUpload(request, reply, user.id, input);
+  });
+
+  async function referenceWithPreview(image: ReferenceImage) {
+    return {
+      ...image,
+      publicUrl: image.publicUrl.startsWith("data:")
+        ? image.publicUrl
+        : await storage.getSignedUrl(image.storageKey, 3600)
+    };
+  }
+
+  app.get("/api/uploads/reference-images/:referenceImageId", async (request, reply) => {
+    const { user } = await requireSession(request);
+    const { referenceImageId } = z.object({ referenceImageId: z.string().min(1).max(120) }).parse(request.params);
+    const image = await store.updateScoped(
+      { referenceImages: { ids: [referenceImageId] } },
+      (data) => mustFindOwnReferenceImage(data, user.id, referenceImageId) as ReferenceImage
+    );
+    reply.header("Cache-Control", "no-store");
+    return envelope(request, { referenceImage: await referenceWithPreview(image) });
+  });
+
+  app.post("/api/images/:imageId/reference", async (request, reply) => {
+    assertFeatureEnabled("uploads");
+    const { user } = await requireSession(request);
+    const { imageId } = imageParamSchema.parse(request.params);
+    const result = await store.readImages({ userId: user.id, imageId, offset: 0, limit: 1 });
+    const image = mustFindOwnImage(result, user.id, imageId);
+    if (image.safetyStatus !== "PASSED" || !["image/png", "image/jpeg", "image/webp"].includes(image.mimeType)) {
+      throw new AppError("VALIDATION_ERROR", "此图片暂不能作为参考图，请上传 JPG、PNG 或 WebP 图片。", 400);
+    }
+    let bytes: Buffer;
+    try {
+      bytes = await readStoredImage(storage, image, envNumber("UPLOAD_MAX_BYTES", 5 * 1024 * 1024));
+    } catch {
+      throw new AppError("VALIDATION_ERROR", "无法读取原图，图片可能已失效或超过上传大小限制。", 400);
+    }
+    return persistReferenceUpload(request, reply, user.id, {
+      fileName: `image-${image.id}.${extensionForMime(image.mimeType)}`,
+      mimeType: image.mimeType as ReferenceImage["mimeType"],
+      contentBase64: bytes.toString("base64")
+    });
+  });
+
+  async function persistReferenceUpload(
+    request: FastifyRequest,
+    reply: FastifyReply,
+    userId: string,
+    input: { fileName: string; mimeType: ReferenceImage["mimeType"]; contentBase64: string }
+  ) {
     const upload = inspectReferenceUpload(input);
     const safety = await safetyProvider.checkImage({ mimeType: upload.mimeType, bytes: upload.contentBase64 });
 
@@ -493,7 +569,7 @@ export function registerGenerationRoutes(app: ApiRouteApp, context: ApiRouteCont
       await store.updateScoped({ safetyEvents: "append" }, (data) => {
         data.safetyEvents.push({
           id: randomUUID(),
-          userId: user.id,
+          userId,
           targetType: "UPLOAD_IMAGE",
           targetId: upload.contentHash,
           status: safety.status,
@@ -513,12 +589,12 @@ export function registerGenerationRoutes(app: ApiRouteApp, context: ApiRouteCont
     }
 
     const scope = {
-      referenceImages: { content: { userId: user.id, hash: upload.contentHash } }
+      referenceImages: { content: { userId, hash: upload.contentHash } }
     } satisfies StoreScope;
     const findReusable = (data: StoreData) =>
       data.referenceImages.find(
         (image) =>
-          image.userId === user.id &&
+          image.userId === userId &&
           image.contentHash === upload.contentHash &&
           !image.deletedAt &&
           image.safetyStatus === "PASSED" &&
@@ -528,10 +604,10 @@ export function registerGenerationRoutes(app: ApiRouteApp, context: ApiRouteCont
       assertFeatureEnabled("uploads");
       return findReusable(data);
     });
-    if (existing) return envelope(request, { referenceImage: existing, duplicate: true });
+    if (existing) return envelope(request, { referenceImage: await referenceWithPreview(existing), duplicate: true });
 
     const id = randomUUID();
-    const key = `reference/${user.id}/${id}.${extensionForMime(upload.mimeType)}`;
+    const key = `reference/${userId}/${id}.${extensionForMime(upload.mimeType)}`;
     const discardUpload = async (storageKey: string) => {
       try {
         await storage.deleteObject(storageKey);
@@ -555,7 +631,7 @@ export function registerGenerationRoutes(app: ApiRouteApp, context: ApiRouteCont
         const now = new Date().toISOString();
         const referenceImage: ReferenceImage = {
           id,
-          userId: user.id,
+          userId,
           storageKey: stored.key,
           publicUrl: stored.publicUrl,
           originalFileName: input.fileName,
@@ -589,8 +665,11 @@ export function registerGenerationRoutes(app: ApiRouteApp, context: ApiRouteCont
     }
     if (!result.created) await discardUpload(stored.key);
     if (result.created) reply.status(201);
-    return envelope(request, { referenceImage: result.referenceImage, duplicate: !result.created });
-  });
+    return envelope(request, {
+      referenceImage: await referenceWithPreview(result.referenceImage),
+      duplicate: !result.created
+    });
+  }
 
   app.get("/api/generation/tasks", async (request) => {
     const { user } = await requireSession(request);

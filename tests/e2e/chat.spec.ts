@@ -51,7 +51,16 @@ function image(value: Task): GeneratedImage {
 
 async function setup(
   page: Page,
-  options: { lostResponse?: boolean; active?: boolean; blocked?: boolean; configuredCatalog?: boolean } = {}
+  options: {
+    lostResponse?: boolean;
+    active?: boolean;
+    blocked?: boolean;
+    configuredCatalog?: boolean;
+    editing?: boolean;
+    referenceInHistory?: boolean;
+    unsupportedPrimary?: boolean;
+    expiredReference?: boolean;
+  } = {}
 ) {
   const conversations: Conversation[] = [
     {
@@ -74,6 +83,23 @@ async function setup(
     images.shift();
   }
   const submitted: Record<string, unknown>[] = [];
+  const uploads: Record<string, unknown>[] = [];
+  const references = new Map<string, Record<string, unknown>>();
+  const referenceUrl = "data:image/png;base64," + referenceFile().buffer.toString("base64");
+  if (options.referenceInHistory) {
+    tasks[0].referenceImageId = "reference-history";
+    references.set("reference-history", {
+      id: "reference-history",
+      publicUrl: referenceUrl,
+      originalFileName: "历史参考图.png",
+      mimeType: "image/png",
+      fileSize: 100,
+      width: 1,
+      height: 1,
+      createdAt: now,
+      expiresAt: "2099-01-01T00:00:00Z"
+    });
+  }
   const quotes: Record<string, unknown>[] = [];
   let lose = options.lostResponse;
   let polls = 0;
@@ -86,6 +112,31 @@ async function setup(
     const ok = (data: unknown) =>
       route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ data }) });
     if (path.endsWith("/events")) return route.abort();
+    if (path === "/api/uploads/reference-images" || path.endsWith("/reference")) {
+      uploads.push(body);
+      const referenceImage = {
+        id: "reference-" + uploads.length,
+        publicUrl: referenceUrl,
+        originalFileName: body.fileName ?? "generated.png",
+        mimeType: "image/png",
+        fileSize: 100,
+        width: 1,
+        height: 1,
+        createdAt: now,
+        expiresAt: "2099-01-01T00:00:00Z"
+      };
+      references.set(referenceImage.id, referenceImage);
+      return ok({ referenceImage });
+    }
+    if (path.startsWith("/api/uploads/reference-images/")) {
+      if (options.expiredReference)
+        return route.fulfill({
+          status: 400,
+          contentType: "application/json",
+          body: JSON.stringify({ error: { code: "VALIDATION_ERROR", message: "Reference image has expired" } })
+        });
+      return ok({ referenceImage: references.get(path.split("/").at(-1)!) });
+    }
     if (path === "/api/auth/me")
       return ok({
         user: {
@@ -108,7 +159,9 @@ async function setup(
             label: "图像模型",
             qualities: ["standard"],
             aspectRatios: ["1:1", "16:9"],
-            maxQuantity: 4
+            maxQuantity: 4,
+            supportsImageEditing:
+              Boolean(options.editing) && (!options.unsupportedPrimary || url.searchParams.get("channel") === "backup")
           },
           ...(options.configuredCatalog
             ? [
@@ -117,7 +170,8 @@ async function setup(
                   label: "备用图像模型",
                   qualities: ["standard"],
                   aspectRatios: ["1:1", "16:9"],
-                  maxQuantity: 4
+                  maxQuantity: 4,
+                  supportsImageEditing: Boolean(options.editing)
                 }
               ]
             : [])
@@ -189,6 +243,7 @@ async function setup(
         ...task(`task-${tasks.length + 1}`, conversationId, body.userPrompt),
         clientRequestId: body.clientRequestId,
         parentTaskId: body.parentTaskId,
+        referenceImageId: body.referenceImageId,
         createdAt: new Date(Date.parse(now) + tasks.length * 1000).toISOString(),
         status: options.active ? ("RUNNING" as const) : ("SUCCEEDED" as const)
       };
@@ -220,6 +275,9 @@ async function setup(
       return ok({ imageId: value.id, favorite: value.favorite });
     }
     if (path.endsWith("/preview-url")) return ok({ url: imageUrl });
+    if (path.startsWith("/api/images/") && method === "GET") {
+      return ok({ image: images.find((item) => item.id === path.split("/").at(-1)) });
+    }
     if (path === "/api/users/me/safety-events")
       return ok({
         events: options.blocked
@@ -244,8 +302,175 @@ async function setup(
         : ok({ appeals: [] });
     return ok({});
   });
-  return { tasks, submitted, quotes, conversations, images };
+  return { tasks, submitted, quotes, conversations, images, uploads, references };
 }
+
+const referenceFile = (name = "reference.png") => ({
+  name,
+  mimeType: "image/png",
+  buffer: Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAACXBIWXMAAAPoAAAD6AG1e1JrAAAADElEQVQImWP4//8/AAX+Av5Y8msOAAAAAElFTkSuQmCC",
+    "base64"
+  )
+});
+
+test("参考图上传预览、更换、刷新恢复和移除都不触发生图", async ({ page }, testInfo) => {
+  const state = await setup(page, { editing: true });
+  await page.goto("/chat");
+  await expect(page.getByRole("button", { name: "上传参考图" })).toBeEnabled();
+  await page.locator("input[type=file]").setInputFiles(referenceFile());
+  await expect(page.getByRole("button", { name: "预览参考图" })).toBeVisible();
+  await expect
+    .poll(() => page.locator(".chat-reference img").evaluate((image: HTMLImageElement) => image.naturalWidth))
+    .toBeGreaterThan(0);
+  await page.getByRole("button", { name: "预览参考图" }).click();
+  await expect(page.getByRole("dialog", { name: "参考图预览" })).toBeVisible();
+  await page.keyboard.press("Escape");
+  await page.locator("input[type=file]").setInputFiles(referenceFile("replacement.png"));
+  await expect(page.getByText("图片1", { exact: true })).toBeVisible();
+  await page.reload();
+  await expect(page.getByText("图片1", { exact: true })).toBeVisible();
+  await page.screenshot({ path: testInfo.outputPath("image-edit-reference.png") });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(page.getByRole("button", { name: "预览参考图" })).toBeVisible();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+  await page.screenshot({ path: testInfo.outputPath("image-edit-reference-mobile.png") });
+  await page.getByRole("button", { name: "移除参考图" }).click();
+  await expect(page.getByRole("button", { name: "预览参考图" })).toHaveCount(0);
+  expect(state.uploads).toHaveLength(2);
+  expect(state.submitted).toHaveLength(0);
+});
+
+test("聊天历史显示参考图，填入图标同时恢复原图和提示词", async ({ page }) => {
+  await setup(page, { editing: true, referenceInHistory: true });
+  await page.goto("/chat/conversation-existing");
+  const turn = page.locator('[data-task-id="task-existing"]');
+  const historyReference = turn.locator(".chat-reference-message img");
+  await expect(historyReference).toBeVisible();
+  await expect
+    .poll(() => historyReference.evaluate((image: HTMLImageElement) => image.naturalWidth))
+    .toBeGreaterThan(0);
+  await expect(turn.getByText("图片1")).toBeVisible();
+
+  await turn.getByRole("button", { name: "填入提示词并恢复参考图" }).click();
+  await expect(page.getByLabel("图片描述")).toHaveValue("银色相机的产品摄影，柔和自然光");
+  await expect(page.getByRole("button", { name: "预览参考图" })).toBeVisible();
+  await expect(page.getByText("图片1")).toHaveCount(2);
+});
+
+test("不支持图生图的线路禁止提交，切换支持线路后携带参考图发送", async ({ page }) => {
+  const state = await setup(page, { editing: true, configuredCatalog: true, unsupportedPrimary: true });
+  await page.goto("/chat");
+  await expect(page.getByRole("button", { name: "上传参考图" })).toBeEnabled();
+  await page.locator("input[type=file]").setInputFiles(referenceFile());
+  await page.getByRole("textbox", { name: "图片描述" }).fill("改蓝色");
+  const send = page.getByRole("button", { name: "发送生成" });
+  const warning = page.locator(".chat-reference").getByText(/不支持图生图/);
+  await expect(warning).toBeVisible();
+  await expect(send).toBeDisabled();
+  await expect(send).toHaveAccessibleDescription(/不支持图生图/);
+  await page.getByRole("button", { name: "切换线路" }).click();
+  await page.getByLabel("API 线路", { exact: true }).selectOption("backup");
+  await expect(warning).toHaveCount(0);
+  await expect(send).toBeEnabled();
+  await send.click();
+  await expect.poll(() => state.submitted.length).toBe(1);
+  expect(state.submitted[0].referenceImageId).toBe("reference-1");
+  expect(state.submitted[0].prompt).toBe("改蓝色");
+  expect(state.submitted[0].channel).toBe("backup");
+  await expect(page.getByRole("button", { name: "移除参考图" })).toHaveCount(0);
+});
+
+test("不支持图生图时移除参考图可恢复文生图，模型能力更新后可保留参考图生成", async ({ page }) => {
+  const options = { editing: true, configuredCatalog: true, unsupportedPrimary: true };
+  const state = await setup(page, options);
+  await page.goto("/chat");
+  const send = page.getByRole("button", { name: "发送生成" });
+  const input = page.locator("input[type=file]");
+  await page.getByRole("textbox", { name: "图片描述" }).fill("蓝色的海边小屋");
+  await expect(send).toBeEnabled();
+  await input.setInputFiles(referenceFile());
+  await expect(send).toHaveAccessibleDescription(/不支持图生图/);
+  await expect(send).toBeDisabled();
+  await page.getByRole("button", { name: "移除参考图" }).click();
+  await expect(send).toBeEnabled();
+  await input.setInputFiles(referenceFile());
+  await expect(send).toHaveAccessibleDescription(/不支持图生图/);
+  expect(state.quotes.some((quote) => quote.referenceImageId)).toBe(false);
+  options.unsupportedPrimary = false;
+  await page.evaluate(() => window.dispatchEvent(new Event("imagora:image-channel-catalog-changed")));
+  await expect(send).toBeEnabled();
+  await expect(page.getByRole("button", { name: "切换线路" })).toHaveCount(0);
+  expect(state.quotes.at(-1)).toMatchObject({ channel: "primary", referenceImageId: "reference-2" });
+  expect(state.submitted).toHaveLength(0);
+});
+
+test("已有作品可作为参考图编辑，过期草稿必须重新选择或移除", async ({ page }) => {
+  const state = await setup(page, { editing: true, expiredReference: true });
+  await page.goto("/chat/conversation-existing");
+  await page.getByRole("button", { name: "基于此图编辑" }).click();
+  await expect(page.getByRole("button", { name: "预览参考图" })).toBeVisible();
+  expect(state.uploads).toHaveLength(1);
+  await page.getByRole("textbox", { name: "图片描述" }).fill("改成蓝色机身");
+  await page.reload();
+  await expect(page.getByText(/参考图已过期/).first()).toBeVisible();
+  await expect(page.getByRole("button", { name: "发送生成" })).toBeDisabled();
+  await page.getByRole("button", { name: "移除参考图" }).click();
+  await expect(page.getByRole("button", { name: "发送生成" })).toBeEnabled();
+  expect(state.submitted).toHaveLength(0);
+});
+
+test("粘贴和拖拽接受单图，多图与错误格式明确拒绝", async ({ page }) => {
+  const state = await setup(page, { editing: true });
+  await page.goto("/chat");
+  await expect(page.getByRole("button", { name: "上传参考图" })).toBeEnabled();
+  await page
+    .locator("input[type=file]")
+    .setInputFiles({ name: "bad.txt", mimeType: "text/plain", buffer: Buffer.from("not an image") });
+  await expect(page.getByText(/参考图仅支持/).first()).toBeVisible();
+  await page.getByRole("button", { name: "移除参考图" }).click();
+  const png = referenceFile().buffer.toString("base64");
+  await page.getByRole("textbox", { name: "图片描述" }).evaluate((element, bytes) => {
+    const data = new DataTransfer();
+    data.items.add(
+      new File([Uint8Array.from(atob(bytes), (c) => c.charCodeAt(0))], "pasted.png", { type: "image/png" })
+    );
+    element.dispatchEvent(new ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true }));
+  }, png);
+  await expect(page.getByText("图片1", { exact: true })).toBeVisible();
+  await page.locator(".chat-composer").evaluate((element, bytes) => {
+    const data = new DataTransfer();
+    data.items.add(
+      new File([Uint8Array.from(atob(bytes), (c) => c.charCodeAt(0))], "dropped.png", { type: "image/png" })
+    );
+    element.dispatchEvent(new DragEvent("drop", { dataTransfer: data, bubbles: true, cancelable: true }));
+  }, png);
+  await expect(page.getByText("图片1", { exact: true })).toBeVisible();
+  await page.locator(".chat-composer").evaluate((element) => {
+    const data = new DataTransfer();
+    data.items.add(new File(["a"], "one.png", { type: "image/png" }));
+    data.items.add(new File(["b"], "two.png", { type: "image/png" }));
+    element.dispatchEvent(new DragEvent("drop", { dataTransfer: data, bubbles: true, cancelable: true }));
+  });
+  await expect(page.getByText(/首期仅支持单张参考图/).first()).toBeVisible();
+  expect(state.uploads).toHaveLength(2);
+  expect(state.submitted).toHaveLength(0);
+});
+
+test("图片详情页编辑会读取真实原图并带到聊天草稿", async ({ page }) => {
+  const state = await setup(page, { editing: true });
+  await page.goto("/images/image-task-existing");
+  await page.getByRole("button", { name: "基于此图编辑" }).click();
+  await expect(page).toHaveURL(/[/]chat[?]/);
+  await expect(page.getByRole("button", { name: "预览参考图" })).toBeVisible();
+  await expect(page.getByRole("textbox", { name: "图片描述" })).toHaveValue("");
+  await page.getByRole("textbox", { name: "图片描述" }).fill("蓝色机身");
+  await expect(page.getByRole("button", { name: "发送生成" })).toBeEnabled();
+  await page.getByRole("button", { name: "发送生成" }).click();
+  await expect.poll(() => state.submitted.length).toBe(1);
+  expect(state.submitted[0].referenceImageId).toBe("reference-1");
+  expect(state.uploads).toHaveLength(1);
+});
 
 test("提示词悬停显示四个操作，复制和填入不触发生图", async ({ page }, testInfo) => {
   const state = await setup(page);

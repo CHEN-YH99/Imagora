@@ -14,6 +14,7 @@ export interface ImageModelOption {
   aspectRatios: string[];
   aspectRatioSource?: "documented" | "upstream" | "configured" | "unverified";
   maxQuantity: number;
+  supportsImageEditing?: boolean;
   group?: string;
   creditMultiplier?: 1 | 2;
   resolution?: "standard" | "4k";

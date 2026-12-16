@@ -13,7 +13,7 @@ import { GenerationTurn } from "./GenerationTurn";
 import { ChatDialog } from "./ChatDialog";
 import { useChatComposer } from "./useChatComposer";
 import { useChatSession } from "./useChatSession";
-import { mergeChatImages } from "./chatState";
+import { buildReferenceImageLabels, mergeChatImages } from "./chatState";
 import { SafetyAppeal } from "./SafetyAppeal";
 
 const HistoryLibrary = dynamic(() => import("../history/HistoryLibrary"), {
@@ -54,6 +54,7 @@ function Workspace({ conversationId, legacyTaskId }: { conversationId: string | 
   const previousHeight = useRef<number | null>(null);
   const thread = session.thread;
   const title = thread.conversation?.title ?? (legacyTaskId ? "历史创作" : "新建对话");
+  const referenceImageLabels = buildReferenceImageLabels(thread.tasks);
 
   useLayoutEffect(() => {
     const element = viewport.current;
@@ -232,9 +233,13 @@ function Workspace({ conversationId, legacyTaskId }: { conversationId: string | 
                 <GenerationTurn
                   key={task.id}
                   task={task}
+                  referenceImageLabel={
+                    task.referenceImageId ? referenceImageLabels.get(task.referenceImageId) : undefined
+                  }
                   images={thread.images.filter((image) => image.taskId === task.id)}
                   onPreview={setPreview}
                   onReuse={composer.reuse}
+                  onEditImage={composer.editImage}
                   onRetry={(value) => void composer.submit(value)}
                   onFill={composer.fillPrompt}
                   onResend={composer.resend}

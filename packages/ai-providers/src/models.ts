@@ -1,5 +1,6 @@
 import {
   aspectRatios as supportedAspectRatios,
+  resolveImageEditPath,
   type AspectRatio,
   type Quality,
   type ProviderModelConfig,
@@ -17,6 +18,7 @@ export interface PublicImageModel {
   aspectRatios: AspectRatio[];
   aspectRatioSource?: ProviderModelConfig["aspectRatioSource"];
   maxQuantity: number;
+  supportsImageEditing: boolean;
   group?: string;
   creditMultiplier?: 1 | 2;
   resolution?: "standard" | "4k";
@@ -140,7 +142,7 @@ export function resolveModelChannels(model: ProviderModelConfig, channels: Image
   });
 }
 
-export function publicImageModel(model: ProviderModelConfig): PublicImageModel {
+export function publicImageModel(model: ProviderModelConfig, channels: ImageChannelConfig[] = []): PublicImageModel {
   return {
     id: model.modelId,
     label: model.label,
@@ -148,6 +150,11 @@ export function publicImageModel(model: ProviderModelConfig): PublicImageModel {
     aspectRatios: [...model.aspectRatios],
     ...(model.aspectRatioSource ? { aspectRatioSource: model.aspectRatioSource } : {}),
     maxQuantity: model.maxQuantity,
+    supportsImageEditing:
+      model.provider !== "mock" &&
+      channels.some((channel) =>
+        Boolean(resolveImageEditPath(channel.upstreamModel ?? model.upstreamModel, channel.protocol))
+      ),
     ...(model.group ? { group: model.group } : {}),
     ...(model.creditMultiplier ? { creditMultiplier: model.creditMultiplier } : {}),
     ...(model.resolution ? { resolution: model.resolution } : {})

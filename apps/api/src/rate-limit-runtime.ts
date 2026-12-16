@@ -85,7 +85,7 @@ export const rateLimitRules: RateLimitRule[] = [
   {
     id: "reference-upload",
     method: "POST",
-    pattern: /^\/api\/uploads\/reference-images$/,
+    pattern: /^[/]api[/](?:uploads[/]reference-images|images[/][^/]+[/]reference)$/,
     max: envNumber("RATE_LIMIT_UPLOAD_MAX", 20)
   },
   {

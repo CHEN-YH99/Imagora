@@ -419,7 +419,9 @@ export class ImageModelDiscovery {
       selected.models[0]?.modelId ??
       null;
     return {
-      models: selected.models.map(publicImageModel),
+      models: selected.models.map((model) =>
+        publicImageModel(model, selected.channel ? resolveModelChannels(model, [selected.channel]) : [])
+      ),
       defaultModel,
       channel: selected.channel?.name ?? null,
       defaultChannel: selected.primary?.name ?? null,

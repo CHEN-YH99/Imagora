@@ -1,21 +1,32 @@
 "use client";
 
 import Link from "next/link";
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ClipboardPaste, Copy, Download, Heart, Pencil, RotateCcw, Sparkles } from "lucide-react";
 import { toast } from "sonner";
-import { apiFetch, downloadGeneratedImage, formatCredits, type GeneratedImage, type Task } from "../../lib/api";
+import {
+  apiFetch,
+  downloadGeneratedImage,
+  formatCredits,
+  getReferenceImage,
+  resolveImageSrc,
+  type GeneratedImage,
+  type ReferenceImage,
+  type Task
+} from "../../lib/api";
 import { GeneratedImagePreviewButton } from "../../components/GeneratedImagePreview";
 import { GenerationProcessingPlaceholder, GenerationTaskActivity } from "../generate/components/GenerationProgress";
 import { resolvePendingImageIndexes } from "../generate/generationState";
-import { isActiveChatTask } from "./chatState";
+import { CHAT_GENERATED_IMAGE_DRAG_TYPE, isActiveChatTask } from "./chatState";
 import { SafetyAppeal } from "./SafetyAppeal";
 
 export function GenerationTurn({
   task,
+  referenceImageLabel,
   images,
   onPreview,
   onReuse,
+  onEditImage,
   onRetry,
   onFill,
   onResend,
@@ -25,11 +36,13 @@ export function GenerationTurn({
   submitting
 }: {
   task: Task;
+  referenceImageLabel?: string;
   images: GeneratedImage[];
   onPreview: (image: GeneratedImage) => void;
   onReuse: (task: Task) => void;
+  onEditImage: (imageId: string, task: Task) => Promise<void>;
   onRetry: (task: Task) => void;
-  onFill: (prompt: string) => void;
+  onFill: (prompt: string, referenceImageId?: string) => void | Promise<void>;
   onResend: (task: Task, prompt: string) => Promise<boolean>;
   onImageChange: (image: GeneratedImage) => void;
   onError: (message: string) => void;
@@ -59,11 +72,17 @@ export function GenerationTurn({
     <article className="chat-turn" data-task-id={task.id}>
       <PromptMessage
         prompt={task.userPrompt || task.prompt}
+        referenceImageId={task.referenceImageId}
+        referenceImageLabel={referenceImageLabel}
         busy={busy}
         submitting={submitting}
         working={Boolean(working)}
         onCopy={copyPrompt}
-        onFill={onFill}
+        onFill={(prompt, referenceImageId) =>
+          run("fill", async () => {
+            await onFill(prompt, referenceImageId);
+          })
+        }
         onResend={(prompt) => run("resend", () => onResend(task, prompt))}
       />
       <div className="chat-reply">
@@ -73,7 +92,13 @@ export function GenerationTurn({
           </span>
           <span>Imagora</span>
           <span className="chat-muted">
-            {task.retryOfTaskId ? "重新生成" : task.parentTaskId ? "继续创作" : "图片创作"}
+            {task.referenceImageId
+              ? "参考图编辑"
+              : task.retryOfTaskId
+                ? "重新生成"
+                : task.parentTaskId
+                  ? "继续创作"
+                  : "图片创作"}
           </span>
         </div>
         <GenerationTaskActivity task={task} images={images} quantity={task.quantity} />
@@ -85,6 +110,12 @@ export function GenerationTurn({
                 alt={`${task.userPrompt || task.prompt} · 第 ${index + 1} 张`}
                 ariaLabel={`预览第 ${index + 1} 张图片`}
                 onOpen={() => onPreview(image)}
+                draggable={!busy && !submitting}
+                onDragStart={(event) => {
+                  event.dataTransfer.effectAllowed = "copy";
+                  event.dataTransfer.setData(CHAT_GENERATED_IMAGE_DRAG_TYPE, image.id);
+                }}
+                title={!busy && !submitting ? "拖动到提示词输入框，设为参考图" : undefined}
                 imageClassName="object-contain"
               />
               <div className="chat-image-actions">
@@ -112,6 +143,13 @@ export function GenerationTurn({
                   {image.favorite ? "已收藏" : "收藏"}
                 </button>
                 <Link href={`/images/${image.id}`}>详情</Link>
+                <button
+                  disabled={busy || submitting || Boolean(working)}
+                  onClick={() => void run(`edit:${image.id}`, () => onEditImage(image.id, task))}
+                >
+                  <Pencil size={14} />
+                  基于此图编辑
+                </button>
               </div>
             </div>
           ))}
@@ -180,6 +218,8 @@ export function GenerationTurn({
 
 function PromptMessage({
   prompt,
+  referenceImageId,
+  referenceImageLabel = "图片1",
   busy,
   submitting,
   working,
@@ -188,16 +228,49 @@ function PromptMessage({
   onResend
 }: {
   prompt: string;
+  referenceImageId?: string | null;
+  referenceImageLabel?: string;
   busy: boolean;
   submitting: boolean;
   working: boolean;
   onCopy: () => Promise<unknown>;
-  onFill: (prompt: string) => void;
+  onFill: (prompt: string, referenceImageId?: string) => void | Promise<void>;
   onResend: (prompt: string) => Promise<boolean | undefined>;
 }) {
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState(prompt);
+  const [referenceImage, setReferenceImage] = useState<ReferenceImage | null>(null);
+  const [referenceLoading, setReferenceLoading] = useState(Boolean(referenceImageId));
+  const [referenceUnavailable, setReferenceUnavailable] = useState(false);
+  const [referencePreviewFailed, setReferencePreviewFailed] = useState(false);
   const editButton = useRef<HTMLButtonElement>(null);
+
+  useEffect(() => {
+    let current = true;
+    setReferenceImage(null);
+    setReferencePreviewFailed(false);
+    setReferenceUnavailable(false);
+    if (!referenceImageId) {
+      setReferenceLoading(false);
+      return () => {
+        current = false;
+      };
+    }
+    setReferenceLoading(true);
+    void getReferenceImage(referenceImageId)
+      .then((image) => {
+        if (current) setReferenceImage(image);
+      })
+      .catch(() => {
+        if (current) setReferenceUnavailable(true);
+      })
+      .finally(() => {
+        if (current) setReferenceLoading(false);
+      });
+    return () => {
+      current = false;
+    };
+  }, [referenceImageId]);
 
   function closeEditor(focusComposer = false) {
     setEditing(false);
@@ -206,6 +279,27 @@ function PromptMessage({
       else editButton.current?.focus();
     });
   }
+
+  const referencePreview = referenceImageId ? (
+    <div className="chat-reference-message" role="group" aria-label={`本轮参考图：${referenceImageLabel}`}>
+      {referenceImage && !referencePreviewFailed ? (
+        <img
+          src={resolveImageSrc(referenceImage.publicUrl) ?? undefined}
+          alt={`参考图 ${referenceImageLabel}`}
+          onError={() => setReferencePreviewFailed(true)}
+        />
+      ) : (
+        <span role="status">
+          {referenceLoading
+            ? "正在加载参考图…"
+            : referenceUnavailable || referencePreviewFailed
+              ? "参考图暂不可用，请重新上传。"
+              : ""}
+        </span>
+      )}
+      {referenceImage && <span className="chat-reference-message-name">{referenceImageLabel}</span>}
+    </div>
+  ) : null;
 
   return (
     <div className={`chat-user-message chat-prompt-message${editing ? " is-editing" : ""}`}>
@@ -248,51 +342,54 @@ function PromptMessage({
         <button
           type="button"
           className="chat-icon"
-          aria-label="填入输入框"
-          title="填入输入框"
+          aria-label={referenceImageId ? "填入提示词并恢复参考图" : "填入输入框"}
+          title={referenceImageId ? "填入提示词并恢复参考图" : "填入输入框"}
           disabled={working || submitting || editing}
-          onClick={() => onFill(prompt)}
+          onClick={() => void onFill(prompt, referenceImageId ?? undefined)}
         >
           <ClipboardPaste size={18} />
         </button>
       </div>
-      {editing ? (
-        <form
-          className="chat-prompt-editor"
-          onSubmit={(event) => {
-            event.preventDefault();
-            void onResend(draft).then((sent) => {
-              if (sent) closeEditor(true);
-            });
-          }}
-        >
-          <textarea
-            autoFocus
-            aria-label="编辑提示词"
-            value={draft}
-            rows={4}
-            maxLength={7000}
-            disabled={working || submitting}
-            onChange={(event) => setDraft(event.target.value)}
-            onKeyDown={(event) => {
-              if (event.key === "Escape" && !event.nativeEvent.isComposing && !working && !submitting) {
-                event.preventDefault();
-                closeEditor();
-              }
+      <div className={"chat-prompt-content" + (editing ? " is-editing" : "")}>
+        {referencePreview}
+        {editing ? (
+          <form
+            className="chat-prompt-editor"
+            onSubmit={(event) => {
+              event.preventDefault();
+              void onResend(draft).then((sent) => {
+                if (sent) closeEditor(true);
+              });
             }}
-          />
-          <div className="chat-prompt-edit-actions">
-            <button type="button" disabled={working || submitting} onClick={() => closeEditor()}>
-              取消
-            </button>
-            <button className="chat-prompt-confirm" disabled={busy || submitting || working || !draft.trim()}>
-              {working || submitting ? "正在发送…" : "确认并生图"}
-            </button>
-          </div>
-        </form>
-      ) : (
-        <p>{prompt}</p>
-      )}
+          >
+            <textarea
+              autoFocus
+              aria-label="编辑提示词"
+              value={draft}
+              rows={4}
+              maxLength={7000}
+              disabled={working || submitting}
+              onChange={(event) => setDraft(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === "Escape" && !event.nativeEvent.isComposing && !working && !submitting) {
+                  event.preventDefault();
+                  closeEditor();
+                }
+              }}
+            />
+            <div className="chat-prompt-edit-actions">
+              <button type="button" disabled={working || submitting} onClick={() => closeEditor()}>
+                取消
+              </button>
+              <button className="chat-prompt-confirm" disabled={busy || submitting || working || !draft.trim()}>
+                {working || submitting ? "正在发送…" : "确认并生图"}
+              </button>
+            </div>
+          </form>
+        ) : (
+          <p>{prompt}</p>
+        )}
+      </div>
     </div>
   );
 }

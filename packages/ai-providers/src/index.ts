@@ -10,6 +10,7 @@ import {
   generationFailure,
   readImageProtocolValues,
   resolveImageProtocolUrl,
+  resolveImageEditPath,
   type ImageChannelProtocol,
   type AspectRatio,
   type ModelId,
@@ -116,6 +117,7 @@ export interface GenerateImageInput {
   model?: ModelId;
   modelSnapshot?: ImageGenerationSnapshot;
   referenceImageUrl?: string | null;
+  referenceImage?: { bytes: string; mimeType: "image/png" | "image/jpeg" | "image/webp"; fileName: string };
   /** 进度回调仅作通知，不等待异步完成；回调自行记录持久化错误。 */
   onStage?: (event: { stage: "GENERATING" | "RECEIVING"; imageIndex: number }) => void | Promise<void>;
   /** 仅在收到完整图片数据后上报，重试和等待不增加完成数；同样不等待回调完成。 */
@@ -233,7 +235,8 @@ const safeProviderValidationMessages = new Set([
   "所选模型暂无可用的生图通道，请联系管理员。",
   "所选模型的计费配置无效，请联系管理员。",
   "所选 API 线路已失效，请重新连接后重试。",
-  "图生图暂未接入已验证的 OpenAI images edits 端点，不能把参考图 URL 当文本提示词伪装成图生图。"
+  "图生图需要读取真实参考图片文件，请重新上传。",
+  "所选模型或线路尚未配置图生图接口，请更换支持图生图的线路。"
 ]);
 
 export class ProviderError extends Error {
@@ -497,15 +500,11 @@ export class OpenAiImageGenerationProvider implements ImageGenerationProvider {
         provider: this.name
       });
     }
-    if (input.referenceImageUrl?.trim()) {
-      throw new ProviderError(
-        "PROVIDER_BAD_RESPONSE",
-        "图生图暂未接入已验证的 OpenAI images edits 端点，不能把参考图 URL 当文本提示词伪装成图生图。",
-        {
-          retryable: false,
-          provider: this.name
-        }
-      );
+    if (input.referenceImageUrl?.trim() && !input.referenceImage) {
+      throw new ProviderError("PROVIDER_BAD_RESPONSE", "图生图需要读取真实参考图片文件，请重新上传。", {
+        retryable: false,
+        provider: this.name
+      });
     }
 
     const size = imageRequestSize(modelConfig, input.aspectRatio);
@@ -622,14 +621,23 @@ export class OpenAiImageGenerationProvider implements ImageGenerationProvider {
     size: OpenAiImageSize,
     quality: OpenAiImageQuality
   ): Promise<ChannelAttemptOutcome> {
-    const candidates = (await this.orderCandidateChannels(modelConfig, input.modelSnapshot)).filter((channel) =>
-      (channel.aspectRatios ?? modelConfig.aspectRatios).includes(input.aspectRatio)
+    const candidates = (await this.orderCandidateChannels(modelConfig, input.modelSnapshot)).filter(
+      (channel) =>
+        (channel.aspectRatios ?? modelConfig.aspectRatios).includes(input.aspectRatio) &&
+        (!input.referenceImage ||
+          Boolean(resolveImageEditPath(channel.upstreamModel ?? modelConfig.upstreamModel, channel.protocol)))
     );
     if (!candidates.length) {
-      throw new ProviderError("PROVIDER_FAILED", "所选模型暂无可用的生图通道，请联系管理员。", {
-        retryable: false,
-        provider: this.name
-      });
+      throw new ProviderError(
+        "PROVIDER_FAILED",
+        input.referenceImage
+          ? "所选模型或线路尚未配置图生图接口，请更换支持图生图的线路。"
+          : "所选模型暂无可用的生图通道，请联系管理员。",
+        {
+          retryable: false,
+          provider: this.name
+        }
+      );
     }
     let lastError: ProviderError | null = null;
 
@@ -730,6 +738,15 @@ export class OpenAiImageGenerationProvider implements ImageGenerationProvider {
     imageIndex: number
   ): Promise<ChannelAttemptOutcome> {
     const protocol = channel.protocol;
+    const editPath = input.referenceImage
+      ? resolveImageEditPath(channel.upstreamModel ?? modelConfig.upstreamModel, protocol)
+      : undefined;
+    if (input.referenceImage && !editPath) {
+      throw new ProviderError("PROVIDER_BAD_RESPONSE", "所选模型或线路尚未配置图生图接口，请更换支持图生图的线路。", {
+        retryable: false,
+        provider: this.name
+      });
+    }
     const signal = protocol?.polling
       ? AbortSignal.timeout(protocol.polling.timeoutMs ?? this.resolveRequestTimeoutMs(1))
       : undefined;
@@ -749,7 +766,8 @@ export class OpenAiImageGenerationProvider implements ImageGenerationProvider {
       body,
       1,
       (stage) => input.onStage?.({ stage, imageIndex }),
-      signal
+      signal,
+      input.referenceImage ? { path: editPath!, image: input.referenceImage } : undefined
     );
     const requestId = payload.id;
     try {
@@ -852,12 +870,13 @@ export class OpenAiImageGenerationProvider implements ImageGenerationProvider {
     body: OpenAiGenerationRequestBody,
     quantity: number,
     onStage?: (stage: "GENERATING" | "RECEIVING") => void | Promise<void>,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    edit?: { path: string; image: NonNullable<GenerateImageInput["referenceImage"]> }
   ): Promise<OpenAiImageResponse> {
     let attempt = 0;
     while (true) {
       try {
-        return await this.performRequest(channel, body, quantity, onStage, signal);
+        return await this.performRequest(channel, body, quantity, onStage, signal, undefined, undefined, edit);
       } catch (error) {
         const providerError = normalizeProviderError(error, this.name);
         const allowedRetries =
@@ -896,7 +915,8 @@ export class OpenAiImageGenerationProvider implements ImageGenerationProvider {
     onStage?: (stage: "GENERATING" | "RECEIVING") => void | Promise<void>,
     requestSignal?: AbortSignal,
     queryPath?: string,
-    taskId?: string
+    taskId?: string,
+    edit?: { path: string; image: NonNullable<GenerateImageInput["referenceImage"]> }
   ): Promise<OpenAiImageResponse> {
     // 每张图片以及重试真正发出前检查租约，关闭页面不取消已发送请求，但禁止后续新请求。
     const activeChannel = this.resolveChannels
@@ -914,10 +934,22 @@ export class OpenAiImageGenerationProvider implements ImageGenerationProvider {
     const signal = requestSignal ?? AbortSignal.timeout(this.resolveRequestTimeoutMs(quantity));
     let response: Response;
     try {
-      const path = queryPath ?? channel.protocol?.generationPath ?? "/images/generations";
+      const path = queryPath ?? edit?.path ?? channel.protocol?.generationPath ?? "/images/generations";
       const form = channel.protocol?.requestEncoding === "form";
+      const multipart = edit && body !== undefined ? new FormData() : undefined;
+      if (multipart && edit && body) {
+        for (const [name, value] of Object.entries(body)) {
+          multipart.append(name, typeof value === "object" ? JSON.stringify(value) : String(value));
+        }
+        multipart.append(
+          "image",
+          new Blob([new Uint8Array(Buffer.from(edit.image.bytes, "base64"))], { type: edit.image.mimeType }),
+          edit.image.fileName
+        );
+      }
       const encodedBody =
-        body === undefined
+        multipart ??
+        (body === undefined
           ? undefined
           : form
             ? new URLSearchParams(
@@ -926,14 +958,14 @@ export class OpenAiImageGenerationProvider implements ImageGenerationProvider {
                   typeof value === "object" ? JSON.stringify(value) : String(value)
                 ])
               )
-            : JSON.stringify(body);
+            : JSON.stringify(body));
       response = await fetch(resolveImageProtocolUrl(activeChannel.baseUrl, path, taskId), {
         method: queryPath ? "GET" : "POST",
         signal,
         redirect: "error",
         headers: {
           Authorization: `Bearer ${activeChannel.apiKey}`,
-          "Content-Type": form ? "application/x-www-form-urlencoded" : "application/json"
+          ...(multipart ? {} : { "Content-Type": form ? "application/x-www-form-urlencoded" : "application/json" })
         },
         body: encodedBody
       });
@@ -1132,7 +1164,7 @@ export function getImageModelCatalog(name = resolveDefaultImageProvider()): {
   const models = readImageModelConfigs()
     .filter((model) => model.enabled && model.provider === provider)
     .filter((model) => provider === "mock" || resolveModelChannels(model, channels).length > 0)
-    .map(publicImageModel);
+    .map((model) => publicImageModel(model, resolveModelChannels(model, channels)));
   if (!models.length) return { models, defaultModel: null };
   const preferred = resolveDefaultImageModel(provider);
   return { models, defaultModel: models.find((model) => model.id === preferred)?.id ?? models[0].id };

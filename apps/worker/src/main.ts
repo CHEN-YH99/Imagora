@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import pino from "pino";
 import sharp from "sharp";
 import {
@@ -22,7 +22,7 @@ import {
 } from "@imagora/database";
 import { startGenerationWorker, type GenerationQueueJob, type GenerationWorkerHandle } from "@imagora/queue";
 import { createSafetyProvider } from "@imagora/safety";
-import { createObjectStorage } from "@imagora/storage";
+import { createObjectStorage, readStoredImage } from "@imagora/storage";
 import {
   DEFAULT_PENDING_TASK_TIMEOUT_MS,
   DEFAULT_RUNNING_TASK_TIMEOUT_MS,
@@ -34,6 +34,7 @@ import {
   refundTaskCredits,
   type GeneratedImage,
   type GenerationTask,
+  type ReferenceImage,
   type StoreData
 } from "@imagora/shared";
 import { createWorkerMaintenanceGate } from "./maintenance-runtime.js";
@@ -146,7 +147,7 @@ const shutdownController = createWorkerShutdownController({
 
 interface ClaimedTask {
   task: GenerationTask;
-  referenceImageUrl: string | null;
+  referenceImage: ReferenceImage | null;
 }
 
 type TaskExecutionResult =
@@ -259,9 +260,14 @@ async function claimTask(taskScope: NonNullable<StoreScope["generationTasks"]>):
     task.updatedAt = now;
     return {
       task: { ...task },
-      referenceImageUrl: task.referenceImageId
-        ? (data.referenceImages.find((image) => image.id === task.referenceImageId && !image.deletedAt)?.publicUrl ??
-          null)
+      referenceImage: task.referenceImageId
+        ? (data.referenceImages.find(
+            (image) =>
+              image.id === task.referenceImageId &&
+              image.userId === task.userId &&
+              !image.deletedAt &&
+              image.safetyStatus === "PASSED"
+          ) ?? null)
         : null
     };
   });
@@ -292,7 +298,7 @@ interface ImageDeliveryFailure {
 }
 
 async function executeTask(
-  { task, referenceImageUrl }: ClaimedTask,
+  { task, referenceImage }: ClaimedTask,
   reportProgress: ReportGenerationProgress,
   recordUpstreamTask: (task: { imageIndex: number; channelName: string; taskId: string }) => Promise<void>
 ): Promise<TaskExecutionResult> {
@@ -301,6 +307,13 @@ async function executeTask(
   const deliveredIndexes = new Set<number>();
   let reviewedImages = 0;
   try {
+    if (task.referenceImageId && !referenceImage) throw new Error("Reference image is unavailable");
+    const referenceBytes = referenceImage
+      ? await readStoredImage(storage, referenceImage, envNumber("UPLOAD_MAX_BYTES", 5 * 1024 * 1024))
+      : undefined;
+    if (referenceBytes && createHash("sha256").update(referenceBytes).digest("hex") !== referenceImage!.contentHash) {
+      throw new Error("Reference image integrity check failed");
+    }
     const providerName = task.modelSnapshot?.model.provider ?? task.modelProvider;
     if (providerName !== "openai" && providerName !== "mock") {
       throw new Error(`Unsupported task image provider: ${providerName}`);
@@ -318,7 +331,14 @@ async function executeTask(
       quality: task.quality,
       model: task.modelName || undefined,
       modelSnapshot: task.modelSnapshot ?? undefined,
-      referenceImageUrl,
+      referenceImage:
+        referenceBytes && referenceImage
+          ? {
+              bytes: referenceBytes.toString("base64"),
+              mimeType: referenceImage.mimeType,
+              fileName: referenceImage.originalFileName
+            }
+          : undefined,
       onStage: ({ stage, imageIndex }) =>
         reportProgress({ stage }, { index: imageIndex, step: stage === "GENERATING" ? 1 : 2 }),
       onProgress: ({ completedImages }) => reportProgress({ generatedImages: completedImages }),
