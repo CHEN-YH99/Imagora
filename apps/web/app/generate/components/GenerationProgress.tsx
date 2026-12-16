@@ -99,7 +99,11 @@ export const GenerationProcessingPlaceholder = memo(function GenerationProcessin
       role="status"
       style={{ aspectRatio: processingAspectRatio }}
     >
-      <p className="absolute inset-x-3 top-2.5 flex items-center gap-2 text-xs text-white/80">
+      <span aria-hidden="true" className="generation-processing-atmosphere" />
+      <span aria-hidden="true" className="generation-processing-ripples" />
+      <span aria-hidden="true" className="generation-processing-orbits" />
+      <span aria-hidden="true" className="generation-processing-core-glow" />
+      <p className="absolute inset-x-3 top-2.5 z-10 flex items-center gap-2 text-xs text-white/80">
         <span className="shrink-0 text-white/55">第 {index + 1} 张</span>
         <span>{label}</span>
       </p>
