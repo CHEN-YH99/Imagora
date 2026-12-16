@@ -49,13 +49,13 @@ export function GeneratedImagePreviewButton({
       className={`focus-ring group relative w-full cursor-zoom-in overflow-hidden rounded-2xl border border-white/12 bg-black/28 text-left motion-reduce:transform-none motion-reduce:transition-none transition duration-200 hover:-translate-y-0.5 hover:border-mint/60 hover:shadow-glow ${className}`}
       disabled={!thumbnailSrc}
       onClick={thumbnailSrc ? onOpen : undefined}
-      style={{ aspectRatio: `${image.width} / ${image.height}`, cursor: draggable ? "grab" : undefined }}
+      style={{ aspectRatio: `${image.width} / ${image.height}` }}
       type="button"
     >
       {thumbnailSrc ? (
         <img
           alt={alt}
-          className={`h-full w-full motion-reduce:transform-none motion-reduce:transition-none transition duration-300 group-hover:scale-[1.025] ${imageClassName}`}
+          className={`h-full w-full motion-reduce:transform-none motion-reduce:transition-none transition duration-300 group-hover:scale-[1.025] ${imageClassName} ${draggable ? "cursor-grab" : ""}`}
           decoding="async"
           draggable={draggable}
           height={image.height}
