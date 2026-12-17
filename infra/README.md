@@ -299,7 +299,9 @@ Backups now validate JSON before copying, write a sibling `.manifest.json` with 
 The inline storage provider is only for local and smoke environments. Production S3/R2/OSS/COS buckets must enforce:
 
 1. Default private objects.
-2. Lifecycle expiration for temporary reference uploads.
+2. Lifecycle expiration for temporary reference uploads. The worker also removes expired reference rows and objects in bounded batches; bucket lifecycle rules remain the recovery backstop when the worker is unavailable.
 3. No permanent CDN cache for private generated images.
 4. Versioning or object-lock policy for rollback-sensitive assets.
 5. Periodic review of orphaned objects whose database rows were deleted.
+
+The repository cannot verify the live S3/R2/OSS/COS bucket policy. Confirm the lifecycle rule in the deployment account before production launch.

@@ -170,6 +170,35 @@ test("task detail, conversation and SSE images retain owner-scoped favorites aft
   );
 });
 
+test("hidden images are excluded from owner details, task associations and SSE snapshots", async () => {
+  const directory = await fs.mkdtemp(join(tmpdir(), "imagora-hidden-image-"));
+  const store = new JsonStore(join(directory, "store.json"));
+  const data = storeData();
+  data.generatedImages[0].visibility = "HIDDEN";
+  await store.write(data);
+
+  assert.equal(
+    (await store.readImages({ userId: task.userId, imageId: image.id, offset: 0, limit: 1 })).total,
+    0
+  );
+  assert.deepEqual(
+    (
+      await store.readGenerationTasks({
+        userId: task.userId,
+        taskId: task.id,
+        offset: 0,
+        limit: 1,
+        includeImages: true
+      })
+    ).generatedImages,
+    []
+  );
+  assert.deepEqual(
+    (await store.readGenerationStream({ taskIds: [task.id], sessionTokens: ["session-1"] })).generatedImages,
+    []
+  );
+});
+
 test("Prisma normal and SSE image reads project only each image owner's favorite", async () => {
   const calls = [];
   const tx = {
@@ -205,12 +234,14 @@ test("Prisma normal and SSE image reads project only each image owner's favorite
     detail.generatedImages.map((image) => image.favorite),
     [true, false]
   );
+  assert.deepEqual(calls[0].where.visibility, { not: "HIDDEN" });
   assert.deepEqual(calls[0].include.favorites.where, { userId: task.userId });
   const stream = await store.readGenerationStream({ taskIds: [task.id], sessionTokens: ["session-1"] });
   assert.deepEqual(
     stream.generatedImages.map((image) => image.favorite),
     [true, false]
   );
+  assert.deepEqual(calls[1].where.visibility, { not: "HIDDEN" });
   assert.deepEqual(calls[1].include.favorites.where, { userId: { in: [task.userId] } });
 });
 async function until(predicate, timeoutMs = 2_000) {
@@ -267,7 +298,12 @@ test("Prisma stream reads only subscribed sessions and tasks in a consistent sna
   assert.equal(calls.length, 4);
   assert.deepEqual(calls[0][1].where.token.in, ["session-1"]);
   assert.deepEqual(calls[1][1].where, { id: { in: [task.id] }, userId: { in: [task.userId] } });
-  assert.deepEqual(calls[2][1].where, { taskId: { in: [task.id] }, userId: { in: [task.userId] }, deletedAt: null });
+  assert.deepEqual(calls[2][1].where, {
+    taskId: { in: [task.id] },
+    userId: { in: [task.userId] },
+    deletedAt: null,
+    visibility: { not: "HIDDEN" }
+  });
   assert.deepEqual(calls[3][1].where, {
     userId: { in: [task.userId] },
     sourceType: "TASK",
@@ -429,7 +465,8 @@ test("Prisma targeted reads scope sessions, task pages and orders without initia
   assert.deepEqual(calls.find(([name]) => name === "image")[1].where, {
     userId: task.userId,
     taskId: { in: [task.id] },
-    deletedAt: null
+    deletedAt: null,
+    visibility: { not: "HIDDEN" }
   });
   calls.length = 0;
   const batch = await store.readGenerationTasks({
@@ -801,8 +838,7 @@ test("image pagination keeps tenant boundaries, favorites, hidden images and pro
   }
   assert.equal((await store.readImages({ ...base, imageId: "foreign" })).total, 0);
   assert.equal((await store.readImages({ ...base, imageId: "deleted" })).total, 0);
-  // 保持现有详情契约：列表隐藏的图片仍可由所有者直接访问。
-  assert.equal((await store.readImages({ ...base, imageId: "c" })).total, 1);
+  assert.equal((await store.readImages({ ...base, imageId: "c" })).total, 0);
   const projects = await store.readImageProjects(task.userId);
   assert.equal(projects.length, 1);
   assert.equal(projects[0].imageCount, 2);

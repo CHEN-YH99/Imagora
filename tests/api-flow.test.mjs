@@ -10,6 +10,7 @@ import { TextDecoder } from "node:util";
 import { basename, dirname, join, resolve, relative } from "node:path";
 import test from "node:test";
 import { JsonStore } from "../packages/database/dist/index.js";
+import sharp from "sharp";
 
 const onePixelPngBase64 =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAACXBIWXMAAAPoAAAD6AG1e1JrAAAADElEQVQImWP4//8/AAX+Av5Y8msOAAAAAElFTkSuQmCC";
@@ -501,6 +502,77 @@ test("generation retries are idempotent across API instances and recover from un
     stored.creditLedgerEntries.filter((entry) => entry.sourceId === task.id && entry.type === "SPEND").length,
     1
   );
+});
+
+test("reference uploads require verified email and enforce account capacity", async (t) => {
+  const fixture = await createRetryFixture(t, { REQUIRE_EMAIL_VERIFICATION: "true" });
+  async function imageBody(color, fileName) {
+    const bytes = await sharp({
+      create: { width: 1, height: 1, channels: 3, background: color }
+    })
+      .png()
+      .toBuffer();
+    return { fileName, mimeType: "image/png", contentBase64: bytes.toString("base64") };
+  }
+  async function uploadAt(baseUrl, body) {
+    const response = await fetch(`${baseUrl}/api/uploads/reference-images`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...sessionHeaders(fixture.session) },
+      body: JSON.stringify(body)
+    });
+    return { status: response.status, payload: await response.json() };
+  }
+
+  await updateStoreJson(fixture.storePath, (data) => {
+    data.users.find((user) => user.id === fixture.userId).emailVerifiedAt = null;
+  });
+  const unverifiedUpload = await uploadAt(fixture.baseUrl);
+  assert.equal(unverifiedUpload.status, 403);
+  assert.equal(unverifiedUpload.payload.error.code, "EMAIL_NOT_VERIFIED");
+  const unverifiedCopy = await fetch(`${fixture.baseUrl}/api/images/${randomUUID()}/reference`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...sessionHeaders(fixture.session) },
+    body: "{}"
+  });
+  assert.equal(unverifiedCopy.status, 403);
+  assert.equal((await unverifiedCopy.json()).error.code, "EMAIL_NOT_VERIFIED");
+
+  await updateStoreJson(fixture.storePath, (data) => {
+    data.users.find((user) => user.id === fixture.userId).emailVerifiedAt = new Date().toISOString();
+  });
+  const countLimitedUrl = await fixture.startApi({
+    UPLOAD_REFERENCE_MAX_COUNT: "1",
+    UPLOAD_REFERENCE_MAX_BYTES: "1048576"
+  });
+  const raceBodies = await Promise.all([
+    imageBody({ r: 10, g: 20, b: 30 }, "reference-a.png"),
+    imageBody({ r: 40, g: 50, b: 60 }, "reference-b.png")
+  ]);
+  const [raceA, raceB] = await Promise.all([
+    uploadAt(countLimitedUrl, raceBodies[0]),
+    uploadAt(countLimitedUrl, raceBodies[1])
+  ]);
+  assert.deepEqual([raceA.status, raceB.status].sort(), [201, 409]);
+  const persistedAfterRace = await readStore(fixture.storePath);
+  assert.equal(persistedAfterRace.referenceImages.length, 1);
+  const winningBody = raceA.status === 201 ? raceBodies[0] : raceBodies[1];
+  const duplicate = await uploadAt(countLimitedUrl, { ...winningBody, fileName: "same-reference.png" });
+  assert.equal(duplicate.status, 200);
+  assert.equal(duplicate.payload.data.duplicate, true);
+  assert.equal((await readStore(fixture.storePath)).referenceImages.length, 1);
+
+  const countExceeded = await uploadAt(countLimitedUrl, await imageBody({ r: 70, g: 80, b: 90 }, "over-count.png"));
+  assert.equal(countExceeded.status, 409);
+  assert.equal(countExceeded.payload.error.code, "UPLOAD_QUOTA_EXCEEDED");
+
+  const bytesLimitedUrl = await fixture.startApi({
+    UPLOAD_REFERENCE_MAX_COUNT: "10",
+    UPLOAD_REFERENCE_MAX_BYTES: "1"
+  });
+  const bytesExceeded = await uploadAt(bytesLimitedUrl, await imageBody({ r: 100, g: 110, b: 120 }, "over-bytes.png"));
+  assert.equal(bytesExceeded.status, 409);
+  assert.equal(bytesExceeded.payload.error.code, "UPLOAD_QUOTA_EXCEEDED");
+  assert.equal((await readStore(fixture.storePath)).referenceImages.length, 1);
 });
 
 test("generation retries enforce creation guards without charging rejected requests", async (t) => {
@@ -1051,6 +1123,8 @@ test("api and worker complete generation and enforce admin safety rules", async 
     IMAGORA_STORE_PATH: storePath,
     EXPOSE_CAPTCHA_ANSWER_FOR_TESTS: "true",
     ORDER_PENDING_TTL_MINUTES: "30",
+    RATE_LIMIT_ORDER_MAX: "1000",
+    RATE_LIMIT_ORDER_PAY_MAX: "1000",
     GENERATION_RUNNING_TIMEOUT_MS: "600000",
     WORKER_MAINTENANCE_INTERVAL_MS: "0",
     WORKER_POLL_INTERVAL_MS: "300"
@@ -2091,6 +2165,25 @@ test("api and worker complete generation and enforce admin safety rules", async 
     assert.equal(futureHiddenImages.data.images.length, 0);
     const visibleImagesAfterHide = await get(baseUrl, "/api/images?limit=50", demoSession);
     assert.ok(!visibleImagesAfterHide.data.images.some((image) => image.id === generatedImageId));
+    const hiddenTaskDetail = await get(baseUrl, `/api/generation/tasks/${taskId}`, demoSession);
+    assert.ok(!hiddenTaskDetail.data.images.some((image) => image.id === generatedImageId));
+    for (const [method, path] of [
+      ["GET", `/api/images/${generatedImageId}`],
+      ["POST", `/api/images/${generatedImageId}/preview-url`],
+      ["POST", `/api/images/${generatedImageId}/download-url`]
+    ]) {
+      const response = await fetch(`${baseUrl}${path}`, {
+        method,
+        headers: {
+          ...sessionHeaders(demoSession),
+          ...(method === "POST" ? { "Content-Type": "application/json", Origin: defaultWriteOrigin } : {})
+        },
+        ...(method === "POST" ? { body: JSON.stringify({}) } : {})
+      });
+      const payload = await response.json();
+      assert.equal(response.status, 404, `${method} ${path} should hide the image`);
+      assert.equal(payload.error.code, "NOT_FOUND");
+    }
 
     const selfSuspend = await fetch(`${baseUrl}/api/admin/users/${admin.data.user.id}/status`, {
       method: "PATCH",
@@ -3482,6 +3575,84 @@ test("api and worker share the same relative json store across different process
   }
 });
 
+test("order creation and payment limits are enforced per user", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "imagora-order-rate-limit-"));
+  const port = await reserveUnusedPort();
+  const storePath = join(dir, "store.json");
+  const origin = "http://127.0.0.1:3100";
+  const env = {
+    ...process.env,
+    NODE_ENV: "test",
+    API_HOST: "127.0.0.1",
+    API_PORT: String(port),
+    DATA_STORE: "json",
+    IMAGORA_STORE_PATH: storePath,
+    IMAGORA_SEED_DEMO_DATA: "true",
+    EXPOSE_CAPTCHA_ANSWER_FOR_TESTS: "true",
+    ALLOW_BEARER_SESSION_AUTH: "false",
+    WEB_ORIGIN: origin,
+    CSRF_ALLOWED_ORIGINS: origin,
+    PAYMENT_PROVIDER: "mock",
+    RATE_LIMIT_PROVIDER: "memory",
+    RATE_LIMIT_ORDER_MAX: "2",
+    RATE_LIMIT_ORDER_PAY_MAX: "1",
+    RATE_LIMIT_WINDOW_MS: "60000"
+  };
+  const api = spawn(process.execPath, ["apps/api/dist/main.js"], { env, stdio: "ignore" });
+
+  try {
+    const baseUrl = `http://127.0.0.1:${port}`;
+    await waitForHealth(baseUrl);
+    const firstUser = await login(baseUrl, "demo@imagora.local", "Demo123!");
+    const firstOrder = await post(
+      baseUrl,
+      "/api/orders",
+      { planId: "starter", paymentProvider: "mock", clientRequestId: randomUUID() },
+      firstUser.session
+    );
+    const secondOrder = await post(
+      baseUrl,
+      "/api/orders",
+      { planId: "starter", paymentProvider: "mock", clientRequestId: randomUUID() },
+      firstUser.session
+    );
+    const limitedCreate = await postRaw(
+      baseUrl,
+      "/api/orders",
+      { planId: "starter", paymentProvider: "mock", clientRequestId: randomUUID() },
+      firstUser.session
+    );
+    assert.equal(limitedCreate.status, 429);
+    assert.equal(limitedCreate.payload.error.code, "RATE_LIMITED");
+
+    const secondUser = await register(baseUrl, storePath, {
+      email: "order-rate-limit-second@example.com",
+      password: "OrderRateLimitPass123"
+    });
+    const otherUserOrder = await post(
+      baseUrl,
+      "/api/orders",
+      { planId: "starter", paymentProvider: "mock", clientRequestId: randomUUID() },
+      secondUser.session
+    );
+    assert.ok(otherUserOrder.data.order.id, "another user should have an independent order limit bucket");
+
+    await post(baseUrl, `/api/orders/${firstOrder.data.order.id}/pay`, {}, firstUser.session);
+    const limitedPay = await postRaw(
+      baseUrl,
+      `/api/orders/${secondOrder.data.order.id}/pay`,
+      {},
+      firstUser.session
+    );
+    assert.equal(limitedPay.status, 429);
+    assert.equal(limitedPay.payload.error.code, "RATE_LIMITED");
+    await post(baseUrl, `/api/orders/${otherUserOrder.data.order.id}/pay`, {}, secondUser.session);
+  } finally {
+    api.kill();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("api wires stripe provider into checkout, webhook signing and credit grant", async () => {
   const dir = await mkdtemp(join(tmpdir(), "imagora-api-stripe-"));
   const port = await reserveUnusedPort();
@@ -3509,6 +3680,8 @@ test("api wires stripe provider into checkout, webhook signing and credit grant"
     STRIPE_CANCEL_URL: `${origin}/pricing?canceled=1`,
     STRIPE_TIMEOUT_MS: "5000",
     STRIPE_WEBHOOK_TOLERANCE_SECONDS: "300",
+    RATE_LIMIT_ORDER_MAX: "100",
+    RATE_LIMIT_ORDER_PAY_MAX: "100",
     WEB_ORIGIN: origin,
     CSRF_ALLOWED_ORIGINS: origin
   };
@@ -3520,6 +3693,10 @@ test("api wires stripe provider into checkout, webhook signing and credit grant"
 
     const demo = await login(baseUrl, "demo@imagora.local", "Demo123!");
     const demoSession = demo.session;
+    const otherUser = await register(baseUrl, storePath, {
+      email: "stripe-lock-checkin@example.com",
+      password: "StripeLockCheckinPass123"
+    });
 
     const wrongProviderReject = await fetch(`${baseUrl}/api/orders`, {
       method: "POST",
@@ -3549,12 +3726,30 @@ test("api wires stripe provider into checkout, webhook signing and credit grant"
 
     const beforeCredits = await get(baseUrl, "/api/users/me/credits", demoSession);
     const stripeOrderClientRequestId = crypto.randomUUID();
-    const orderCreated = await post(
+    const createGate = stripeServer.blockNextCheckout();
+    const pendingCreate = postRaw(
       baseUrl,
       "/api/orders",
       { planId: "starter", paymentProvider: "stripe", clientRequestId: stripeOrderClientRequestId },
       demoSession
     );
+    let gateTimer;
+    try {
+      await Promise.race([
+        createGate.started,
+        new Promise((_, reject) => {
+          gateTimer = setTimeout(() => reject(new Error("Stripe checkout request did not start")), 3000);
+        })
+      ]);
+      clearTimeout(gateTimer);
+      await post(baseUrl, "/api/users/me/checkin", {}, otherUser.session);
+    } finally {
+      clearTimeout(gateTimer);
+      createGate.release();
+    }
+    const createResponse = await pendingCreate;
+    assert.equal(createResponse.status, 201, JSON.stringify(createResponse.payload));
+    const orderCreated = createResponse.payload;
     assert.equal(orderCreated.data.order.paymentProvider, "stripe");
     assert.equal(orderCreated.data.order.status, "PENDING");
     assert.ok(orderCreated.data.checkoutUrl);
@@ -3562,6 +3757,7 @@ test("api wires stripe provider into checkout, webhook signing and credit grant"
     assert.equal(stripeServer.requests.length, 1);
     assert.equal(stripeServer.requests[0].path, "/v1/checkout/sessions");
     assert.match(stripeServer.requests[0].authorization ?? "", new RegExp(`^Bearer ${stripeSecret}$`));
+    assert.equal(stripeServer.requests[0].idempotencyKey, `checkout_${orderCreated.data.order.id}`);
     const checkoutBody = new URLSearchParams(stripeServer.requests[0].body);
     assert.equal(checkoutBody.get("metadata[orderId]"), orderCreated.data.order.id);
     assert.equal(checkoutBody.get("metadata[orderNo]"), orderCreated.data.order.orderNo);
@@ -3701,6 +3897,83 @@ test("api wires stripe provider into checkout, webhook signing and credit grant"
     assert.equal(continuePayResponse.data.order.status, "PENDING");
     assert.ok(continuePayResponse.data.checkoutUrl);
     assert.match(continuePayResponse.data.checkoutUrl, /^https:\/\/checkout\.stripe\.test\//);
+
+    const retryClientRequestId = randomUUID();
+    stripeServer.failNextCheckout();
+    const failedCreate = await postRaw(
+      baseUrl,
+      "/api/orders",
+      { planId: "starter", paymentProvider: "stripe", clientRequestId: retryClientRequestId },
+      demoSession
+    );
+    assert.equal(failedCreate.status, 500);
+    const afterFailedCreate = await readStore(storePath);
+    const reservedOrder = afterFailedCreate.orders.find((order) =>
+      afterFailedCreate.paymentEvents.some(
+        (event) =>
+          event.orderId === order.id &&
+          event.eventType === "checkout.requested" &&
+          event.payload.clientRequestId === retryClientRequestId
+      )
+    );
+    assert.ok(reservedOrder, "the order reservation should survive a payment provider failure");
+    assert.equal(reservedOrder.paymentIntentId, null);
+    const failedRequest = stripeServer.requests.at(-1);
+    const retryResponse = await postRaw(
+      baseUrl,
+      "/api/orders",
+      { planId: "starter", paymentProvider: "stripe", clientRequestId: retryClientRequestId },
+      demoSession
+    );
+    assert.equal(retryResponse.status, 200);
+    assert.equal(retryResponse.payload.data.order.id, reservedOrder.id);
+    assert.equal(stripeServer.requests.at(-1).idempotencyKey, failedRequest.idempotencyKey);
+    const afterRetry = await readStore(storePath);
+    assert.equal(
+      afterRetry.orders.filter((order) => order.id === reservedOrder.id).length,
+      1,
+      "retry should reuse the original order"
+    );
+
+    const payRetryClientRequestId = randomUUID();
+    stripeServer.failNextCheckout();
+    const failedPaySetup = await postRaw(
+      baseUrl,
+      "/api/orders",
+      { planId: "starter", paymentProvider: "stripe", clientRequestId: payRetryClientRequestId },
+      demoSession
+    );
+    assert.equal(failedPaySetup.status, 500);
+    const afterFailedPaySetup = await readStore(storePath);
+    const payRetryOrder = afterFailedPaySetup.orders.find((order) =>
+      afterFailedPaySetup.paymentEvents.some(
+        (event) =>
+          event.orderId === order.id &&
+          event.eventType === "checkout.requested" &&
+          event.payload.clientRequestId === payRetryClientRequestId
+      )
+    );
+    assert.ok(payRetryOrder);
+    const payGate = stripeServer.blockNextCheckout();
+    const pendingPay = postRaw(baseUrl, `/api/orders/${payRetryOrder.id}/pay`, {}, demoSession);
+    let payGateTimer;
+    try {
+      await Promise.race([
+        payGate.started,
+        new Promise((_, reject) => {
+          payGateTimer = setTimeout(() => reject(new Error("pay retry did not reach Stripe")), 3000);
+        })
+      ]);
+      clearTimeout(payGateTimer);
+      const checkinDuringPayment = await post(baseUrl, "/api/users/me/checkin", {}, demoSession);
+      assert.ok(checkinDuringPayment.data.credits >= 30);
+    } finally {
+      clearTimeout(payGateTimer);
+      payGate.release();
+    }
+    const payResponse = await pendingPay;
+    assert.equal(payResponse.status, 200);
+    assert.ok(payResponse.payload.data.checkoutUrl);
 
     const storeAfter = await readStore(storePath);
     const stripeEvents = storeAfter.paymentEvents.filter((event) => event.provider === "stripe");
@@ -3971,6 +4244,18 @@ async function post(baseUrl, path, body, session) {
   return payload;
 }
 
+async function postRaw(baseUrl, path, body, session) {
+  const response = await fetch(`${baseUrl}${path}`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      ...sessionHeaders(session)
+    },
+    body: JSON.stringify(body)
+  });
+  return { status: response.status, payload: await response.json() };
+}
+
 async function patch(baseUrl, path, body, session) {
   const response = await fetch(`${baseUrl}${path}`, {
     method: "PATCH",
@@ -4220,18 +4505,35 @@ function createFakeStripeServer() {
   const requests = [];
   let port = 0;
   let lastSessionId = null;
+  let nextCheckoutGate = null;
+  let checkoutFailures = 0;
   const server = createHttpServer((request, response) => {
     const chunks = [];
     request.on("data", (chunk) => {
       chunks.push(chunk);
     });
-    request.on("end", () => {
+    request.on("end", async () => {
       requests.push({
         method: request.method,
         path: request.url,
         authorization: request.headers.authorization,
+        idempotencyKey: request.headers["idempotency-key"],
         body: Buffer.concat(chunks).toString("utf8")
       });
+      const isCheckoutRequest = request.method === "POST" && request.url === "/v1/checkout/sessions";
+      if (isCheckoutRequest && nextCheckoutGate) {
+        const gate = nextCheckoutGate;
+        nextCheckoutGate = null;
+        gate.markStarted();
+        await gate.released;
+      }
+      if (isCheckoutRequest && checkoutFailures > 0) {
+        checkoutFailures -= 1;
+        response.statusCode = 503;
+        response.setHeader("content-type", "application/json");
+        response.end(JSON.stringify({ error: { message: "simulated Stripe outage" } }));
+        return;
+      }
       const sessionId = `cs_test_${requests.length}_${Math.random().toString(36).slice(2, 10)}`;
       lastSessionId = sessionId;
       response.statusCode = 200;
@@ -4252,6 +4554,22 @@ function createFakeStripeServer() {
     },
     lastSessionId() {
       return lastSessionId;
+    },
+    blockNextCheckout() {
+      if (nextCheckoutGate) throw new Error("A Stripe checkout request is already blocked");
+      let markStarted;
+      let release;
+      const started = new Promise((resolve) => {
+        markStarted = resolve;
+      });
+      const released = new Promise((resolve) => {
+        release = resolve;
+      });
+      nextCheckoutGate = { markStarted, released };
+      return { started, release };
+    },
+    failNextCheckout() {
+      checkoutFailures += 1;
     },
     listen() {
       return new Promise((resolve, reject) => {

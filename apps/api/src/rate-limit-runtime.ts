@@ -77,6 +77,20 @@ export const rateLimitRules: RateLimitRule[] = [
     max: envNumber("RATE_LIMIT_PASSWORD_RESET_MAX", 5)
   },
   {
+    id: "orders-create",
+    method: "POST",
+    pattern: /^\/api\/orders$/,
+    max: envNumber("RATE_LIMIT_ORDER_MAX", 10),
+    keyBy: "user"
+  },
+  {
+    id: "orders-pay",
+    method: "POST",
+    pattern: /^\/api\/orders\/[^/]+\/pay$/,
+    max: envNumber("RATE_LIMIT_ORDER_PAY_MAX", 10),
+    keyBy: "user"
+  },
+  {
     id: "generation-create",
     method: "POST",
     pattern: /^\/api\/generation\/tasks(?:\/[^/]+\/retry)?$/,

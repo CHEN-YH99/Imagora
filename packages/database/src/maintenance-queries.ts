@@ -14,6 +14,12 @@ export interface CreditExpiryQuery {
   limit: number;
 }
 
+export interface ExpiredReferenceImageQuery {
+  now: string;
+  afterId?: string;
+  limit: number;
+}
+
 type GenerationCandidate = { id: string; userId: string };
 type QueryClient = Pick<PrismaClient, "$queryRaw">;
 
@@ -78,6 +84,27 @@ export async function readPrismaCreditExpiryUsers(client: QueryClient, query: Cr
   return rows.map((row) => row.userId);
 }
 
+/** 只返回过期且没有待处理或运行中任务引用的参考图 ID；写入前仍须在全局写锁内复核。 */
+export async function readPrismaExpiredReferenceImageCandidates(
+  client: QueryClient,
+  query: ExpiredReferenceImageQuery
+): Promise<Array<{ id: string }>> {
+  const limit = batchLimit(query.limit);
+  const now = requiredDate(query.now, "now");
+  return client.$queryRaw<Array<{ id: string }>>(Prisma.sql`
+    SELECT image.id
+    FROM reference_images image
+    WHERE image.expires_at <= ${now}
+      AND NOT EXISTS (
+        SELECT 1 FROM generation_tasks task
+        WHERE task.reference_image_id = image.id AND task.status IN ('PENDING', 'RUNNING')
+      )
+      ${query.afterId === undefined ? Prisma.empty : Prisma.sql`AND image.id COLLATE "C" > ${query.afterId}`}
+    ORDER BY image.id COLLATE "C" ASC
+    LIMIT ${limit}
+  `);
+}
+
 /** 与 SQL 同语义的 JSON 候选选择，不修改原始数据，也不计算不完整流水的过期余额。 */
 export function selectGenerationCandidates(data: StoreData, query: GenerationMaintenanceQuery): GenerationCandidate[] {
   const limit = batchLimit(query.limit);
@@ -126,6 +153,30 @@ export function selectCreditExpiryUsers(data: StoreData, query: CreditExpiryQuer
     }
   }
   return [...users].sort(compareIds).slice(0, limit);
+}
+
+/** JSON Store equivalent of the bounded SQL candidate query. */
+export function selectExpiredReferenceImageCandidates(
+  data: StoreData,
+  query: ExpiredReferenceImageQuery
+): Array<{ id: string }> {
+  const limit = batchLimit(query.limit);
+  const now = requiredDate(query.now, "now").getTime();
+  const activeReferences = new Set(
+    data.generationTasks
+      .filter((task) => task.status === "PENDING" || task.status === "RUNNING")
+      .flatMap((task) => (task.referenceImageId ? [task.referenceImageId] : []))
+  );
+  return data.referenceImages
+    .filter(
+      (image) =>
+        Date.parse(image.expiresAt) <= now &&
+        !activeReferences.has(image.id) &&
+        (query.afterId === undefined || compareIds(image.id, query.afterId) > 0)
+    )
+    .sort((left, right) => compareIds(left.id, right.id))
+    .slice(0, limit)
+    .map(({ id }) => ({ id }));
 }
 
 /** 由调用方持有现有全局写锁；单条 SQL 只删除超额故障，不加载完整 Store。 */

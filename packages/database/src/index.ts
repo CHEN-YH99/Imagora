@@ -33,13 +33,16 @@ import { createEmptyStoreData, persistStoreDiff } from "./prisma-store-persisten
 import {
   readPrismaGenerationCandidates,
   readPrismaCreditExpiryUsers,
+  readPrismaExpiredReferenceImageCandidates,
   selectGenerationCandidates,
   selectCreditExpiryUsers,
+  selectExpiredReferenceImageCandidates,
   trimPrismaIncidents,
   type GenerationMaintenanceQuery,
-  type CreditExpiryQuery
+  type CreditExpiryQuery,
+  type ExpiredReferenceImageQuery
 } from "./maintenance-queries.js";
-export type { GenerationMaintenanceQuery, CreditExpiryQuery } from "./maintenance-queries.js";
+export type { GenerationMaintenanceQuery, CreditExpiryQuery, ExpiredReferenceImageQuery } from "./maintenance-queries.js";
 export { createGenerationMaintenanceRunner } from "./maintenance-runtime.js";
 import {
   applyStoreDiff,
@@ -76,6 +79,7 @@ export interface Store {
     query: GenerationMaintenanceQuery
   ): Promise<Array<{ id: string; userId: string }>>;
   readCreditExpiryUsers(query: CreditExpiryQuery): Promise<string[]>;
+  readExpiredReferenceImageCandidates(query: ExpiredReferenceImageQuery): Promise<Array<{ id: string }>>;
   trimOperationalIncidents(keep: number): Promise<number>;
   readPendingGenerationTasks(query: PendingGenerationTasksQuery): Promise<PendingGenerationTask[]>;
   readOrders(query: OrdersQuery): Promise<{ orders: StoreData["orders"]; plans: Plan[] }>;
@@ -269,7 +273,13 @@ export class JsonStore implements Store {
       generationTasks,
       generatedImages: query.includeImages
         ? data.generatedImages
-            .filter((image) => ids.has(image.taskId) && image.userId === query.userId && !image.deletedAt)
+            .filter(
+              (image) =>
+                ids.has(image.taskId) &&
+                image.userId === query.userId &&
+                !image.deletedAt &&
+                image.visibility !== "HIDDEN"
+            )
             .map((image) => ({
               ...image,
               favorite: data.imageFavorites.some(
@@ -294,6 +304,10 @@ export class JsonStore implements Store {
 
   async readCreditExpiryUsers(query: CreditExpiryQuery): Promise<string[]> {
     return selectCreditExpiryUsers(await this.readSnapshot(), query);
+  }
+
+  async readExpiredReferenceImageCandidates(query: ExpiredReferenceImageQuery): Promise<Array<{ id: string }>> {
+    return selectExpiredReferenceImageCandidates(await this.readSnapshot(), query);
   }
 
   async trimOperationalIncidents(keep: number): Promise<number> {
@@ -361,7 +375,8 @@ export class JsonStore implements Store {
               (image) =>
                 image.userId === query.userId &&
                 !image.deletedAt &&
-                (query.imageId ? image.id === query.imageId : image.visibility !== "HIDDEN") &&
+                image.visibility !== "HIDDEN" &&
+                (!query.imageId || image.id === query.imageId) &&
                 (!query.projectId || image.projectId === query.projectId) &&
                 (!query.ungrouped || image.projectId === null) &&
                 (query.favorite === undefined || favoriteIds.has(image.id) === query.favorite) &&
@@ -674,6 +689,10 @@ class DevelopmentFallbackStore implements Store {
     return this.run((store) => store.readCreditExpiryUsers(query));
   }
 
+  async readExpiredReferenceImageCandidates(query: ExpiredReferenceImageQuery): Promise<Array<{ id: string }>> {
+    return this.run((store) => store.readExpiredReferenceImageCandidates(query));
+  }
+
   async trimOperationalIncidents(keep: number): Promise<number> {
     return this.run((store) => store.trimOperationalIncidents(keep));
   }
@@ -793,7 +812,12 @@ export class PrismaStore implements Store {
           ? await Promise.all([
               query.includeImages
                 ? tx.generatedImage.findMany({
-                    where: { userId: query.userId, taskId: { in: ids }, deletedAt: null },
+                    where: {
+                      userId: query.userId,
+                      taskId: { in: ids },
+                      deletedAt: null,
+                      visibility: { not: "HIDDEN" }
+                    },
                     include: { favorites: { where: { userId: query.userId }, select: { userId: true } } }
                   })
                 : [],
@@ -819,6 +843,10 @@ export class PrismaStore implements Store {
 
   async readGenerationMaintenanceCandidates(query: GenerationMaintenanceQuery) {
     return readPrismaGenerationCandidates(this.prisma, query);
+  }
+
+  async readExpiredReferenceImageCandidates(query: ExpiredReferenceImageQuery): Promise<Array<{ id: string }>> {
+    return readPrismaExpiredReferenceImageCandidates(this.prisma, query);
   }
 
   async readConversations(query: ConversationsQuery): Promise<{ conversations: Conversation[]; total: number }> {
@@ -923,7 +951,8 @@ export class PrismaStore implements Store {
         const where: Prisma.GeneratedImageWhereInput = {
           userId: query.userId,
           deletedAt: null,
-          ...(query.imageId ? { id: query.imageId } : { visibility: { not: "HIDDEN" } }),
+          visibility: { not: "HIDDEN" },
+          ...(query.imageId ? { id: query.imageId } : {}),
           ...(query.projectId ? { projectId: query.projectId } : query.ungrouped ? { projectId: null } : {}),
           ...(search
             ? {
@@ -1095,7 +1124,12 @@ export class PrismaStore implements Store {
         const [images, entries] = taskIds.length
           ? await Promise.all([
               tx.generatedImage.findMany({
-                where: { taskId: { in: taskIds }, userId: { in: userIds }, deletedAt: null },
+                where: {
+                  taskId: { in: taskIds },
+                  userId: { in: userIds },
+                  deletedAt: null,
+                  visibility: { not: "HIDDEN" }
+                },
                 include: { favorites: { where: { userId: { in: userIds } }, select: { userId: true } } }
               }),
               tx.creditLedgerEntry.findMany({
@@ -1413,14 +1447,27 @@ export class PrismaStore implements Store {
           take: 1
         })
       ).map(generationTaskFromRow);
-    } else if (taskScope && (taskScope.ids?.length || taskScope.clientRequestIds?.length)) {
+    } else if (
+      taskScope &&
+      (taskScope.ids?.length || taskScope.clientRequestIds?.length || taskScope.referenceImageIds?.length)
+    ) {
       data.generationTasks = (
         await tx.generationTask.findMany({
           where: {
             ...(taskScope.userId ? { userId: taskScope.userId } : {}),
             OR: [
               ...(taskScope.ids?.length ? [{ id: { in: taskScope.ids } }] : []),
-              ...(taskScope.clientRequestIds?.length ? [{ clientRequestId: { in: taskScope.clientRequestIds } }] : [])
+              ...(taskScope.clientRequestIds?.length ? [{ clientRequestId: { in: taskScope.clientRequestIds } }] : []),
+              ...(taskScope.referenceImageIds?.length
+                ? [
+                    {
+                      referenceImageId: { in: taskScope.referenceImageIds },
+                      ...(taskScope.activeReferenceImagesOnly
+                        ? { status: { in: ["PENDING" as const, "RUNNING" as const] } }
+                        : {})
+                    }
+                  ]
+                : [])
             ]
           }
         })
@@ -1462,6 +1509,7 @@ export class PrismaStore implements Store {
     const taskIds = data.generationTasks.map((task) => task.id);
     const referenceImageIds = scopedReferenceImageIds(scope, data.generationTasks);
     const referenceContent = scope.referenceImages?.content;
+    const activeReferenceImages = scope.referenceImages?.activeForUser;
     const userIds = scope.creditAccounts?.userIds ?? [];
     const openTaskIds = scope.operationalIncidents?.openTaskIds ?? [];
     const [creditAccounts, creditLedgerEntries, referenceImages, safetyRules, operationalIncidents] = await Promise.all(
@@ -1479,12 +1527,21 @@ export class PrismaStore implements Store {
           : typeof scope.creditLedgerEntries === "object" && scope.creditLedgerEntries.userIds.length
             ? tx.creditLedgerEntry.findMany({ where: { userId: { in: scope.creditLedgerEntries.userIds } } })
             : [],
-        referenceImageIds.length || referenceContent
+        referenceImageIds.length || referenceContent || activeReferenceImages
           ? tx.referenceImage.findMany({
               where: {
                 OR: [
                   ...(referenceImageIds.length ? [{ id: { in: referenceImageIds } }] : []),
-                  ...(referenceContent ? [{ userId: referenceContent.userId, contentHash: referenceContent.hash }] : [])
+                  ...(referenceContent ? [{ userId: referenceContent.userId, contentHash: referenceContent.hash }] : []),
+                  ...(activeReferenceImages
+                    ? [
+                        {
+                          userId: activeReferenceImages.userId,
+                          deletedAt: null,
+                          expiresAt: { gt: new Date(activeReferenceImages.now) }
+                        }
+                      ]
+                    : [])
                 ]
               }
             })
@@ -1764,7 +1821,13 @@ function projectGenerationStream(data: StoreData, query: GenerationStreamQuery):
     sessions,
     generationTasks,
     generatedImages: data.generatedImages
-      .filter((image) => taskIds.has(image.taskId) && userIds.has(image.userId) && !image.deletedAt)
+      .filter(
+        (image) =>
+          taskIds.has(image.taskId) &&
+          userIds.has(image.userId) &&
+          !image.deletedAt &&
+          image.visibility !== "HIDDEN"
+      )
       .map((image) => ({
         ...image,
         favorite: data.imageFavorites.some(

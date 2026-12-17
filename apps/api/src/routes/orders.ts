@@ -1,4 +1,4 @@
-import type { VerifiedPaymentEvent } from "@imagora/payments";
+import type { CreatePaymentResult, VerifiedPaymentEvent } from "@imagora/payments";
 import type { Order } from "@imagora/shared";
 import type { ApiRouteApp, ApiRouteContext } from "./types.js";
 
@@ -12,7 +12,6 @@ export function registerOrderRoutes(app: ApiRouteApp, context: ApiRouteContext):
     createOrderSchema,
     envelope,
     envNumber,
-    ensureCheckoutUrl,
     findCheckoutUrl,
     findOrderByClientRequestId,
     mustFindCreditAccount,
@@ -29,6 +28,51 @@ export function registerOrderRoutes(app: ApiRouteApp, context: ApiRouteContext):
     store,
     webhookSignature
   } = context;
+
+  async function persistCheckout(
+    userId: string,
+    orderId: string,
+    payment: CreatePaymentResult,
+    clientRequestId?: string
+  ): Promise<{ order: Order; checkoutUrl: string }> {
+    return store.update((data) => {
+      const order = mustFindOwnOrder(data, userId, orderId);
+      const existingCheckoutUrl = findCheckoutUrl(data, order);
+      if (existingCheckoutUrl) {
+        return { order, checkoutUrl: existingCheckoutUrl };
+      }
+
+      const now = new Date().toISOString();
+      order.paymentIntentId = payment.paymentIntentId;
+      order.updatedAt = now;
+      const providerEventId = `checkout:${payment.paymentIntentId}`;
+      if (
+        !data.paymentEvents.some(
+          (event) => event.provider === payment.provider && event.providerEventId === providerEventId
+        )
+      ) {
+        data.paymentEvents.push({
+          id: randomUUID(),
+          provider: payment.provider,
+          providerEventId,
+          orderId: order.id,
+          eventType: "checkout.created",
+          payload: {
+            checkoutUrl: payment.checkoutUrl,
+            paymentIntentId: payment.paymentIntentId,
+            orderId: order.id,
+            orderNo: order.orderNo,
+            amountCents: order.amountCents,
+            currency: order.currency,
+            ...(clientRequestId ? { clientRequestId } : {})
+          },
+          processedAt: now,
+          createdAt: now
+        });
+      }
+      return { order, checkoutUrl: payment.checkoutUrl };
+    });
+  }
 
   async function maintainUserOrders(userId: string) {
     const now = new Date();
@@ -61,7 +105,7 @@ export function registerOrderRoutes(app: ApiRouteApp, context: ApiRouteContext):
     const { user } = await requireSession(request);
     const input = createOrderSchema.parse(request.body);
     assertPaymentProviderEnabled(input.paymentProvider);
-    return store.update(async (data) => {
+    const reservation = await store.update((data) => {
       runOrderMaintenance(data);
       const duplicate = findOrderByClientRequestId(data, user.id, input.clientRequestId);
       if (duplicate) {
@@ -72,11 +116,12 @@ export function registerOrderRoutes(app: ApiRouteApp, context: ApiRouteContext):
         if (!duplicatePlan) {
           throw new AppError("PLAN_UNAVAILABLE", "Plan is not available", 404);
         }
-        return envelope(request, {
+        return {
           order: duplicate,
           plan: duplicatePlan,
-          checkoutUrl: findCheckoutUrl(data, duplicate)
-        });
+          checkoutUrl: findCheckoutUrl(data, duplicate),
+          isNew: false
+        };
       }
       const plan = data.plans.find((item) => item.id === input.planId && item.status === "ACTIVE");
       if (!plan) {
@@ -97,38 +142,48 @@ export function registerOrderRoutes(app: ApiRouteApp, context: ApiRouteContext):
         createdAt: now,
         updatedAt: now
       };
-      let checkoutUrl: string | null = null;
-      if (input.paymentProvider === paymentProvider.name) {
-        const payment = await paymentProvider.createPayment({
+      data.orders.push(order);
+      data.paymentEvents.push({
+        id: randomUUID(),
+        provider: input.paymentProvider,
+        providerEventId: `checkout-requested:${order.id}`,
+        orderId: order.id,
+        eventType: "checkout.requested",
+        payload: {
+          clientRequestId: input.clientRequestId,
           orderId: order.id,
           orderNo: order.orderNo,
           amountCents: order.amountCents,
           currency: order.currency
-        });
-        order.paymentIntentId = payment.paymentIntentId;
-        checkoutUrl = payment.checkoutUrl;
-        data.paymentEvents.push({
-          id: randomUUID(),
-          provider: payment.provider,
-          providerEventId: `checkout:${payment.paymentIntentId}`,
-          orderId: order.id,
-          eventType: "checkout.created",
-          payload: {
-            checkoutUrl: payment.checkoutUrl,
-            paymentIntentId: payment.paymentIntentId,
-            orderId: order.id,
-            orderNo: order.orderNo,
-            amountCents: order.amountCents,
-            currency: order.currency,
-            clientRequestId: input.clientRequestId
-          },
-          processedAt: now,
-          createdAt: now
-        });
-      }
-      data.orders.push(order);
-      reply.status(201);
-      return envelope(request, { order, plan, checkoutUrl });
+        },
+        processedAt: now,
+        createdAt: now
+      });
+      return { order, plan, checkoutUrl: null, isNew: true };
+    });
+
+    if (reservation.checkoutUrl || input.paymentProvider !== paymentProvider.name) {
+      if (reservation.isNew) reply.status(201);
+      return envelope(request, {
+        order: reservation.order,
+        plan: reservation.plan,
+        checkoutUrl: reservation.checkoutUrl
+      });
+    }
+
+    const payment = await paymentProvider.createPayment({
+      orderId: reservation.order.id,
+      orderNo: reservation.order.orderNo,
+      amountCents: reservation.order.amountCents,
+      currency: reservation.order.currency,
+      idempotencyKey: `checkout_${reservation.order.id}`
+    });
+    const checkout = await persistCheckout(user.id, reservation.order.id, payment, input.clientRequestId);
+    if (reservation.isNew) reply.status(201);
+    return envelope(request, {
+      order: checkout.order,
+      plan: reservation.plan,
+      checkoutUrl: checkout.checkoutUrl
     });
   });
 
@@ -157,15 +212,18 @@ export function registerOrderRoutes(app: ApiRouteApp, context: ApiRouteContext):
     assertFeatureEnabled("payments");
     const { user } = await requireSession(request);
     const { orderId } = orderParamSchema.parse(request.params);
-    return store.update(async (data) => {
+    const preparation = await store.update((data) => {
       runOrderMaintenance(data);
       const order = mustFindOwnOrder(data, user.id, orderId);
       if (order.status === "PAID") {
-        return envelope(request, {
-          order,
-          balanceAfter: mustFindCreditAccount(data, user.id).balance,
-          checkoutUrl: null
-        });
+        return {
+          kind: "response" as const,
+          response: envelope(request, {
+            order,
+            balanceAfter: mustFindCreditAccount(data, user.id).balance,
+            checkoutUrl: null
+          })
+        };
       }
       if (order.status !== "PENDING") {
         throw new AppError("ORDER_NOT_PAYABLE", "Order is not payable", 400);
@@ -174,8 +232,10 @@ export function registerOrderRoutes(app: ApiRouteApp, context: ApiRouteContext):
         throw new AppError("VALIDATION_ERROR", "Payment provider is not enabled", 400);
       }
       if (order.paymentProvider !== "mock") {
-        const checkoutUrl = await ensureCheckoutUrl(data, order);
-        return envelope(request, { order, checkoutUrl });
+        const checkoutUrl = findCheckoutUrl(data, order);
+        return checkoutUrl
+          ? { kind: "checkout" as const, order: { ...order }, checkoutUrl }
+          : { kind: "create-checkout" as const, order: { ...order } };
       }
       assertMockPaymentAllowed();
       const result = applyPaymentSucceeded(data, {
@@ -197,8 +257,26 @@ export function registerOrderRoutes(app: ApiRouteApp, context: ApiRouteContext):
           currency: order.currency
         }
       });
-      return envelope(request, { order: result.order, balanceAfter: result.balanceAfter, checkoutUrl: null });
+      return {
+        kind: "response" as const,
+        response: envelope(request, { order: result.order, balanceAfter: result.balanceAfter, checkoutUrl: null })
+      };
     });
+
+    if (preparation.kind === "response") return preparation.response;
+    if (preparation.kind === "checkout") {
+      return envelope(request, { order: preparation.order, checkoutUrl: preparation.checkoutUrl });
+    }
+
+    const payment = await paymentProvider.createPayment({
+      orderId: preparation.order.id,
+      orderNo: preparation.order.orderNo,
+      amountCents: preparation.order.amountCents,
+      currency: preparation.order.currency,
+      idempotencyKey: `checkout_${preparation.order.id}`
+    });
+    const checkout = await persistCheckout(user.id, preparation.order.id, payment);
+    return envelope(request, { order: checkout.order, checkoutUrl: checkout.checkoutUrl });
   });
 
   app.post("/api/payments/webhooks/:provider", async (request) => {

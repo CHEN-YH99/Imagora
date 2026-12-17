@@ -547,12 +547,18 @@ test("logout-others keeps current session and drops the rest", async () => {
   assert.equal((await inject(jarA, { method: "GET", url: "/api/auth/me" })).statusCode, 401);
 });
 
-test("resend-verification enforces a per-user cooldown after registration", async () => {
+test("resend-verification enforces a per-user cooldown and sends the link outside the response", async (t) => {
+  const { ConsoleMailer } = await import("../packages/mailer/dist/index.js");
+  const messages = [];
+  t.mock.method(ConsoleMailer.prototype, "sendEmail", async (message) => {
+    messages.push(message);
+  });
   // 自包含：独立邮箱。注册时已签发一条 token（createdAt=now），
   // 立即重发必然落在冷却窗口内 → 应被 429 RESEND_TOO_SOON 挡下，不新发邮件。
   const email = "resend-cooldown-user@example.com";
   const pass = "ResendPass123abc";
   const jar = await registerUser(email, pass);
+  const registeredMessageCount = messages.length;
 
   const res = await inject(jar, { method: "POST", url: "/api/auth/resend-verification" });
   assert.equal(res.statusCode, 429, "resend right after register should hit the cooldown");
@@ -562,6 +568,70 @@ test("resend-verification enforces a per-user cooldown after registration", asyn
   await new Promise((resolve) => setTimeout(resolve, 1100));
   const okRes = await inject(jar, { method: "POST", url: "/api/auth/resend-verification" });
   assert.equal(okRes.statusCode, 200, "resend after cooldown window should succeed");
+  assert.deepEqual(body(okRes).data, { ok: true, message: "Verification email sent" });
+  assert.equal(messages.length, registeredMessageCount + 1);
+  assert.equal(messages.at(-1).to, email);
+  assert.match(messages.at(-1).text, /\/verify-email\?token=/);
+  assert.doesNotMatch(JSON.stringify(body(okRes)), /verify-email\?token=/);
+});
+
+test("a blocked password-reset email does not block another user's check-in", async (t) => {
+  const resetEmail = "reset-mail-lock-user@example.com";
+  const checkinEmail = "reset-mail-lock-checkin@example.com";
+  const password = "ResetMailLockPass123";
+  await registerUser(resetEmail, password);
+  const checkinJar = await registerUser(checkinEmail, password);
+
+  const { ConsoleMailer } = await import("../packages/mailer/dist/index.js");
+  let markStarted;
+  let releaseMail;
+  const started = new Promise((resolve) => {
+    markStarted = resolve;
+  });
+  const mailReleased = new Promise((resolve) => {
+    releaseMail = resolve;
+  });
+  t.mock.method(ConsoleMailer.prototype, "sendEmail", async (message) => {
+    if (message.subject.includes("重置")) {
+      markStarted();
+      await mailReleased;
+    }
+  });
+
+  const resetRequest = inject(makeJar(), {
+    method: "POST",
+    url: "/api/auth/request-password-reset",
+    payload: { email: resetEmail }
+  });
+  let timer;
+  let checkinResponse;
+  try {
+    await Promise.race([
+      started,
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error("password-reset email did not start")), 3000);
+      })
+    ]);
+    clearTimeout(timer);
+    const checkin = inject(checkinJar, { method: "POST", url: "/api/users/me/checkin", payload: {} });
+    checkinResponse = await Promise.race([
+      checkin,
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error("blocked email retained the global store write lock")), 2500);
+      })
+    ]);
+  } finally {
+    clearTimeout(timer);
+    releaseMail();
+  }
+
+  assert.equal(checkinResponse.statusCode, 200);
+  const resetResponse = await resetRequest;
+  assert.equal(resetResponse.statusCode, 200);
+  assert.deepEqual(body(resetResponse).data, {
+    ok: true,
+    message: "If email exists, reset link will be sent"
+  });
 });
 
 test("request-password-reset invalidates older unused reset tokens", async () => {
@@ -596,6 +666,93 @@ test("request-password-reset invalidates older unused reset tokens", async () =>
   assert.equal(resetTokens.filter((token) => token.usedAt === null).length, 1);
   assert.equal(resetTokens.filter((token) => token.usedAt !== null).length, 1);
 });
+
+for (const action of ["change-password", "change-email"]) {
+  test(`${action} invalidates earlier reset links without affecting other accounts`, async (t) => {
+    const { ConsoleMailer } = await import("../packages/mailer/dist/index.js");
+    const messages = [];
+    t.mock.method(ConsoleMailer.prototype, "sendEmail", async (message) => {
+      messages.push(message);
+    });
+
+    async function requestResetToken(email) {
+      const response = await inject(makeJar(), {
+        method: "POST",
+        url: "/api/auth/request-password-reset",
+        payload: { email }
+      });
+      assert.equal(response.statusCode, 200);
+      const message = messages.at(-1);
+      assert.equal(message?.to, email, "reset link should be sent to the current email");
+      const token = message.text.match(/\/reset-password\?token=([^\s]+)/)?.[1];
+      assert.ok(token, "reset email should contain a token");
+      return token;
+    }
+
+    async function resetPassword(token, password) {
+      const response = await inject(makeJar(), {
+        method: "POST",
+        url: "/api/auth/reset-password",
+        payload: { token, password }
+      });
+      if (response.statusCode === 200) {
+        assert.deepEqual(body(response).data, {
+          ok: true,
+          message: "Password reset successfully. Please login with your new password."
+        });
+      }
+      return response;
+    }
+
+    const email = `reset-${action}@example.com`;
+    const nextEmail = `updated-${action}@example.com`;
+    const otherEmail = `other-${action}@example.com`;
+    const initialPassword = "TokenGuardStart123";
+    const nextPassword = "TokenGuardChanged456";
+    const resetPasswordValue = "TokenGuardReset789";
+    let jar = await registerUser(email, initialPassword);
+    await registerUser(otherEmail, initialPassword);
+    const payload = action === "change-password" ? { newPassword: nextPassword } : { newEmail: nextEmail };
+
+    const tokenBeforeFailure = await requestResetToken(email);
+    const failedChange = await inject(jar, {
+      method: "POST",
+      url: `/api/auth/${action}`,
+      payload: { ...payload, currentPassword: "IncorrectPassword123" }
+    });
+    assert.equal(failedChange.statusCode, 400);
+    assert.equal(body(failedChange).error.code, "INVALID_CURRENT_PASSWORD");
+    assert.equal(
+      (await resetPassword(tokenBeforeFailure, initialPassword)).statusCode,
+      200,
+      "a rejected change must leave the existing reset link usable"
+    );
+    jar = await loginUser(email, initialPassword);
+
+    const oldToken = await requestResetToken(email);
+    const otherToken = await requestResetToken(otherEmail);
+    const changed = await inject(jar, {
+      method: "POST",
+      url: `/api/auth/${action}`,
+      payload: { ...payload, currentPassword: initialPassword }
+    });
+    assert.equal(changed.statusCode, 200);
+
+    const replay = await resetPassword(oldToken, resetPasswordValue);
+    assert.equal(replay.statusCode, 400, "a reset link issued before the change must be rejected");
+    assert.equal(body(replay).error.code, "INVALID_RESET_TOKEN");
+    assert.equal((await inject(jar, { method: "GET", url: "/api/auth/me" })).statusCode, 200);
+    const currentEmail = action === "change-email" ? nextEmail : email;
+    const currentPassword = action === "change-password" ? nextPassword : initialPassword;
+    await loginUser(currentEmail, currentPassword);
+
+    assert.equal((await resetPassword(otherToken, resetPasswordValue)).statusCode, 200);
+    await loginUser(otherEmail, resetPasswordValue);
+    const freshToken = await requestResetToken(currentEmail);
+    assert.equal((await resetPassword(freshToken, resetPasswordValue)).statusCode, 200);
+    await loginUser(currentEmail, resetPasswordValue);
+  });
+}
 
 test("reset-password consumes token atomically under concurrent requests", async () => {
   const email = "reset-concurrent-user@example.com";

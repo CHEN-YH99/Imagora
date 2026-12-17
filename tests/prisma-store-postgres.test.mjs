@@ -111,7 +111,7 @@ test("postgres image pages enforce owner, project, favorite and visibility filte
     ]) {
       assert.equal((await store.readImages({ userId: owner.id, offset: 0, limit: 10, ...query })).total, 0);
     }
-    assert.equal((await store.readImages({ userId: owner.id, imageId: hidden.id, offset: 0, limit: 1 })).total, 1);
+    assert.equal((await store.readImages({ userId: owner.id, imageId: hidden.id, offset: 0, limit: 1 })).total, 0);
     const byProject = await store.readImages({ userId: owner.id, projectId: project.id, offset: 0, limit: 10 });
     assert.equal(byProject.total, 3);
     const projects = await store.readImageProjects(owner.id);

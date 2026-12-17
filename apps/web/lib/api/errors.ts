@@ -11,6 +11,7 @@ const apiErrorCodeMap: Record<string, string> = {
   CONTENT_BLOCKED: "内容未通过安全规则，请调整提示词或参考图后重试。",
   CONTENT_REVIEW_REQUIRED: "内容已提交人工复核，暂时无法生成。如认为是误判，可在下方发起申诉。",
   FEATURE_DISABLED: "该功能当前暂不可用，请稍后再试。",
+  EMAIL_NOT_VERIFIED: "请先验证邮箱，再上传或使用参考图。",
   GENERATION_CHANGED: "生成内容或审核规则已更新，请重新提交生成。",
   FORBIDDEN: "当前账号没有权限执行此操作。",
   INSUFFICIENT_CREDITS: "积分余额不足，请充值后再提交生成。",
@@ -24,6 +25,7 @@ const apiErrorCodeMap: Record<string, string> = {
   RATE_LIMITED: "操作过于频繁，请稍后再试。",
   RATE_LIMIT_UNAVAILABLE: "服务限流组件暂时不可用，请稍后再试。",
   TASK_NOT_RETRYABLE: "只有失败或被拦截的任务可以重新生成。",
+  UPLOAD_QUOTA_EXCEEDED: "参考图数量或总容量已达到账号上限，请删除过期图片后再试。",
   UNAUTHORIZED: "登录已失效，请重新登录。",
   VALIDATION_ERROR: "提交内容格式不正确，请检查后重试。"
 };

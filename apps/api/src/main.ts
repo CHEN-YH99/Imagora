@@ -470,7 +470,9 @@ function mustFindOwnReferenceImage(data: StoreData, userId: string, referenceIma
 }
 
 function mustFindOwnImage(data: Pick<StoreData, "generatedImages">, userId: string, imageId: string): GeneratedImage {
-  const image = data.generatedImages.find((item) => item.id === imageId && item.userId === userId && !item.deletedAt);
+  const image = data.generatedImages.find(
+    (item) => item.id === imageId && item.userId === userId && !item.deletedAt && item.visibility !== "HIDDEN"
+  );
   if (!image) {
     throw new AppError("NOT_FOUND", "Image was not found", 404);
   }
@@ -501,40 +503,6 @@ function mustFindOrder(data: StoreData, orderId: string): Order {
   return order;
 }
 
-async function ensureCheckoutUrl(data: StoreData, order: Order): Promise<string> {
-  const existingCheckoutUrl = findCheckoutUrl(data, order);
-  if (existingCheckoutUrl) {
-    return existingCheckoutUrl;
-  }
-  const payment = await paymentProvider.createPayment({
-    orderId: order.id,
-    orderNo: order.orderNo,
-    amountCents: order.amountCents,
-    currency: order.currency
-  });
-  const now = new Date().toISOString();
-  order.paymentIntentId = payment.paymentIntentId;
-  order.updatedAt = now;
-  data.paymentEvents.push({
-    id: randomUUID(),
-    provider: payment.provider,
-    providerEventId: `checkout:${payment.paymentIntentId}`,
-    orderId: order.id,
-    eventType: "checkout.created",
-    payload: {
-      checkoutUrl: payment.checkoutUrl,
-      paymentIntentId: payment.paymentIntentId,
-      orderId: order.id,
-      orderNo: order.orderNo,
-      amountCents: order.amountCents,
-      currency: order.currency
-    },
-    processedAt: now,
-    createdAt: now
-  });
-  return payment.checkoutUrl;
-}
-
 function findCheckoutUrl(data: StoreData, order: Order): string | null {
   const event = data.paymentEvents
     .filter(
@@ -549,7 +517,9 @@ function findCheckoutUrl(data: StoreData, order: Order): string | null {
 function findOrderByClientRequestId(data: StoreData, userId: string, clientRequestId: string): Order | null {
   const events = data.paymentEvents
     .filter(
-      (item) => item.eventType === "checkout.created" && paymentEventClientRequestId(item.payload) === clientRequestId
+      (item) =>
+        (item.eventType === "checkout.requested" || item.eventType === "checkout.created") &&
+        paymentEventClientRequestId(item.payload) === clientRequestId
     )
     .sort(descCreated);
   for (const event of events) {
@@ -1834,7 +1804,6 @@ function createRouteContext(): ApiRouteContext {
     domainMetricsSnapshot,
     enqueueGenerationTask,
     envelope,
-    ensureCheckoutUrl,
     envNumber,
     envString,
     errorMessage,

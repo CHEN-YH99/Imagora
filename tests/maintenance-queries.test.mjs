@@ -3,8 +3,10 @@ import test from "node:test";
 import { expireCredits, runGenerationMaintenance } from "../packages/shared/dist/index.js";
 import {
   readPrismaCreditExpiryUsers,
+  readPrismaExpiredReferenceImageCandidates,
   readPrismaGenerationCandidates,
   selectCreditExpiryUsers,
+  selectExpiredReferenceImageCandidates,
   selectGenerationCandidates,
   trimPrismaIncidents
 } from "../packages/database/dist/maintenance-queries.js";
@@ -176,6 +178,37 @@ test("Prisma expiry queries deduplicate and paginate users in SQL with global ex
   );
 });
 
+test("expired reference image candidates exclude active tasks and paginate with bound values", async () => {
+  const data = storeData();
+  data.referenceImages = [
+    { id: "A", expiresAt: cutoff },
+    { id: "a", expiresAt: cutoff },
+    { id: "future", expiresAt: future }
+  ];
+  data.generationTasks = [
+    { id: "active-task", status: "RUNNING", referenceImageId: "a" },
+    { id: "finished-task", status: "SUCCEEDED", referenceImageId: "A" }
+  ];
+  assert.deepEqual(selectExpiredReferenceImageCandidates(data, { now, limit: 1 }), [{ id: "A" }]);
+  assert.deepEqual(selectExpiredReferenceImageCandidates(data, { now, afterId: "A", limit: 1 }), []);
+
+  const calls = [];
+  const afterId = "cursor' OR TRUE; --";
+  const result = await readPrismaExpiredReferenceImageCandidates(
+    queryClient(calls, [{ id: "expired-a" }]),
+    { now, afterId, limit: 7 }
+  );
+  assert.deepEqual(result, [{ id: "expired-a" }]);
+  assert.deepEqual(calls[0].values, [new Date(now), afterId, 7]);
+  assert.ok(!calls[0].text.includes(afterId));
+  assert.match(calls[0].text, /image\.expires_at <= \$\d+/);
+  assert.match(calls[0].text, /task\.reference_image_id = image\.id AND task\.status IN \('PENDING', 'RUNNING'\)/);
+  assert.match(
+    calls[0].text,
+    /image\.id COLLATE "C" > \$\d+[\s\S]*ORDER BY image\.id COLLATE "C" ASC[\s\S]*LIMIT \$\d+/
+  );
+});
+
 test("invalid maintenance bounds fail before querying rather than scan without a limit", async () => {
   const data = storeData();
   const client = {
@@ -186,13 +219,17 @@ test("invalid maintenance bounds fail before querying rather than scan without a
   for (const limit of [0, -1, 1.5, NaN, Infinity, 1001]) {
     assert.throws(() => selectGenerationCandidates(data, { limit }), RangeError);
     assert.throws(() => selectCreditExpiryUsers(data, { now, limit }), RangeError);
+    assert.throws(() => selectExpiredReferenceImageCandidates(data, { now, limit }), RangeError);
     await assert.rejects(readPrismaGenerationCandidates(client, { limit }), RangeError);
     await assert.rejects(readPrismaCreditExpiryUsers(client, { now, limit }), RangeError);
+    await assert.rejects(readPrismaExpiredReferenceImageCandidates(client, { now, limit }), RangeError);
   }
   assert.throws(() => selectGenerationCandidates(data, { pendingBefore: "invalid", limit: 1 }), RangeError);
   assert.throws(() => selectCreditExpiryUsers(data, { now: "invalid", limit: 1 }), RangeError);
   await assert.rejects(readPrismaGenerationCandidates(client, { runningBefore: "invalid", limit: 1 }), RangeError);
   await assert.rejects(readPrismaCreditExpiryUsers(client, { now: "invalid", limit: 1 }), RangeError);
+  assert.throws(() => selectExpiredReferenceImageCandidates(storeData(), { now: "invalid", limit: 1 }), RangeError);
+  await assert.rejects(readPrismaExpiredReferenceImageCandidates(client, { now: "invalid", limit: 1 }), RangeError);
 });
 
 test("incident pruning binds retention and removes only rows after deterministic newest-first ordering", async () => {

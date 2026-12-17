@@ -275,6 +275,7 @@ model ReferenceImage {
 
   @@index([userId, createdAt(sort: Desc)])
   @@index([contentHash])
+  @@index([expiresAt, id])
   @@map("reference_images")
 }
 

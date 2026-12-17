@@ -282,6 +282,12 @@ export function registerAuthRoutes(app: ApiRouteApp, context: ApiRouteContext): 
       const now = new Date().toISOString();
       current.passwordHash = hashPassword(input.newPassword);
       current.updatedAt = now;
+      // 与改密同时撤销旧重置链接，避免持有旧链接的人再次覆盖密码。
+      for (const token of data.passwordResetTokens) {
+        if (token.userId === current.id && !token.usedAt) {
+          token.usedAt = now;
+        }
+      }
       // 清掉该用户的所有会话，再为当前请求签发一个新会话，避免用户在本设备上被强制登出。
       const newToken = randomUUID();
       data.sessions = data.sessions.filter((session) => session.userId !== user.id);
@@ -312,6 +318,12 @@ export function registerAuthRoutes(app: ApiRouteApp, context: ApiRouteContext): 
       current.email = nextEmail;
       current.emailVerifiedAt = null;
       current.updatedAt = now;
+      // 旧邮箱收到的重置链接必须随换绑失效。
+      for (const token of data.passwordResetTokens) {
+        if (token.userId === current.id && !token.usedAt) {
+          token.usedAt = now;
+        }
+      }
 
       const verifyTokenPlain = randomUUID();
       const verifyTokenHash = createHash("sha256").update(verifyTokenPlain).digest("hex");
@@ -422,12 +434,15 @@ export function registerAuthRoutes(app: ApiRouteApp, context: ApiRouteContext): 
   app.post("/api/auth/request-password-reset", async (request) => {
     const input = requestPasswordResetSchema.parse(request.body);
 
-    return store.update(async (data) => {
+    const result = await store.update((data) => {
       const user = data.users.find((u) => u.email === input.email.toLowerCase());
 
       // Always return success to prevent email enumeration
       if (!user) {
-        return envelope(request, { ok: true, message: "If email exists, reset link will be sent" });
+        return {
+          user: null,
+          response: envelope(request, { ok: true, message: "If email exists, reset link will be sent" })
+        };
       }
 
       const now = new Date().toISOString();
@@ -452,36 +467,43 @@ export function registerAuthRoutes(app: ApiRouteApp, context: ApiRouteContext): 
         createdAt: now
       });
 
-      // Send reset email
       const resetUrl = `${envString("WEB_ORIGIN", "http://127.0.0.1:3100")}/reset-password?token=${resetToken}`;
+      return {
+        user: { id: user.id, email: user.email },
+        resetUrl,
+        response: envelope(request, { ok: true, message: "If email exists, reset link will be sent" })
+      };
+    });
+
+    if (result.user) {
       try {
         await mailer.sendEmail({
-          to: user.email,
+          to: result.user.email,
           subject: "重置您的 Imagora 密码",
-          text: `您好，\n\n请点击以下链接重置您的密码（${ttlMinutes} 分钟内有效）：\n\n${resetUrl}\n\n如果您没有请求重置密码，请忽略此邮件。\n\nImagora 团队`,
+          text: `您好，\n\n请点击以下链接重置您的密码（链接将在有效期内失效）：\n\n${result.resetUrl}\n\n如果您没有请求重置密码，请忽略此邮件。\n\nImagora 团队`,
           html: `
           <p>您好，</p>
-          <p>请点击以下链接重置您的密码（${ttlMinutes} 分钟内有效）：</p>
-          <p><a href="${resetUrl}">${resetUrl}</a></p>
+          <p>请点击以下链接重置您的密码：</p>
+          <p><a href="${result.resetUrl}">${result.resetUrl}</a></p>
           <p>如果您没有请求重置密码，请忽略此邮件。</p>
           <p>Imagora 团队</p>
         `
         });
-        request.log.info({ userId: user.id }, "Password reset email sent");
+        request.log.info({ userId: result.user.id }, "Password reset email sent");
       } catch (error) {
-        request.log.error({ userId: user.id, error }, "Failed to send password reset email");
-        // Don't throw - continue silently to prevent email enumeration
+        request.log.error({ userId: result.user.id, error }, "Failed to send password reset email");
+        // Keep the generic response to prevent email enumeration. The committed token can be retried by requesting a new link.
       }
+    }
 
-      return envelope(request, { ok: true, message: "If email exists, reset link will be sent" });
-    });
+    return result.response;
   });
 
   app.post("/api/auth/reset-password", async (request) => {
     const input = resetPasswordSchema.parse(request.body);
     const tokenHash = createHash("sha256").update(input.token).digest("hex");
 
-    return store.update(async (data) => {
+    const result = await store.update((data) => {
       const nowMs = Date.now();
       const now = new Date(nowMs).toISOString();
 
@@ -508,6 +530,7 @@ export function registerAuthRoutes(app: ApiRouteApp, context: ApiRouteContext): 
         message: "Password reset successfully. Please login with your new password."
       });
     });
+    return result;
   });
 
   app.post("/api/auth/verify-email", async (request) => {
@@ -538,7 +561,7 @@ export function registerAuthRoutes(app: ApiRouteApp, context: ApiRouteContext): 
     if (user.emailVerifiedAt) {
       return envelope(request, { ok: true, message: "Email is already verified" });
     }
-    return store.update(async (data) => {
+    const result = await store.update((data) => {
       // 重发冷却：同一用户两次重发至少间隔 RESEND_VERIFICATION_COOLDOWN_SECONDS（默认 60s），
       // 防连点轰炸收件箱、省邮件配额。此处尚无写入，抛错回滚无副作用。
       const cooldownSeconds = envNumber("RESEND_VERIFICATION_COOLDOWN_SECONDS", 60);
@@ -574,14 +597,21 @@ export function registerAuthRoutes(app: ApiRouteApp, context: ApiRouteContext): 
         createdAt: now
       });
       const verifyUrl = `${envString("WEB_ORIGIN", "http://127.0.0.1:3100")}/verify-email?token=${verifyTokenPlain}`;
-      try {
-        await mailer.sendEmail(buildVerificationEmail({ to: user.email, nickname: user.nickname, verifyUrl }));
-        request.log.info({ userId: user.id }, "Verification email resent");
-      } catch (error) {
-        request.log.error({ userId: user.id, error }, "Failed to resend verification email");
-      }
-      return envelope(request, { ok: true, message: "Verification email sent" });
+      return { user: { id: user.id, email: user.email, nickname: user.nickname }, verifyUrl };
     });
+    try {
+      await mailer.sendEmail(
+        buildVerificationEmail({
+          to: result.user.email,
+          nickname: result.user.nickname,
+          verifyUrl: result.verifyUrl
+        })
+      );
+      request.log.info({ userId: result.user.id }, "Verification email resent");
+    } catch (error) {
+      request.log.error({ userId: result.user.id, error }, "Failed to resend verification email");
+    }
+    return envelope(request, { ok: true, message: "Verification email sent" });
   });
 
   app.get("/api/auth/me", async (request) => {

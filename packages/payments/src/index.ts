@@ -5,6 +5,7 @@ export interface CreatePaymentInput {
   orderNo: string;
   amountCents: number;
   currency: string;
+  idempotencyKey?: string;
 }
 
 export interface CreatePaymentResult {
@@ -191,7 +192,8 @@ export class StripePaymentProvider implements PaymentProvider {
       signal: AbortSignal.timeout(this.timeoutMs),
       headers: {
         Authorization: `Bearer ${this.secretKey}`,
-        "Content-Type": "application/x-www-form-urlencoded"
+        "Content-Type": "application/x-www-form-urlencoded",
+        "Idempotency-Key": input.idempotencyKey ?? `checkout_${input.orderId}`
       },
       body
     });

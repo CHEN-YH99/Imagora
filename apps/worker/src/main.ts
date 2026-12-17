@@ -38,6 +38,7 @@ import {
   type StoreData
 } from "@imagora/shared";
 import { createWorkerMaintenanceGate } from "./maintenance-runtime.js";
+import { createReferenceImageCleanupRunner } from "./reference-image-maintenance-runtime.js";
 import { createWorkerShutdownController } from "./shutdown-runtime.js";
 import { createGenerationProgressReporter, type ReportGenerationProgress } from "./generation-progress-runtime.js";
 
@@ -102,12 +103,19 @@ const openAiProvider = new OpenAiImageGenerationProvider({
 });
 const mockProvider = createImageGenerationProvider("mock");
 const storage = createObjectStorage();
+const referenceImageCleanupRunner = createReferenceImageCleanupRunner(
+  store,
+  (storageKey) => storage.deleteObject(storageKey),
+  (imageId, phase, error) =>
+    logger.warn({ imageId, phase, err: error }, "expired reference image cleanup failed")
+);
 const safety = createSafetyProvider();
 const queueProvider = process.env.QUEUE_PROVIDER ?? "inline";
 const pollIntervalMs = Number(process.env.WORKER_POLL_INTERVAL_MS ?? 2500);
 const workerMaintenanceGate = createWorkerMaintenanceGate(envNumber("WORKER_MAINTENANCE_INTERVAL_MS", 60_000));
 let inlineTickPromise: Promise<void> | null = null;
 let inlineTimer: NodeJS.Timeout | null = null;
+let maintenanceTimer: NodeJS.Timeout | null = null;
 let generationWorker: GenerationWorkerHandle | null = null;
 const shutdownController = createWorkerShutdownController({
   stopAcceptingWork() {
@@ -115,6 +123,10 @@ const shutdownController = createWorkerShutdownController({
     if (inlineTimer) {
       clearInterval(inlineTimer);
       inlineTimer = null;
+    }
+    if (maintenanceTimer) {
+      clearInterval(maintenanceTimer);
+      maintenanceTimer = null;
     }
   },
   async closeGenerationWorker() {
@@ -188,6 +200,17 @@ process.on("SIGINT", () => {
 process.on("SIGTERM", () => {
   void shutdownController.shutdown("SIGTERM");
 });
+
+function scheduleWorkerMaintenance(): void {
+  if (!workerMaintenanceGate.shouldRun()) return;
+  void runWorkerMaintenance().catch((error) => {
+    logger.warn(mapProviderFailure(error), "worker maintenance failed");
+  });
+}
+
+maintenanceTimer = setInterval(scheduleWorkerMaintenance, 15_000);
+maintenanceTimer.unref();
+scheduleWorkerMaintenance();
 
 if (queueProvider === "bullmq") {
   generationWorker = startGenerationWorker(processQueuedJob);
@@ -672,6 +695,10 @@ async function runWorkerMaintenance(): Promise<void> {
     ...generationMaintenanceOptions(),
     incidentRetentionMax: incidentRetentionMax()
   });
+  const referenceImages = await referenceImageCleanupRunner.run({ now: new Date().toISOString() });
+  if (referenceImages.deleted > 0) {
+    logger.info({ deletedReferenceImages: referenceImages.deleted }, "expired reference images cleaned up");
+  }
 }
 
 function generationMaintenanceOptions() {

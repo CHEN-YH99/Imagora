@@ -26,6 +26,10 @@ import {
 } from "@imagora/shared";
 import type { ApiRouteApp, ApiRouteContext } from "./types.js";
 
+function positiveSafeInteger(value: number, fallback: number): number {
+  return Number.isSafeInteger(value) && value > 0 ? value : fallback;
+}
+
 export function registerGenerationRoutes(app: ApiRouteApp, context: ApiRouteContext): void {
   const generationEvents = createGenerationEventsRuntime(context.store);
   app.addHook("preClose", async () => generationEvents.close());
@@ -509,6 +513,7 @@ export function registerGenerationRoutes(app: ApiRouteApp, context: ApiRouteCont
   app.post("/api/uploads/reference-images", { bodyLimit: uploadBodyLimitBytes() }, async (request, reply) => {
     assertFeatureEnabled("uploads");
     const { user } = await requireSession(request);
+    assertEmailVerified(user);
     const input = referenceUploadSchema.parse(request.body);
     return persistReferenceUpload(request, reply, user.id, input);
   });
@@ -536,6 +541,7 @@ export function registerGenerationRoutes(app: ApiRouteApp, context: ApiRouteCont
   app.post("/api/images/:imageId/reference", async (request, reply) => {
     assertFeatureEnabled("uploads");
     const { user } = await requireSession(request);
+    assertEmailVerified(user);
     const { imageId } = imageParamSchema.parse(request.params);
     const result = await store.readImages({ userId: user.id, imageId, offset: 0, limit: 1 });
     const image = mustFindOwnImage(result, user.id, imageId);
@@ -588,8 +594,15 @@ export function registerGenerationRoutes(app: ApiRouteApp, context: ApiRouteCont
       );
     }
 
+    const quotaNow = new Date().toISOString();
+    const quotaNowMs = Date.parse(quotaNow);
+    const maxCount = positiveSafeInteger(envNumber("UPLOAD_REFERENCE_MAX_COUNT", 10), 10);
+    const maxBytes = positiveSafeInteger(envNumber("UPLOAD_REFERENCE_MAX_BYTES", 50 * 1024 * 1024), 50 * 1024 * 1024);
     const scope = {
-      referenceImages: { content: { userId, hash: upload.contentHash } }
+      referenceImages: {
+        activeForUser: { userId, now: quotaNow },
+        content: { userId, hash: upload.contentHash }
+      }
     } satisfies StoreScope;
     const findReusable = (data: StoreData) =>
       data.referenceImages.find(
@@ -598,11 +611,29 @@ export function registerGenerationRoutes(app: ApiRouteApp, context: ApiRouteCont
           image.contentHash === upload.contentHash &&
           !image.deletedAt &&
           image.safetyStatus === "PASSED" &&
-          Date.parse(image.expiresAt) > Date.now()
+          Date.parse(image.expiresAt) > quotaNowMs
       );
+    const assertQuota = (data: StoreData) => {
+      const activeImages = data.referenceImages.filter(
+        (image) => image.userId === userId && !image.deletedAt && Date.parse(image.expiresAt) > quotaNowMs
+      );
+      const activeBytes = activeImages.reduce((total, image) => total + image.fileSize, 0);
+      if (activeImages.length + 1 > maxCount || activeBytes + upload.fileSize > maxBytes) {
+        throw new AppError("UPLOAD_QUOTA_EXCEEDED", "参考图数量或总容量已达到账号上限。", 409, {
+          activeCount: activeImages.length,
+          activeBytes,
+          uploadBytes: upload.fileSize,
+          maxCount,
+          maxBytes
+        });
+      }
+    };
     const existing = await store.updateScoped(scope, (data) => {
       assertFeatureEnabled("uploads");
-      return findReusable(data);
+      const reusable = findReusable(data);
+      if (reusable) return reusable;
+      assertQuota(data);
+      return undefined;
     });
     if (existing) return envelope(request, { referenceImage: await referenceWithPreview(existing), duplicate: true });
 
@@ -628,6 +659,7 @@ export function registerGenerationRoutes(app: ApiRouteApp, context: ApiRouteCont
         assertFeatureEnabled("uploads");
         const duplicate = findReusable(data);
         if (duplicate) return { referenceImage: duplicate, created: false };
+        assertQuota(data);
         const now = new Date().toISOString();
         const referenceImage: ReferenceImage = {
           id,

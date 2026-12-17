@@ -12,6 +12,8 @@ export interface StoreScope {
         userId?: string;
         ids?: string[];
         clientRequestIds?: string[];
+        referenceImageIds?: string[];
+        activeReferenceImagesOnly?: boolean;
         activeConversationIds?: string[];
         includeConversationActive?: boolean;
       }
@@ -19,7 +21,12 @@ export interface StoreScope {
   conversations?: { userId: string; ids?: string[]; loadedTasks?: boolean };
   /** loadedTasks：已加载任务的全部 TASK 流水（扣费、退款），并允许追加。 */
   creditLedgerEntries?: "loadedTasks" | "append" | { userIds: string[] };
-  referenceImages?: { ids?: string[]; loadedTasks?: boolean; content?: { userId: string; hash: string } };
+  referenceImages?: {
+    ids?: string[];
+    loadedTasks?: boolean;
+    content?: { userId: string; hash: string };
+    activeForUser?: { userId: string; now: string };
+  };
   safetyRules?: "active";
   operationalIncidents?: { openTaskIds: string[] };
   safetyEvents?: "append";
@@ -68,10 +75,15 @@ export function selectScopedGenerationTasks(tasks: GenerationTask[], scope: Stor
   }
   const ids = new Set(taskScope.ids ?? []);
   const clientRequestIds = new Set(taskScope.clientRequestIds ?? []);
+  const referenceImageIds = new Set(taskScope.referenceImageIds ?? []);
   const selected = tasks.filter(
     (task) =>
       (!taskScope.userId || task.userId === taskScope.userId) &&
-      (ids.has(task.id) || clientRequestIds.has(task.clientRequestId))
+      (ids.has(task.id) ||
+        clientRequestIds.has(task.clientRequestId) ||
+        (task.referenceImageId !== null &&
+          referenceImageIds.has(task.referenceImageId) &&
+          (!taskScope.activeReferenceImagesOnly || task.status === "PENDING" || task.status === "RUNNING")))
   );
   const conversationIds = new Set(taskScope.activeConversationIds ?? []);
   if (taskScope.includeConversationActive) {
@@ -131,10 +143,15 @@ export function projectStoreScope(data: StoreData, scope: StoreScope): StoreData
     projected.creditLedgerEntries = data.creditLedgerEntries.filter((entry) => ledgerUserIds.has(entry.userId));
   }
   const referenceContent = scope.referenceImages?.content;
+  const activeReferenceImages = scope.referenceImages?.activeForUser;
   projected.referenceImages = data.referenceImages.filter(
     (image) =>
       referenceImageIds.has(image.id) ||
-      (referenceContent && image.userId === referenceContent.userId && image.contentHash === referenceContent.hash)
+      (referenceContent && image.userId === referenceContent.userId && image.contentHash === referenceContent.hash) ||
+      (activeReferenceImages &&
+        image.userId === activeReferenceImages.userId &&
+        !image.deletedAt &&
+        image.expiresAt > activeReferenceImages.now)
   );
   if (scope.safetyRules === "active") {
     projected.safetyRules = data.safetyRules.filter((rule) => rule.status === "ACTIVE");

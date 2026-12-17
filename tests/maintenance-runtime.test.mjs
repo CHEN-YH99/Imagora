@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mkdtemp } from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join, relative } from "node:path";
 import { JsonStore } from "../packages/database/dist/index.js";
 import { createEmptyStoreData } from "../packages/database/dist/prisma-store-persistence.js";
 import { createGenerationMaintenanceRunner } from "../packages/database/dist/maintenance-runtime.js";
+import { createReferenceImageCleanupRunner } from "../apps/worker/dist/reference-image-maintenance-runtime.js";
 
 const now = "2026-09-28T12:00:00.000Z";
 const earlier = "2026-09-28T10:00:00.000Z";
@@ -303,6 +304,72 @@ test("invalid runner options reject before any store access", async () => {
   ]) {
     await assert.rejects(runner.run({ ...options, ...override }), RangeError);
   }
+});
+
+test("expired reference cleanup preserves active tasks and retries failed object deletion", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "imagora-reference-cleanup-"));
+  t.after(async () => {
+    assert.ok(!relative(tmpdir(), directory).startsWith("..") && !isAbsolute(relative(tmpdir(), directory)));
+    await rm(directory, { recursive: true, force: true });
+  });
+  const store = new JsonStore(join(directory, "store.json"));
+  const data = createEmptyStoreData();
+  const reference = (id, expiresAt) => ({
+    id,
+    userId: "user-a",
+    storageKey: `reference/${id}.png`,
+    publicUrl: "",
+    originalFileName: `${id}.png`,
+    mimeType: "image/png",
+    fileSize: 12,
+    width: 1,
+    height: 1,
+    contentHash: id,
+    safetyStatus: "PASSED",
+    createdAt: now,
+    expiresAt,
+    deletedAt: null
+  });
+  data.referenceImages = [
+    reference("expired-a", new Date(0).toISOString()),
+    reference("expired-b", new Date(0).toISOString()),
+    reference("active", new Date(0).toISOString()),
+    reference("future", later)
+  ];
+  data.generationTasks = [{ id: "active-task", userId: "user-a", status: "RUNNING", referenceImageId: "active" }];
+  await store.write(data);
+
+  let failExpiredA = true;
+  const deletedKeys = [];
+  const failures = [];
+  const runner = createReferenceImageCleanupRunner(
+    store,
+    async (storageKey) => {
+      deletedKeys.push(storageKey);
+      if (storageKey === "reference/expired-a.png" && failExpiredA) {
+        failExpiredA = false;
+        throw new Error("storage unavailable");
+      }
+    },
+    (imageId, phase) => failures.push({ imageId, phase })
+  );
+
+  assert.deepEqual(await runner.run({ now, batchSize: 1 }), { scanned: 1, deleted: 0, deferred: 0, failed: 1 });
+  const afterFailure = await store.read();
+  assert.ok(afterFailure.referenceImages.find((image) => image.id === "expired-a").deletedAt);
+  assert.ok(afterFailure.referenceImages.some((image) => image.id === "active"));
+  assert.ok(afterFailure.referenceImages.some((image) => image.id === "future"));
+
+  assert.deepEqual(await runner.run({ now, batchSize: 1 }), { scanned: 1, deleted: 1, deferred: 0, failed: 0 });
+  assert.deepEqual(await runner.run({ now, batchSize: 1 }), { scanned: 1, deleted: 1, deferred: 0, failed: 0 });
+  const remaining = await store.read();
+  assert.deepEqual(remaining.referenceImages.map((image) => image.id).sort(), ["active", "future"]);
+  assert.deepEqual(deletedKeys, [
+    "reference/expired-a.png",
+    "reference/expired-b.png",
+    "reference/expired-a.png"
+  ]);
+  assert.deepEqual(failures, [{ imageId: "expired-a", phase: "storage" }]);
 });
 
 async function temporaryStore(data) {
