@@ -22,7 +22,7 @@ export interface ApiRouteContext {
   requireAuth: (request: FastifyRequest) => Promise<{ user: User; data: StoreData }>;
   requireSession: (request: FastifyRequest) => Promise<{ user: User }>;
   requireAdminSession: (request: FastifyRequest) => Promise<{ user: User }>;
-  requireAdmin: (request: FastifyRequest) => Promise<{ user: User; data: StoreData }>;
+  requireAdmin: (request: FastifyRequest) => Promise<{ user: User }>;
   taskWithRefund: (
     data: Pick<StoreData, "creditLedgerEntries">,
     task: GenerationTask

@@ -1,21 +1,10 @@
 import { issueInviteCode } from "@imagora/database";
-import { AppError, type InviteCode, type StoreData } from "@imagora/shared";
+import { AppError, type StoreData } from "@imagora/shared";
 import { z } from "zod";
 import type { ApiRouteApp, ApiRouteContext } from "./types.js";
 
 const batchSchema = z.object({ count: z.number().int().min(1).max(50) }).strict();
 const idSchema = z.object({ id: z.string().uuid() });
-
-function describe(invite: InviteCode, emails: Map<string, string>) {
-  return {
-    id: invite.id,
-    suffix: invite.suffix,
-    createdAt: invite.createdAt,
-    boundAt: invite.boundAt,
-    boundEmail: invite.boundUserId ? (emails.get(invite.boundUserId) ?? "已注销账号") : null,
-    revokedAt: invite.revokedAt
-  };
-}
 
 function ensureAdmin(data: StoreData, id: string) {
   if (!data.users.some((u) => u.id === id && u.role === "ADMIN" && u.status === "ACTIVE")) {
@@ -27,15 +16,10 @@ export function registerInviteRoutes(app: ApiRouteApp, context: ApiRouteContext)
   const { requireAdmin, requireAdminSession, store, audit, envelope } = context;
 
   app.get("/api/admin/invite-codes", async (request, reply) => {
-    const { data, user } = await requireAdmin(request);
-    ensureAdmin(data, user.id);
-    const emails = new Map(data.users.filter((u) => u.status !== "DELETED").map((u) => [u.id, u.email]));
+    await requireAdmin(request);
+    const invites = await store.readAdminData("invites", undefined);
     reply.header("Cache-Control", "no-store");
-    return envelope(request, {
-      invites: data.inviteCodes
-        .map((invite) => describe(invite, emails))
-        .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
-    });
+    return envelope(request, { invites });
   });
 
   app.post("/api/admin/invite-codes", async (request, reply) => {

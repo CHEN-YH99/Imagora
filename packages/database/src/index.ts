@@ -42,7 +42,11 @@ import {
   type CreditExpiryQuery,
   type ExpiredReferenceImageQuery
 } from "./maintenance-queries.js";
-export type { GenerationMaintenanceQuery, CreditExpiryQuery, ExpiredReferenceImageQuery } from "./maintenance-queries.js";
+export type {
+  GenerationMaintenanceQuery,
+  CreditExpiryQuery,
+  ExpiredReferenceImageQuery
+} from "./maintenance-queries.js";
 export { createGenerationMaintenanceRunner } from "./maintenance-runtime.js";
 import {
   applyStoreDiff,
@@ -66,9 +70,127 @@ export type {
 const workspaceRoot = resolve(fileURLToPath(new URL("../../..", import.meta.url)));
 const defaultPath = resolve(workspaceRoot, "data", "imagora-store.json");
 
+type AdminSafeUser = Omit<User, "passwordHash">;
+
+export interface AdminUsersQuery {
+  emailVerified?: "true" | "false";
+  sortBy: "createdAt" | "lastLoginAt" | "balance";
+  direction: "asc" | "desc";
+  status?: User["status"];
+  role?: User["role"];
+  search?: string;
+  offset: number;
+  limit: number;
+}
+
+export interface AdminDateRangeQuery {
+  createdFrom?: string;
+  createdTo?: string;
+  limit: number;
+}
+
+export interface AdminTasksQuery extends AdminDateRangeQuery {
+  status?: StoreData["generationTasks"][number]["status"];
+  userId?: string;
+}
+
+export interface AdminImagesQuery extends AdminDateRangeQuery {
+  visibility?: StoreData["generatedImages"][number]["visibility"];
+  userId?: string;
+}
+
+export interface AdminOrdersQuery extends AdminDateRangeQuery {
+  status?: StoreData["orders"][number]["status"];
+  userId?: string;
+  orderNo?: string;
+}
+
+export interface AdminReadQueryMap {
+  users: {
+    query: AdminUsersQuery;
+    result: { users: Array<AdminSafeUser & { balance: number }>; total: number };
+  };
+  user: {
+    query: { userId: string };
+    result: {
+      user: AdminSafeUser;
+      account: StoreData["creditAccounts"][number] | undefined;
+      stats: {
+        totalOrders: number;
+        paidOrders: number;
+        totalTasks: number;
+        succeededTasks: number;
+        totalImages: number;
+      };
+      recentOrders: StoreData["orders"];
+      recentTasks: StoreData["generationTasks"];
+    } | null;
+  };
+  tasks: { query: AdminTasksQuery; result: StoreData["generationTasks"] };
+  task: {
+    query: { taskId: string };
+    result: {
+      task: StoreData["generationTasks"][number];
+      user: AdminSafeUser;
+      images: StoreData["generatedImages"];
+    } | null;
+  };
+  images: { query: AdminImagesQuery; result: StoreData["generatedImages"] };
+  image: {
+    query: { imageId: string };
+    result: {
+      image: StoreData["generatedImages"][number];
+      user: AdminSafeUser;
+      task: StoreData["generationTasks"][number];
+    } | null;
+  };
+  orders: { query: AdminOrdersQuery; result: StoreData["orders"] };
+  order: {
+    query: { orderId: string };
+    result: {
+      order: StoreData["orders"][number];
+      user: AdminSafeUser;
+      plan: Plan | undefined;
+      paymentEvents: StoreData["paymentEvents"];
+    } | null;
+  };
+  plans: { query: undefined; result: Plan[] };
+  auditLogs: {
+    query: { adminUserId?: string; action?: string; targetType?: string; targetId?: string; limit: number };
+    result: StoreData["adminAuditLogs"];
+  };
+  safetyRules: { query: undefined; result: StoreData["safetyRules"] };
+  safetyEvents: {
+    query: { status?: StoreData["safetyEvents"][number]["status"]; limit: number };
+    result: StoreData["safetyEvents"];
+  };
+  safetyAppeals: {
+    query: {
+      userId?: string;
+      status?: StoreData["safetyAppeals"][number]["status"];
+      limit?: number;
+    };
+    result: StoreData["safetyAppeals"];
+  };
+  invites: {
+    query: undefined;
+    result: Array<
+      Pick<StoreData["inviteCodes"][number], "id" | "suffix" | "createdAt" | "boundAt" | "revokedAt"> & {
+        boundEmail: string | null;
+      }
+    >;
+  };
+}
+
+export type AdminReadKind = keyof AdminReadQueryMap;
+
 export interface Store {
   initialize(): Promise<void>;
   read(): Promise<StoreData>;
+  readAdminData<K extends AdminReadKind>(
+    kind: K,
+    query: AdminReadQueryMap[K]["query"]
+  ): Promise<AdminReadQueryMap[K]["result"]>;
   readSession(token: string): Promise<SessionIdentity | null>;
   readGenerationTasks(query: GenerationTasksQuery): Promise<GenerationTasksData>;
   readConversations(query: ConversationsQuery): Promise<{ conversations: Conversation[]; total: number }>;
@@ -227,6 +349,13 @@ export class JsonStore implements Store {
 
   async read(): Promise<StoreData> {
     return structuredClone(await this.readSnapshot());
+  }
+
+  async readAdminData<K extends AdminReadKind>(
+    kind: K,
+    query: AdminReadQueryMap[K]["query"]
+  ): Promise<AdminReadQueryMap[K]["result"]> {
+    return structuredClone(selectAdminData(await this.readSnapshot(), kind, query));
   }
 
   async readSession(token: string): Promise<SessionIdentity | null> {
@@ -729,6 +858,13 @@ class DevelopmentFallbackStore implements Store {
     return this.run((store) => store.read());
   }
 
+  async readAdminData<K extends AdminReadKind>(
+    kind: K,
+    query: AdminReadQueryMap[K]["query"]
+  ): Promise<AdminReadQueryMap[K]["result"]> {
+    return this.run((store) => store.readAdminData(kind, query));
+  }
+
   async readGenerationStream(query: GenerationStreamQuery): Promise<GenerationStreamData> {
     return this.run((store) => store.readGenerationStream(query));
   }
@@ -1100,6 +1236,17 @@ export class PrismaStore implements Store {
   async read(): Promise<StoreData> {
     await this.ensureSeeded();
     return this.readFromClient(this.prisma);
+  }
+
+  async readAdminData<K extends AdminReadKind>(
+    kind: K,
+    query: AdminReadQueryMap[K]["query"]
+  ): Promise<AdminReadQueryMap[K]["result"]> {
+    // 多个详情/计数查询共享只读快照；不获取全局写锁，也不加载无关实体。
+    return this.prisma.$transaction((tx) => readPrismaAdminData(tx, kind, query), {
+      isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead,
+      timeout: 5_000
+    });
   }
 
   async readGenerationStream(query: GenerationStreamQuery): Promise<GenerationStreamData> {
@@ -1532,7 +1679,9 @@ export class PrismaStore implements Store {
               where: {
                 OR: [
                   ...(referenceImageIds.length ? [{ id: { in: referenceImageIds } }] : []),
-                  ...(referenceContent ? [{ userId: referenceContent.userId, contentHash: referenceContent.hash }] : []),
+                  ...(referenceContent
+                    ? [{ userId: referenceContent.userId, contentHash: referenceContent.hash }]
+                    : []),
                   ...(activeReferenceImages
                     ? [
                         {
@@ -1589,6 +1738,621 @@ export class PrismaStore implements Store {
     const before = await this.readFromClient(tx);
     await persistStoreDiff(tx, before, createInitialData());
   }
+}
+
+function selectAdminData<K extends AdminReadKind>(
+  data: StoreData,
+  kind: K,
+  query: AdminReadQueryMap[K]["query"]
+): AdminReadQueryMap[K]["result"] {
+  let result: unknown;
+  switch (kind) {
+    case "users": {
+      const input = query as AdminReadQueryMap["users"]["query"];
+      const balances = new Map(data.creditAccounts.map((account) => [account.userId, account.balance]));
+      const search = input.search?.toLowerCase();
+      const matching = data.users
+        .filter(
+          (user) =>
+            (!input.status || user.status === input.status) &&
+            (!input.role || user.role === input.role) &&
+            (!input.emailVerified || Boolean(user.emailVerifiedAt) === (input.emailVerified === "true")) &&
+            (!search || [user.email, user.nickname, user.id].some((value) => value.toLowerCase().includes(search)))
+        )
+        .sort((left, right) => {
+          const leftValue = input.sortBy === "balance" ? (balances.get(left.id) ?? 0) : left[input.sortBy];
+          const rightValue = input.sortBy === "balance" ? (balances.get(right.id) ?? 0) : right[input.sortBy];
+          if (leftValue === rightValue) return left.id.localeCompare(right.id);
+          if (leftValue === null) return 1;
+          if (rightValue === null) return -1;
+          return (leftValue < rightValue ? -1 : 1) * (input.direction === "asc" ? 1 : -1);
+        });
+      result = {
+        users: matching.slice(input.offset, input.offset + input.limit).map((user) => ({
+          ...withoutPassword(user),
+          balance: balances.get(user.id) ?? 0
+        })),
+        total: matching.length
+      };
+      break;
+    }
+    case "user": {
+      const { userId } = query as AdminReadQueryMap["user"]["query"];
+      const user = data.users.find((item) => item.id === userId);
+      if (!user) {
+        result = null;
+        break;
+      }
+      const orders = data.orders.filter((item) => item.userId === userId).sort(compareCreatedDescending);
+      const tasks = data.generationTasks.filter((item) => item.userId === userId).sort(compareCreatedDescending);
+      result = {
+        user: withoutPassword(user),
+        account: data.creditAccounts.find((item) => item.userId === userId),
+        stats: {
+          totalOrders: orders.length,
+          paidOrders: orders.filter((item) => item.status === "PAID").length,
+          totalTasks: tasks.length,
+          succeededTasks: tasks.filter((item) => item.status === "SUCCEEDED").length,
+          totalImages: data.generatedImages.filter((item) => item.userId === userId).length
+        },
+        recentOrders: orders.slice(0, 10),
+        recentTasks: tasks.slice(0, 10)
+      };
+      break;
+    }
+    case "tasks": {
+      const input = query as AdminReadQueryMap["tasks"]["query"];
+      result = data.generationTasks
+        .filter(
+          (task) =>
+            (!input.status || task.status === input.status) &&
+            (!input.userId || task.userId === input.userId) &&
+            inCreatedRange(task.createdAt, input)
+        )
+        .sort(compareCreatedDescending)
+        .slice(0, input.limit);
+      break;
+    }
+    case "task": {
+      const { taskId } = query as AdminReadQueryMap["task"]["query"];
+      const task = data.generationTasks.find((item) => item.id === taskId);
+      const user = task && data.users.find((item) => item.id === task.userId);
+      result =
+        task && user
+          ? {
+              task,
+              user: withoutPassword(user),
+              images: data.generatedImages.filter((image) => image.taskId === taskId).sort(compareCreatedDescending)
+            }
+          : null;
+      break;
+    }
+    case "images": {
+      const input = query as AdminReadQueryMap["images"]["query"];
+      result = data.generatedImages
+        .filter(
+          (image) =>
+            (!input.visibility || image.visibility === input.visibility) &&
+            (!input.userId || image.userId === input.userId) &&
+            inCreatedRange(image.createdAt, input)
+        )
+        .sort(compareCreatedDescending)
+        .slice(0, input.limit);
+      break;
+    }
+    case "image": {
+      const { imageId } = query as AdminReadQueryMap["image"]["query"];
+      const image = data.generatedImages.find((item) => item.id === imageId && !item.deletedAt);
+      const user = image && data.users.find((item) => item.id === image.userId);
+      const task = image && data.generationTasks.find((item) => item.id === image.taskId);
+      result = image && user && task ? { image, user: withoutPassword(user), task } : null;
+      break;
+    }
+    case "orders": {
+      const input = query as AdminReadQueryMap["orders"]["query"];
+      const orderNo = input.orderNo?.toLowerCase();
+      result = data.orders
+        .filter(
+          (order) =>
+            (!input.status || order.status === input.status) &&
+            (!input.userId || order.userId === input.userId) &&
+            (!orderNo || order.orderNo.toLowerCase().includes(orderNo)) &&
+            inCreatedRange(order.createdAt, input)
+        )
+        .sort(compareCreatedDescending)
+        .slice(0, input.limit);
+      break;
+    }
+    case "order": {
+      const { orderId } = query as AdminReadQueryMap["order"]["query"];
+      const order = data.orders.find((item) => item.id === orderId);
+      const user = order && data.users.find((item) => item.id === order.userId);
+      result =
+        order && user
+          ? {
+              order,
+              user: withoutPassword(user),
+              plan: data.plans.find((item) => item.id === order.planId),
+              paymentEvents: data.paymentEvents
+                .filter((item) => item.orderId === orderId)
+                .sort(compareCreatedDescending)
+            }
+          : null;
+      break;
+    }
+    case "plans":
+      result = [...data.plans].sort(
+        (left, right) => left.sortOrder - right.sortOrder || left.id.localeCompare(right.id)
+      );
+      break;
+    case "auditLogs": {
+      const input = query as AdminReadQueryMap["auditLogs"]["query"];
+      result = data.adminAuditLogs
+        .filter(
+          (log) =>
+            (!input.adminUserId || log.adminUserId === input.adminUserId) &&
+            (!input.action || log.action === input.action) &&
+            (!input.targetType || log.targetType === input.targetType) &&
+            (!input.targetId || log.targetId === input.targetId)
+        )
+        .sort(compareCreatedDescending)
+        .slice(0, input.limit);
+      break;
+    }
+    case "safetyRules":
+      result = [...data.safetyRules].sort(compareCreatedDescending);
+      break;
+    case "safetyEvents": {
+      const input = query as AdminReadQueryMap["safetyEvents"]["query"];
+      result = data.safetyEvents
+        .filter((event) => !input.status || event.status === input.status)
+        .sort(compareCreatedDescending)
+        .slice(0, input.limit);
+      break;
+    }
+    case "safetyAppeals": {
+      const input = query as AdminReadQueryMap["safetyAppeals"]["query"];
+      const appeals = data.safetyAppeals
+        .filter(
+          (appeal) =>
+            (!input.userId || appeal.userId === input.userId) && (!input.status || appeal.status === input.status)
+        )
+        .sort(compareCreatedDescending);
+      result = input.limit === undefined ? appeals : appeals.slice(0, input.limit);
+      break;
+    }
+    case "invites": {
+      const emails = new Map(
+        data.users.filter((user) => user.status !== "DELETED").map((user) => [user.id, user.email])
+      );
+      result = data.inviteCodes
+        .map((invite) => ({
+          id: invite.id,
+          suffix: invite.suffix,
+          createdAt: invite.createdAt,
+          boundAt: invite.boundAt,
+          boundEmail: invite.boundUserId ? (emails.get(invite.boundUserId) ?? "已注销账号") : null,
+          revokedAt: invite.revokedAt
+        }))
+        .sort(compareCreatedDescending);
+      break;
+    }
+  }
+  return result as AdminReadQueryMap[K]["result"];
+}
+
+function inCreatedRange(createdAt: string, query: AdminDateRangeQuery): boolean {
+  const timestamp = Date.parse(createdAt);
+  return (
+    (!query.createdFrom || timestamp >= Date.parse(query.createdFrom)) &&
+    (!query.createdTo || timestamp <= Date.parse(query.createdTo))
+  );
+}
+
+function compareCreatedDescending<T extends { createdAt: string; id: string }>(left: T, right: T): number {
+  return right.createdAt.localeCompare(left.createdAt) || right.id.localeCompare(left.id);
+}
+
+type AdminSafeUserRow = Pick<
+  UserRow,
+  | "id"
+  | "email"
+  | "nickname"
+  | "avatarUrl"
+  | "role"
+  | "status"
+  | "emailVerifiedAt"
+  | "createdAt"
+  | "updatedAt"
+  | "lastLoginAt"
+>;
+
+const adminSafeUserSelect = {
+  id: true,
+  email: true,
+  nickname: true,
+  avatarUrl: true,
+  role: true,
+  status: true,
+  emailVerifiedAt: true,
+  createdAt: true,
+  updatedAt: true,
+  lastLoginAt: true
+} satisfies Prisma.UserSelect;
+
+function adminSafeUserFromRow(user: AdminSafeUserRow): AdminSafeUser {
+  return {
+    id: user.id,
+    email: user.email,
+    nickname: user.nickname,
+    avatarUrl: user.avatarUrl,
+    role: user.role,
+    status: user.status,
+    emailVerifiedAt: user.emailVerifiedAt?.toISOString() ?? null,
+    createdAt: user.createdAt.toISOString(),
+    updatedAt: user.updatedAt.toISOString(),
+    lastLoginAt: user.lastLoginAt?.toISOString() ?? null
+  };
+}
+
+function escapePrismaContains(value: string): string {
+  return value.replace(/[\\%_]/g, "\\$&");
+}
+
+async function readPrismaAdminData<K extends AdminReadKind>(
+  tx: Prisma.TransactionClient,
+  kind: K,
+  query: AdminReadQueryMap[K]["query"]
+): Promise<AdminReadQueryMap[K]["result"]> {
+  let result: unknown;
+  switch (kind) {
+    case "users": {
+      const input = query as AdminReadQueryMap["users"]["query"];
+      const search = input.search ? escapePrismaContains(input.search) : undefined;
+      const where: Prisma.UserWhereInput = {
+        ...(input.status ? { status: input.status } : {}),
+        ...(input.role ? { role: input.role } : {}),
+        ...(input.emailVerified ? { emailVerifiedAt: input.emailVerified === "true" ? { not: null } : null } : {}),
+        ...(search
+          ? {
+              OR: [
+                { id: { contains: search, mode: "insensitive" } },
+                { email: { contains: search, mode: "insensitive" } },
+                { nickname: { contains: search, mode: "insensitive" } }
+              ]
+            }
+          : {})
+      };
+      const orderBy: Prisma.UserOrderByWithRelationInput[] =
+        input.sortBy === "lastLoginAt"
+          ? [{ lastLoginAt: { sort: input.direction, nulls: "last" } }, { id: "asc" }]
+          : [{ createdAt: input.direction }, { id: "asc" }];
+      const select = { ...adminSafeUserSelect, creditAccount: { select: { balance: true } } } as const;
+      async function readPage() {
+        if (input.sortBy !== "balance") {
+          return tx.user.findMany({ where, orderBy, skip: input.offset, take: input.limit, select });
+        }
+
+        // 缺少积分账户按余额 0 排序；只回查 SQL 已分页筛出的用户。
+        const parameters: Array<string | number> = [];
+        const bind = (value: string | number) => {
+          parameters.push(value);
+          return "$" + parameters.length;
+        };
+        const filters = ["TRUE"];
+        if (input.status) filters.push("u.status::text = " + bind(input.status));
+        if (input.role) filters.push("u.role::text = " + bind(input.role));
+        if (input.emailVerified) {
+          filters.push(
+            input.emailVerified === "true" ? "u.email_verified_at IS NOT NULL" : "u.email_verified_at IS NULL"
+          );
+        }
+        if (input.search) {
+          const searchParameter = bind(input.search.toLowerCase());
+          filters.push(
+            "(position(lower(" +
+              searchParameter +
+              ") in lower(u.id)) > 0 OR " +
+              "position(lower(" +
+              searchParameter +
+              ") in lower(u.email)) > 0 OR " +
+              "position(lower(" +
+              searchParameter +
+              ") in lower(u.nickname)) > 0)"
+          );
+        }
+        const limitParameter = bind(input.limit);
+        const offsetParameter = bind(input.offset);
+        const direction = input.direction === "asc" ? "ASC" : "DESC";
+        const sql =
+          "SELECT u.id FROM users u LEFT JOIN user_credit_accounts a ON a.user_id = u.id " +
+          "WHERE " +
+          filters.join(" AND ") +
+          " ORDER BY COALESCE(a.balance, 0) " +
+          direction +
+          ", u.id ASC " +
+          "LIMIT " +
+          limitParameter +
+          " OFFSET " +
+          offsetParameter;
+        const ids = await tx.$queryRawUnsafe<Array<{ id: string }>>(sql, ...parameters);
+        if (!ids.length) return [];
+        const rows = await tx.user.findMany({ where: { id: { in: ids.map((row) => row.id) } }, select });
+        const positions = new Map(ids.map((row, index) => [row.id, index]));
+        return rows.sort((left, right) => positions.get(left.id)! - positions.get(right.id)!);
+      }
+      const [rows, total] = await Promise.all([readPage(), tx.user.count({ where })]);
+      result = {
+        users: rows.map(({ creditAccount, ...user }) => ({
+          ...adminSafeUserFromRow(user),
+          balance: creditAccount?.balance ?? 0
+        })),
+        total
+      };
+      break;
+    }
+    case "user": {
+      const { userId } = query as AdminReadQueryMap["user"]["query"];
+      const user = await tx.user.findUnique({
+        where: { id: userId },
+        select: { ...adminSafeUserSelect, creditAccount: true }
+      });
+      if (!user) {
+        result = null;
+        break;
+      }
+      const [orders, tasks, totalOrders, paidOrders, totalTasks, succeededTasks, totalImages] = await Promise.all([
+        tx.order.findMany({ where: { userId }, orderBy: [{ createdAt: "desc" }, { id: "desc" }], take: 10 }),
+        tx.generationTask.findMany({ where: { userId }, orderBy: [{ createdAt: "desc" }, { id: "desc" }], take: 10 }),
+        tx.order.count({ where: { userId } }),
+        tx.order.count({ where: { userId, status: "PAID" } }),
+        tx.generationTask.count({ where: { userId } }),
+        tx.generationTask.count({ where: { userId, status: "SUCCEEDED" } }),
+        tx.generatedImage.count({ where: { userId } })
+      ]);
+      result = {
+        user: adminSafeUserFromRow(user),
+        account: user.creditAccount ? creditAccountFromRow(user.creditAccount) : undefined,
+        stats: { totalOrders, paidOrders, totalTasks, succeededTasks, totalImages },
+        recentOrders: orders.map(orderFromRow),
+        recentTasks: tasks.map(generationTaskFromRow)
+      };
+      break;
+    }
+    case "tasks": {
+      const input = query as AdminReadQueryMap["tasks"]["query"];
+      const where: Prisma.GenerationTaskWhereInput = {
+        ...(input.status ? { status: input.status } : {}),
+        ...(input.userId ? { userId: input.userId } : {}),
+        ...(input.createdFrom || input.createdTo
+          ? {
+              createdAt: {
+                ...(input.createdFrom ? { gte: new Date(input.createdFrom) } : {}),
+                ...(input.createdTo ? { lte: new Date(input.createdTo) } : {})
+              }
+            }
+          : {})
+      };
+      result = (
+        await tx.generationTask.findMany({
+          where,
+          orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+          take: input.limit
+        })
+      ).map(generationTaskFromRow);
+      break;
+    }
+    case "task": {
+      const { taskId } = query as AdminReadQueryMap["task"]["query"];
+      const row = await tx.generationTask.findUnique({
+        where: { id: taskId },
+        include: {
+          user: { select: adminSafeUserSelect },
+          images: { orderBy: [{ createdAt: "desc" }, { id: "desc" }] }
+        }
+      });
+      if (!row) {
+        result = null;
+        break;
+      }
+      const task = generationTaskFromRow(row);
+      result = {
+        task,
+        user: adminSafeUserFromRow(row.user),
+        images: row.images.map((image) => generatedImageFromRow(image, [task]))
+      };
+      break;
+    }
+    case "images": {
+      const input = query as AdminReadQueryMap["images"]["query"];
+      const where: Prisma.GeneratedImageWhereInput = {
+        ...(input.visibility ? { visibility: input.visibility } : {}),
+        ...(input.userId ? { userId: input.userId } : {}),
+        ...(input.createdFrom || input.createdTo
+          ? {
+              createdAt: {
+                ...(input.createdFrom ? { gte: new Date(input.createdFrom) } : {}),
+                ...(input.createdTo ? { lte: new Date(input.createdTo) } : {})
+              }
+            }
+          : {})
+      };
+      const rows = await tx.generatedImage.findMany({
+        where,
+        orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+        take: input.limit,
+        include: { task: true }
+      });
+      result = rows.map((image) => generatedImageFromRow(image, [generationTaskFromRow(image.task)]));
+      break;
+    }
+    case "image": {
+      const { imageId } = query as AdminReadQueryMap["image"]["query"];
+      const row = await tx.generatedImage.findUnique({
+        where: { id: imageId, deletedAt: null },
+        include: { task: true, user: { select: adminSafeUserSelect } }
+      });
+      result = row
+        ? {
+            image: generatedImageFromRow(row, [generationTaskFromRow(row.task)]),
+            user: adminSafeUserFromRow(row.user),
+            task: generationTaskFromRow(row.task)
+          }
+        : null;
+      break;
+    }
+    case "orders": {
+      const input = query as AdminReadQueryMap["orders"]["query"];
+      const where: Prisma.OrderWhereInput = {
+        ...(input.status ? { status: input.status } : {}),
+        ...(input.userId ? { userId: input.userId } : {}),
+        ...(input.orderNo ? { orderNo: { contains: escapePrismaContains(input.orderNo), mode: "insensitive" } } : {}),
+        ...(input.createdFrom || input.createdTo
+          ? {
+              createdAt: {
+                ...(input.createdFrom ? { gte: new Date(input.createdFrom) } : {}),
+                ...(input.createdTo ? { lte: new Date(input.createdTo) } : {})
+              }
+            }
+          : {})
+      };
+      result = (
+        await tx.order.findMany({
+          where,
+          orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+          take: input.limit
+        })
+      ).map(orderFromRow);
+      break;
+    }
+    case "order": {
+      const { orderId } = query as AdminReadQueryMap["order"]["query"];
+      const row = await tx.order.findUnique({
+        where: { id: orderId },
+        include: {
+          user: { select: adminSafeUserSelect },
+          plan: true,
+          paymentEvents: { orderBy: [{ createdAt: "desc" }, { id: "desc" }] }
+        }
+      });
+      result = row
+        ? {
+            order: orderFromRow(row),
+            user: adminSafeUserFromRow(row.user),
+            plan: planFromRow(row.plan),
+            paymentEvents: row.paymentEvents.map((event) => ({
+              id: event.id,
+              provider: event.provider,
+              providerEventId: event.providerEventId,
+              orderId: event.orderId,
+              eventType: event.eventType,
+              payload: event.payload as Record<string, unknown>,
+              processedAt: event.processedAt.toISOString(),
+              createdAt: event.createdAt.toISOString()
+            }))
+          }
+        : null;
+      break;
+    }
+    case "plans":
+      result = (await tx.plan.findMany({ orderBy: [{ sortOrder: "asc" }, { id: "asc" }] })).map(planFromRow);
+      break;
+    case "auditLogs": {
+      const input = query as AdminReadQueryMap["auditLogs"]["query"];
+      const rows = await tx.adminAuditLog.findMany({
+        where: {
+          ...(input.adminUserId ? { adminUserId: input.adminUserId } : {}),
+          ...(input.action ? { action: input.action } : {}),
+          ...(input.targetType ? { targetType: input.targetType } : {}),
+          ...(input.targetId ? { targetId: input.targetId } : {})
+        },
+        orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+        take: input.limit
+      });
+      result = rows.map((log) => ({
+        id: log.id,
+        adminUserId: log.adminUserId,
+        action: log.action,
+        targetType: log.targetType,
+        targetId: log.targetId,
+        reason: log.reason ?? null,
+        before: log.before as Record<string, unknown> | null,
+        after: log.after as Record<string, unknown> | null,
+        ipAddress: log.ipAddress,
+        userAgent: log.userAgent,
+        createdAt: log.createdAt.toISOString()
+      }));
+      break;
+    }
+    case "safetyRules":
+      result = (await tx.safetyRule.findMany({ orderBy: [{ createdAt: "desc" }, { id: "desc" }] })).map(
+        safetyRuleFromRow
+      );
+      break;
+    case "safetyEvents": {
+      const input = query as AdminReadQueryMap["safetyEvents"]["query"];
+      const rows = await tx.safetyEvent.findMany({
+        where: input.status ? { status: input.status } : {},
+        orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+        take: input.limit
+      });
+      result = rows.map((event) => ({
+        id: event.id,
+        userId: event.userId,
+        targetType: event.targetType as StoreData["safetyEvents"][number]["targetType"],
+        targetId: event.targetId,
+        status: event.status,
+        reasonCode: event.reasonCode,
+        reasonMessage: event.reasonMessage,
+        provider: event.provider,
+        createdAt: event.createdAt.toISOString()
+      }));
+      break;
+    }
+    case "safetyAppeals": {
+      const input = query as AdminReadQueryMap["safetyAppeals"]["query"];
+      const rows = await tx.safetyAppeal.findMany({
+        where: {
+          ...(input.userId ? { userId: input.userId } : {}),
+          ...(input.status ? { status: input.status } : {})
+        },
+        orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+        ...(input.limit === undefined ? {} : { take: input.limit })
+      });
+      result = rows.map((appeal) => ({
+        id: appeal.id,
+        userId: appeal.userId,
+        safetyEventId: appeal.safetyEventId,
+        reason: appeal.reason,
+        status: appeal.status as StoreData["safetyAppeals"][number]["status"],
+        adminNote: appeal.adminNote ?? null,
+        createdAt: appeal.createdAt.toISOString(),
+        resolvedAt: appeal.resolvedAt?.toISOString() ?? null
+      }));
+      break;
+    }
+    case "invites": {
+      const invites = await tx.inviteCode.findMany({ orderBy: [{ createdAt: "desc" }, { id: "desc" }] });
+      const boundUserIds = [...new Set(invites.flatMap((invite) => (invite.boundUserId ? [invite.boundUserId] : [])))];
+      const users = boundUserIds.length
+        ? await tx.user.findMany({
+            where: { id: { in: boundUserIds }, status: { not: "DELETED" } },
+            select: { id: true, email: true }
+          })
+        : [];
+      const emails = new Map(users.map((user) => [user.id, user.email]));
+      result = invites.map((invite) => ({
+        id: invite.id,
+        suffix: invite.suffix,
+        createdAt: invite.createdAt.toISOString(),
+        boundAt: invite.boundAt?.toISOString() ?? null,
+        boundEmail: invite.boundUserId ? (emails.get(invite.boundUserId) ?? "已注销账号") : null,
+        revokedAt: invite.revokedAt?.toISOString() ?? null
+      }));
+      break;
+    }
+  }
+  return result as AdminReadQueryMap[K]["result"];
 }
 
 function userFromRow(user: UserRow): User {
@@ -1823,10 +2587,7 @@ function projectGenerationStream(data: StoreData, query: GenerationStreamQuery):
     generatedImages: data.generatedImages
       .filter(
         (image) =>
-          taskIds.has(image.taskId) &&
-          userIds.has(image.userId) &&
-          !image.deletedAt &&
-          image.visibility !== "HIDDEN"
+          taskIds.has(image.taskId) && userIds.has(image.userId) && !image.deletedAt && image.visibility !== "HIDDEN"
       )
       .map((image) => ({
         ...image,

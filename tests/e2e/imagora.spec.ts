@@ -1949,6 +1949,207 @@ test("历史页图片支持 hover 预览大图并显示实际比例", async ({ p
   await expect(dialog).toBeHidden();
 });
 
+for (const path of ["/favorites", "/history"]) {
+  test(`${path} 长图库只挂载可视卡片，滚动和预览保持完整图片序号`, async ({ page }) => {
+    const state = await setupApiMocks(page);
+    const errors: string[] = [];
+    page.on("pageerror", (error) => errors.push(error.message));
+    state.images = Array.from({ length: 500 }, (_, index) => ({
+      ...createFavoriteImage(`windowed-${index}`, `长图库 ${index + 1}`, now),
+      width: [768, 1024, 1536][index % 3]
+    }));
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.addInitScript(() => Reflect.deleteProperty(window, "IntersectionObserver"));
+    await page.goto(path);
+    const history = path === "/history";
+    const library = history ? page.getByRole("dialog", { name: "图片库", exact: true }) : page.locator("html");
+    const grid = library.getByRole("list", { name: history ? "历史图片" : "收藏图片", exact: true });
+    const cards = grid.getByRole("listitem");
+    await expect(cards).toHaveCount(50);
+    for (let loaded = 50; loaded < 500; loaded += 50) {
+      const button = library.getByRole("button", {
+        name: new RegExp(history ? `加载更多资产（已载入 ${loaded}/` : `加载更多（已显示 ${loaded}/`)
+      });
+      await button.click();
+      if (loaded < 450) {
+        await expect(
+          library.getByRole("button", {
+            name: new RegExp(history ? `加载更多资产（已载入 ${loaded + 50}/` : `加载更多（已显示 ${loaded + 50}/`)
+          })
+        ).toBeVisible();
+      }
+    }
+    await expect(cards.first()).toHaveAttribute("aria-setsize", "500");
+    const scrollTo = async (fraction: number) => {
+      await library.evaluate((element, fraction) => {
+        const target = element.tagName === "HTML" ? document.scrollingElement! : element;
+        target.scrollTo({ top: (target.scrollHeight - target.clientHeight) * fraction, behavior: "instant" });
+      }, fraction);
+    };
+    for (const fraction of [0, 0.5, 1, 0]) {
+      await scrollTo(fraction);
+      await expect.poll(() => cards.count()).toBeGreaterThan(0);
+      await expect.poll(() => cards.count()).toBeLessThan(70);
+      await expect
+        .poll(() =>
+          cards.evaluateAll((elements) => {
+            const dialog = elements[0]?.closest("dialog");
+            const bounds = dialog?.getBoundingClientRect();
+            return elements.some((element) => {
+              const rect = element.getBoundingClientRect();
+              return rect.bottom > (bounds?.top ?? 0) && rect.top < (bounds?.bottom ?? window.innerHeight);
+            });
+          })
+        )
+        .toBe(true);
+    }
+    for (const width of [768, 1440, 390]) {
+      await page.setViewportSize({ width, height: 844 });
+      await expect
+        .poll(() => library.evaluate((element) => element.scrollWidth - element.clientWidth))
+        .toBeLessThanOrEqual(2);
+      await expect.poll(() => cards.count()).toBeLessThan(100);
+    }
+    await scrollTo(0.5);
+    let position = 0;
+    await expect
+      .poll(async () => {
+        position = await grid.evaluate((element) => {
+          const dialog = element.closest("dialog");
+          const bounds = dialog?.getBoundingClientRect();
+          const top = bounds?.top ?? 0;
+          const bottom = bounds?.bottom ?? window.innerHeight;
+          const card = [...element.querySelectorAll<HTMLElement>("[aria-posinset]")].find((item) => {
+            const rect = item.getBoundingClientRect();
+            return rect.top >= top && rect.bottom <= bottom;
+          });
+          return Number(card?.getAttribute("aria-posinset") ?? 0);
+        });
+        return position;
+      })
+      .toBeGreaterThan(100);
+    const trigger = grid.getByRole("button", {
+      name: `${history ? "预览历史" : "预览收藏"}第 ${position} 张生成图片`,
+      exact: true
+    });
+    await expect(trigger).toBeVisible();
+    const card = trigger.locator("xpath=ancestor::article");
+    await expect(card).toHaveAttribute("aria-posinset", String(position));
+    const scroll = await library.evaluate((element) =>
+      element.tagName === "HTML" ? window.scrollY : element.scrollTop
+    );
+    await trigger.click();
+    const preview = page.getByRole("dialog", { name: history ? "生成图片大图预览" : "收藏原图预览", exact: true });
+    await expect(preview.getByText(`${position} / 500`, { exact: true })).toBeVisible();
+    await page.keyboard.press("ArrowRight");
+    await expect(preview.getByText(`${position + 1} / 500`, { exact: true })).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(trigger).toBeFocused();
+    expect(await library.evaluate((element) => (element.tagName === "HTML" ? window.scrollY : element.scrollTop))).toBe(
+      scroll
+    );
+    expect(errors).toEqual([]);
+  });
+}
+
+test.describe("图库性能采样 @gallery-performance", () => {
+  test.use({ hasTouch: true, isMobile: true, viewport: { width: 390, height: 844 } });
+  for (const count of [50, 200, 500]) {
+    test(`连续浏览 ${count} 张图片`, async ({ page, context }, testInfo) => {
+      test.skip(process.env.GALLERY_PERF !== "1", "设置 GALLERY_PERF=1 运行浏览器性能采样");
+      test.setTimeout(120_000);
+      const state = await setupApiMocks(page);
+      state.images = Array.from({ length: count }, (_, index) =>
+        createFavoriteImage(`perf-${index}`, `图库性能样本 ${index + 1}`, now)
+      );
+      const cdp = await context.newCDPSession(page);
+      await cdp.send("Emulation.setCPUThrottlingRate", { rate: 6 });
+      await cdp.send("Performance.enable");
+      await page.goto("/favorites");
+      const grid = page.getByRole("list", { name: "收藏图片" });
+      await expect(grid.getByRole("listitem").first()).toBeVisible();
+      for (let loaded = 50; loaded < count; loaded += 50) {
+        await page.getByRole("button", { name: new RegExp(`加载更多（已显示 ${loaded}/`) }).click();
+        await expect(
+          page.getByText(`${Math.min(loaded + 50, count)} / ${count} 张图片`, { exact: true })
+        ).toBeVisible();
+      }
+      await page.evaluate(() => window.scrollTo(0, 0));
+      await cdp.send("HeapProfiler.collectGarbage");
+      const metrics = await cdp.send("Performance.getMetrics");
+      const memory = metrics.metrics.find((metric) => metric.name === "JSHeapUsedSize")!.value;
+      const nodes = await grid.locator("*").count();
+      const cards = await grid.getByRole("listitem").count();
+      const frames = await page.evaluate(async () => {
+        const samples: number[] = [];
+        const max = document.documentElement.scrollHeight - window.innerHeight;
+        const distance = 2400;
+        const legDuration = 2000;
+        if (max < distance) throw new Error("Gallery is too short for the fixed-distance scroll sample");
+        let last = performance.now();
+        const start = last;
+        await new Promise<void>((resolve) => {
+          function step(time: number) {
+            samples.push(time - last);
+            last = time;
+            const elapsed = time - start;
+            const progress = Math.min(2, elapsed / legDuration);
+            const position = progress <= 1 ? progress : 2 - progress;
+            window.scrollTo({
+              top: distance * position,
+              behavior: "instant"
+            });
+            if (elapsed < legDuration * 2) requestAnimationFrame(step);
+            else resolve();
+          }
+          requestAnimationFrame(step);
+        });
+        window.scrollTo({ top: 0, behavior: "instant" });
+        return samples.slice(1);
+      });
+      const interactions: number[] = [];
+      for (let sample = 0; sample < 6; sample++) {
+        await page.evaluate(() => {
+          (window as unknown as { galleryPaint: Promise<number> }).galleryPaint = new Promise((resolve) => {
+            document.addEventListener(
+              "click",
+              (event) => {
+                const start = event.timeStamp;
+                requestAnimationFrame(() => requestAnimationFrame(() => resolve(performance.now() - start)));
+              },
+              { once: true, capture: true }
+            );
+          });
+        });
+        await page.getByRole("button", { name: "第 1 张图片的更多操作", exact: true }).click();
+        interactions.push(
+          await page.evaluate(() => (window as unknown as { galleryPaint: Promise<number> }).galleryPaint)
+        );
+        await page.keyboard.press("Escape");
+      }
+      const percentile = (values: number[], p: number) =>
+        [...values].sort((a, b) => a - b)[Math.floor((values.length - 1) * p)];
+      const result = {
+        count,
+        cards,
+        nodes,
+        heapMiB: memory / 1024 / 1024,
+        frameP95: percentile(frames, 0.95),
+        slowFrames: frames.filter((time) => time > 32).length,
+        frames: frames.length,
+        interactionMedian: percentile(interactions, 0.5),
+        interactionP95: percentile(interactions, 0.95)
+      };
+      console.log("GALLERY_PERF", JSON.stringify(result));
+      await testInfo.attach(`gallery-${count}.json`, {
+        body: JSON.stringify(result, null, 2),
+        contentType: "application/json"
+      });
+      if (count === 500) await page.screenshot({ path: testInfo.outputPath("gallery-500.png") });
+    });
+  }
+});
+
 test("图片库跨视口布局、预览滚动恢复与资产分页相互独立", async ({ page }, testInfo) => {
   const state = await setupApiMocks(page);
   const pageErrors: string[] = [];

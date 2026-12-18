@@ -149,11 +149,8 @@ export function registerAdminRoutes(app: ApiRouteApp, context: ApiRouteContext):
     httpMetricsSnapshot,
     idParamSchema,
     imageParamSchema,
-    matchesCreatedRange,
     mustFindCreditAccount,
-    mustFindImage,
     mustFindOrder,
-    mustFindTask,
     mustFindUser,
     operationalAlertsSnapshot,
     orderParamSchema,
@@ -759,61 +756,20 @@ export function registerAdminRoutes(app: ApiRouteApp, context: ApiRouteContext):
   });
 
   app.get("/api/admin/users", async (request) => {
-    const { data } = await requireAdmin(request);
+    await requireAdmin(request);
     const query = adminUserQuerySchema.parse(request.query);
-    const { sortBy, direction, offset, limit } = query;
-    const search = query.search?.toLowerCase();
-    const balances = new Map(data.creditAccounts.map((account) => [account.userId, account.balance]));
-    const matches = data.users.filter((user) => {
-      if (query.status && user.status !== query.status) return false;
-      if (query.role && user.role !== query.role) return false;
-      if (query.emailVerified && Boolean(user.emailVerifiedAt) !== (query.emailVerified === "true")) return false;
-      return !search || [user.email, user.nickname, user.id].some((value) => value.toLowerCase().includes(search));
-    });
-    matches.sort((a, b) => {
-      const left = sortBy === "balance" ? (balances.get(a.id) ?? 0) : a[sortBy];
-      const right = sortBy === "balance" ? (balances.get(b.id) ?? 0) : b[sortBy];
-      // 从未登录的账号排在最后，同值时用 ID 保证跨页顺序稳定。
-      if (left === right) return a.id.localeCompare(b.id);
-      if (left === null) return 1;
-      if (right === null) return -1;
-      return (left < right ? -1 : 1) * (direction === "asc" ? 1 : -1);
-    });
-    const users = matches.slice(offset, offset + limit).map((user) => ({
-      ...withoutPassword(user),
-      balance: balances.get(user.id) ?? 0
-    }));
-    return envelope(request, { users, total: matches.length });
+    const result = await store.readAdminData("users", query);
+    return envelope(request, result);
   });
 
   app.get("/api/admin/users/:userId", async (request) => {
-    await requireAdminSession(request);
+    await requireAdmin(request);
     const { userId } = userParamSchema.parse(request.params);
-    const data = await store.read();
-    const user = mustFindUser(data, userId);
-    const account = data.creditAccounts.find((a) => a.userId === userId);
-    const orders = data.orders
-      .filter((o) => o.userId === userId)
-      .sort(descCreated)
-      .slice(0, 10);
-    const tasks = data.generationTasks
-      .filter((t) => t.userId === userId)
-      .sort(descCreated)
-      .slice(0, 10);
-    const images = data.generatedImages.filter((img) => img.userId === userId).length;
-
+    const details = await store.readAdminData("user", { userId });
+    if (!details) throw new AppError("NOT_FOUND", "User was not found", 404);
     return envelope(request, {
-      user: withoutPassword(user),
-      account,
-      stats: {
-        totalOrders: data.orders.filter((o) => o.userId === userId).length,
-        paidOrders: data.orders.filter((o) => o.userId === userId && o.status === "PAID").length,
-        totalTasks: data.generationTasks.filter((t) => t.userId === userId).length,
-        succeededTasks: data.generationTasks.filter((t) => t.userId === userId && t.status === "SUCCEEDED").length,
-        totalImages: images
-      },
-      recentOrders: orders,
-      recentTasks: tasks.map(safeAdminGenerationTask)
+      ...details,
+      recentTasks: details.recentTasks.map(safeAdminGenerationTask)
     });
   });
 
@@ -937,54 +893,40 @@ export function registerAdminRoutes(app: ApiRouteApp, context: ApiRouteContext):
   });
 
   app.get("/api/admin/generation/tasks", async (request) => {
-    const { data } = await requireAdmin(request);
+    await requireAdmin(request);
     const query = adminTaskQuerySchema.parse(request.query);
-    const tasks = data.generationTasks
-      .filter((task) => !query.status || task.status === query.status)
-      .filter((task) => !query.userId || task.userId === query.userId)
-      .filter((task) => matchesCreatedRange(task.createdAt, query))
-      .sort(descCreated)
-      .slice(0, query.limit);
+    const tasks = await store.readAdminData("tasks", query);
     return envelope(request, { tasks: tasks.map(safeAdminGenerationTask) });
   });
 
   app.get("/api/admin/generation/tasks/:taskId", async (request) => {
-    await requireAdminSession(request);
+    await requireAdmin(request);
     const { taskId } = idParamSchema.parse(request.params);
-    const data = await store.read();
-    const task = mustFindTask(data, taskId);
-    const user = mustFindUser(data, task.userId);
-    const images = data.generatedImages
-      .filter((image) => image.taskId === task.id)
-      .sort(descCreated)
-      .map(withSignedImageThumbnail);
-    return envelope(request, { task: safeAdminGenerationTask(task), user: withoutPassword(user), images });
+    const details = await store.readAdminData("task", { taskId });
+    if (!details) throw new AppError("NOT_FOUND", "Task was not found", 404);
+    return envelope(request, {
+      task: safeAdminGenerationTask(details.task),
+      user: details.user,
+      images: details.images.map(withSignedImageThumbnail)
+    });
   });
 
   app.get("/api/admin/images", async (request) => {
-    const { data } = await requireAdmin(request);
+    await requireAdmin(request);
     const query = adminImageQuerySchema.parse(request.query);
-    const images = data.generatedImages
-      .filter((image) => !query.visibility || image.visibility === query.visibility)
-      .filter((image) => !query.userId || image.userId === query.userId)
-      .filter((image) => matchesCreatedRange(image.createdAt, query))
-      .sort(descCreated)
-      .slice(0, query.limit)
-      .map(withSignedImageThumbnail);
+    const images = (await store.readAdminData("images", query)).map(withSignedImageThumbnail);
     return envelope(request, { images });
   });
 
   app.get("/api/admin/images/:imageId", async (request) => {
-    await requireAdminSession(request);
+    await requireAdmin(request);
     const { imageId } = imageParamSchema.parse(request.params);
-    const data = await store.read();
-    const image = mustFindImage(data, imageId);
-    const user = mustFindUser(data, image.userId);
-    const task = mustFindTask(data, image.taskId);
+    const details = await store.readAdminData("image", { imageId });
+    if (!details) throw new AppError("NOT_FOUND", "Image was not found", 404);
     return envelope(request, {
-      image: withSignedImageThumbnail(image),
-      user: withoutPassword(user),
-      task: safeAdminGenerationTask(task)
+      image: withSignedImageThumbnail(details.image),
+      user: details.user,
+      task: safeAdminGenerationTask(details.task)
     });
   });
 
@@ -1015,30 +957,21 @@ export function registerAdminRoutes(app: ApiRouteApp, context: ApiRouteContext):
   });
 
   app.get("/api/admin/orders", async (request) => {
-    const { data } = await requireAdmin(request);
+    await requireAdmin(request);
     const query = adminOrderQuerySchema.parse(request.query);
-    const orders = data.orders
-      .filter((order) => !query.status || order.status === query.status)
-      .filter((order) => !query.userId || order.userId === query.userId)
-      .filter((order) => !query.orderNo || order.orderNo.toLowerCase().includes(query.orderNo.toLowerCase()))
-      .filter((order) => matchesCreatedRange(order.createdAt, query))
-      .sort(descCreated)
-      .slice(0, query.limit);
+    const orders = await store.readAdminData("orders", query);
     return envelope(request, { orders });
   });
 
   app.get("/api/admin/orders/:orderId", async (request) => {
-    await requireAdminSession(request);
+    await requireAdmin(request);
     const { orderId } = orderParamSchema.parse(request.params);
-    const data = await store.read();
-    const order = mustFindOrder(data, orderId);
-    const user = mustFindUser(data, order.userId);
-    const plan = data.plans.find((item) => item.id === order.planId);
-    if (!plan) {
+    const details = await store.readAdminData("order", { orderId });
+    if (!details) throw new AppError("NOT_FOUND", "Order was not found", 404);
+    if (!details.plan) {
       throw new AppError("NOT_FOUND", "Plan was not found", 404);
     }
-    const paymentEvents = data.paymentEvents.filter((event) => event.orderId === order.id).sort(descCreated);
-    return envelope(request, { order, user: withoutPassword(user), plan, paymentEvents });
+    return envelope(request, details);
   });
 
   // 管理员发起退款：先在事务外调支付方真退款，成功后才落 REFUNDED + 回收积分。
@@ -1104,8 +1037,8 @@ export function registerAdminRoutes(app: ApiRouteApp, context: ApiRouteContext):
   });
 
   app.get("/api/admin/plans", async (request) => {
-    const { data } = await requireAdmin(request);
-    return envelope(request, { plans: data.plans.sort((a, b) => a.sortOrder - b.sortOrder) });
+    await requireAdmin(request);
+    return envelope(request, { plans: await store.readAdminData("plans", undefined) });
   });
 
   app.post("/api/admin/plans", async (request, reply) => {
@@ -1158,21 +1091,15 @@ export function registerAdminRoutes(app: ApiRouteApp, context: ApiRouteContext):
   });
 
   app.get("/api/admin/audit-logs", async (request) => {
-    const { data } = await requireAdmin(request);
+    await requireAdmin(request);
     const query = adminAuditQuerySchema.parse(request.query);
-    const logs = data.adminAuditLogs
-      .filter((log) => !query.adminUserId || log.adminUserId === query.adminUserId)
-      .filter((log) => !query.action || log.action === query.action)
-      .filter((log) => !query.targetType || log.targetType === query.targetType)
-      .filter((log) => !query.targetId || log.targetId === query.targetId)
-      .sort(descCreated)
-      .slice(0, query.limit);
+    const logs = await store.readAdminData("auditLogs", query);
     return envelope(request, { logs });
   });
 
   app.get("/api/admin/safety-rules", async (request) => {
-    const { data } = await requireAdmin(request);
-    return envelope(request, { rules: data.safetyRules.sort(descCreated) });
+    await requireAdmin(request);
+    return envelope(request, { rules: await store.readAdminData("safetyRules", undefined) });
   });
 
   app.post("/api/admin/safety-rules", async (request, reply) => {
@@ -1210,12 +1137,9 @@ export function registerAdminRoutes(app: ApiRouteApp, context: ApiRouteContext):
   });
 
   app.get("/api/admin/safety-events", async (request) => {
-    const { data } = await requireAdmin(request);
+    await requireAdmin(request);
     const query = safetyEventQuerySchema.parse(request.query);
-    const events = data.safetyEvents
-      .filter((event) => !query.status || event.status === query.status)
-      .sort(descCreated)
-      .slice(0, query.limit);
+    const events = await store.readAdminData("safetyEvents", query);
     return envelope(request, { events });
   });
 
@@ -1283,18 +1207,14 @@ export function registerAdminRoutes(app: ApiRouteApp, context: ApiRouteContext):
 
   app.get("/api/safety-appeals", async (request) => {
     const { user } = await requireSession(request);
-    const data = await store.read();
-    const appeals = data.safetyAppeals.filter((appeal) => appeal.userId === user.id).sort(descCreated);
+    const appeals = await store.readAdminData("safetyAppeals", { userId: user.id });
     return envelope(request, { appeals });
   });
 
   app.get("/api/admin/safety-appeals", async (request) => {
-    const { data } = await requireAdmin(request);
+    await requireAdmin(request);
     const query = safetyAppealAdminQuerySchema.parse(request.query);
-    const appeals = data.safetyAppeals
-      .filter((appeal) => !query.status || appeal.status === query.status)
-      .sort(descCreated)
-      .slice(0, query.limit);
+    const appeals = await store.readAdminData("safetyAppeals", query);
     return envelope(request, { appeals });
   });
 

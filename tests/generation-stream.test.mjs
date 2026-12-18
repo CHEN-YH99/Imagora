@@ -177,10 +177,7 @@ test("hidden images are excluded from owner details, task associations and SSE s
   data.generatedImages[0].visibility = "HIDDEN";
   await store.write(data);
 
-  assert.equal(
-    (await store.readImages({ userId: task.userId, imageId: image.id, offset: 0, limit: 1 })).total,
-    0
-  );
+  assert.equal((await store.readImages({ userId: task.userId, imageId: image.id, offset: 0, limit: 1 })).total, 0);
   assert.deepEqual(
     (
       await store.readGenerationTasks({
@@ -600,7 +597,7 @@ test("Prisma order expiry only locks when the current user has expired pending o
 test("request authentication shares one scoped query and observes revoked sessions on the next request", async () => {
   const { createAuthRuntime } = await import("../apps/api/dist/auth-runtime.js");
   let calls = 0;
-  let session = { user: { id: task.userId, status: "ACTIVE" }, expiresAt };
+  let session = { user: { id: task.userId, status: "ACTIVE", role: "ADMIN" }, expiresAt };
   const auth = createAuthRuntime({
     async read() {
       assert.fail("Identity-only authentication must not read the Store");
@@ -615,12 +612,13 @@ test("request authentication shares one scoped query and observes revoked sessio
   await auth.readRequestSession(request);
   await auth.requireSession(request);
   await auth.requireSession(request);
+  assert.equal((await auth.requireAdmin(request)).user.id, task.userId);
   assert.equal(calls, 1);
   session = null;
   await assert.rejects(auth.requireSession({ ...request }), (error) => error.statusCode === 401);
   session = { user: { id: task.userId, status: "SUSPENDED" }, expiresAt };
   await assert.rejects(auth.requireSession({ ...request }), (error) => error.statusCode === 403);
-  session = { user: { id: task.userId, status: "ACTIVE" }, expiresAt: "2000-01-01T00:00:00.000Z" };
+  session = { user: { id: task.userId, status: "ACTIVE", role: "ADMIN" }, expiresAt: "2000-01-01T00:00:00.000Z" };
   await assert.rejects(auth.requireSession({ ...request }), (error) => error.statusCode === 401);
   assert.equal(calls, 4);
 });

@@ -4,8 +4,8 @@
 
 | 变量 | 引用位置 |
 | --- | --- |
-| `ADMIN_CREDIT_ADJUST_THRESHOLD` | `apps/api/src/routes/admin.ts:901` |
-| `ADMIN_REFUND_CONFIRM_THRESHOLD_CENTS` | `apps/api/src/routes/admin.ts:1054` |
+| `ADMIN_CREDIT_ADJUST_THRESHOLD` | `apps/api/src/routes/admin.ts:857` |
+| `ADMIN_REFUND_CONFIRM_THRESHOLD_CENTS` | `apps/api/src/routes/admin.ts:987` |
 | `AI_PROVIDER` | `infra/scripts/release-drill.mjs:222`<br>`packages/ai-providers/src/model-discovery.ts:310` |
 | `ALERT_COOLDOWN_MS` | `apps/api/src/main.ts:1338` |
 | `ALERT_EMAIL_TO` | `apps/api/src/production-config.ts:69`<br>`infra/scripts/release-drill.mjs:87` |
@@ -25,7 +25,7 @@
 | `ALIYUN_CONTENT_SAFETY_REGION` | `packages/safety/src/index.ts:234` |
 | `ALIYUN_MAIL_REGION` | `packages/mailer/src/index.ts:157` |
 | `ALIYUN_OSS_ENDPOINT` | `packages/storage/src/index.ts:303` |
-| `ALLOW_BEARER_SESSION_AUTH` | `apps/api/src/auth-runtime.ts:85` |
+| `ALLOW_BEARER_SESSION_AUTH` | `apps/api/src/auth-runtime.ts:83` |
 | `API_BASE_URL` | `infra/scripts/load-smoke.mjs:10`<br>`infra/scripts/load-smoke.mjs:17`<br>`infra/scripts/smoke-test.mjs:9` |
 | `API_BODY_LIMIT_BYTES` | `apps/api/src/main.ts:203`<br>`apps/api/src/main.ts:421` |
 | `API_HOST` | `apps/api/src/main.ts:1928` |
@@ -39,10 +39,10 @@
 | `CAPTCHA_VERIFICATION_TTL_SECONDS` | `apps/api/src/routes/auth.ts:118` |
 | `CREDIT_EXPIRING_SOON_DAYS` | `apps/api/src/main.ts:1675` |
 | `CSRF_ALLOWED_ORIGINS` | `apps/api/src/main.ts:1292` |
-| `DATA_STORE` | `apps/api/src/production-config.ts:50`<br>`apps/worker/src/main.ts:866`<br>`infra/scripts/rotate-image-channel-credentials.mjs:8`<br>`packages/database/src/image-channel-config.ts:98`<br>`packages/database/src/index.ts:196` |
+| `DATA_STORE` | `apps/api/src/production-config.ts:50`<br>`apps/worker/src/main.ts:866`<br>`infra/scripts/rotate-image-channel-credentials.mjs:8`<br>`packages/database/src/image-channel-config.ts:98`<br>`packages/database/src/index.ts:318` |
 | `DATABASE_URL` | `infra/scripts/rotate-image-channel-credentials.mjs:11`<br>`packages/database/scripts/prisma-cli.mjs:13` |
 | `DEPLOY_ENV_FILE` | `infra/scripts/deploy-local-prod.mjs:6` |
-| `DISABLE_PRISMA_DEV_FALLBACK` | `packages/database/src/index.ts:2232` |
+| `DISABLE_PRISMA_DEV_FALLBACK` | `packages/database/src/index.ts:2993` |
 | `DOWNLOAD_URL_TTL_MINUTES` | `apps/api/src/routes/images.ts:62`<br>`apps/api/src/routes/images.ts:137` |
 | `EMAIL_VERIFICATION_TOKEN_TTL_HOURS` | `apps/api/src/routes/auth.ts:156`<br>`apps/api/src/routes/auth.ts:330`<br>`apps/api/src/routes/auth.ts:588` |
 | `EXPOSE_CAPTCHA_ANSWER_FOR_TESTS` | `apps/api/src/captcha-runtime.ts:198` |
@@ -69,10 +69,10 @@
 | `IMAGE_MODEL_DISCOVERY_CHANNEL` | `packages/ai-providers/src/model-discovery.ts:316` |
 | `IMAGE_MODELS` | `apps/api/src/generation-runtime.ts:105` |
 | `IMAGE_PROVIDER_DEFAULT` | `infra/scripts/release-drill.mjs:222`<br>`packages/ai-providers/src/model-discovery.ts:310` |
-| `IMAGORA_BOOTSTRAP_ADMIN_EMAIL` | `infra/scripts/load-smoke.mjs:142`<br>`infra/scripts/smoke-test.mjs:11`<br>`packages/database/src/index.ts:1853` |
-| `IMAGORA_BOOTSTRAP_ADMIN_PASSWORD` | `infra/scripts/load-smoke.mjs:144`<br>`infra/scripts/smoke-test.mjs:13`<br>`packages/database/src/index.ts:1854` |
-| `IMAGORA_SEED_DEMO_DATA` | `packages/database/src/index.ts:2214`<br>`packages/database/src/index.ts:2221` |
-| `IMAGORA_STORE_PATH` | `apps/api/src/image-model-discovery.ts:31`<br>`infra/scripts/backup-json-store.mjs:5`<br>`infra/scripts/reconcile-credits.mjs:14`<br>`infra/scripts/restore-json-store.mjs:12`<br>`packages/database/src/image-channel-config.ts:85`<br>`packages/database/src/index.ts:220` |
+| `IMAGORA_BOOTSTRAP_ADMIN_EMAIL` | `infra/scripts/load-smoke.mjs:142`<br>`infra/scripts/smoke-test.mjs:11`<br>`packages/database/src/index.ts:2614` |
+| `IMAGORA_BOOTSTRAP_ADMIN_PASSWORD` | `infra/scripts/load-smoke.mjs:144`<br>`infra/scripts/smoke-test.mjs:13`<br>`packages/database/src/index.ts:2615` |
+| `IMAGORA_SEED_DEMO_DATA` | `packages/database/src/index.ts:2975`<br>`packages/database/src/index.ts:2982` |
+| `IMAGORA_STORE_PATH` | `apps/api/src/image-model-discovery.ts:31`<br>`infra/scripts/backup-json-store.mjs:5`<br>`infra/scripts/reconcile-credits.mjs:14`<br>`infra/scripts/restore-json-store.mjs:12`<br>`packages/database/src/image-channel-config.ts:85`<br>`packages/database/src/index.ts:342` |
 | `INCIDENT_RETENTION_MAX` | `apps/api/src/observability.ts:122`<br>`apps/worker/src/main.ts:689` |
 | `LOAD_ADMIN_EMAIL` | `infra/scripts/load-smoke.mjs:142` |
 | `LOAD_ADMIN_PASSWORD` | `infra/scripts/load-smoke.mjs:144` |
@@ -99,7 +99,7 @@
 | `MOCK_RECONCILE_PAID_ORDERS` | `packages/payments/src/index.ts:133` |
 | `NEXT_PUBLIC_API_BASE_URL` | `apps/web/lib/api/client.ts:81` |
 | `NEXT_PUBLIC_PAYMENT_PROVIDER` | `apps/web/app/pricing/page.tsx:22` |
-| `NODE_ENV` | `apps/api/src/auth-runtime.ts:92`<br>`apps/api/src/auth-runtime.ts:108`<br>`apps/api/src/auth-runtime.ts:130`<br>`apps/api/src/captcha-runtime.ts:198`<br>`apps/api/src/captcha-runtime.ts:236`<br>`apps/api/src/captcha-runtime.ts:264`<br>`apps/api/src/main.ts:148`<br>`apps/api/src/main.ts:1269`<br>`apps/api/src/runtime-state.ts:389`<br>`apps/api/src/turnstile-runtime.ts:18`<br>`apps/api/src/turnstile-runtime.ts:142`<br>`apps/web/next.config.mjs:15`<br>`apps/worker/src/main.ts:45`<br>`infra/scripts/rotate-image-channel-credentials.mjs:8`<br>`packages/ai-providers/src/channels.ts:81`<br>`packages/ai-providers/src/channels.ts:249`<br>`packages/ai-providers/src/channels.ts:255`<br>`packages/ai-providers/src/model-discovery.ts:326`<br>`packages/database/src/image-channel-config.ts:98`<br>`packages/database/src/image-channel-config.ts:417`<br>`packages/database/src/index.ts:1857`<br>`packages/database/src/index.ts:1867`<br>`packages/database/src/index.ts:2213`<br>`packages/database/src/index.ts:2220`<br>`packages/database/src/index.ts:2229`<br>`packages/storage/src/index.ts:156` |
+| `NODE_ENV` | `apps/api/src/auth-runtime.ts:90`<br>`apps/api/src/auth-runtime.ts:106`<br>`apps/api/src/auth-runtime.ts:128`<br>`apps/api/src/captcha-runtime.ts:198`<br>`apps/api/src/captcha-runtime.ts:236`<br>`apps/api/src/captcha-runtime.ts:264`<br>`apps/api/src/main.ts:148`<br>`apps/api/src/main.ts:1269`<br>`apps/api/src/runtime-state.ts:389`<br>`apps/api/src/turnstile-runtime.ts:18`<br>`apps/api/src/turnstile-runtime.ts:142`<br>`apps/web/next.config.mjs:15`<br>`apps/worker/src/main.ts:45`<br>`infra/scripts/rotate-image-channel-credentials.mjs:8`<br>`packages/ai-providers/src/channels.ts:81`<br>`packages/ai-providers/src/channels.ts:249`<br>`packages/ai-providers/src/channels.ts:255`<br>`packages/ai-providers/src/model-discovery.ts:326`<br>`packages/database/src/image-channel-config.ts:98`<br>`packages/database/src/image-channel-config.ts:417`<br>`packages/database/src/index.ts:2618`<br>`packages/database/src/index.ts:2628`<br>`packages/database/src/index.ts:2974`<br>`packages/database/src/index.ts:2981`<br>`packages/database/src/index.ts:2990`<br>`packages/storage/src/index.ts:156` |
 | `OPENAI_IMAGE_ALLOWED_HOSTS` | `packages/ai-providers/src/index.ts:1613` |
 | `OPENAI_IMAGE_CONCURRENCY` | `packages/ai-providers/src/index.ts:473` |
 | `OPENAI_IMAGE_MODEL` | `packages/ai-providers/src/index.ts:1264` |
@@ -115,6 +115,11 @@
 | `P0_EXTERNAL_SMOKE_EVIDENCE` | `infra/scripts/p0-readiness.mjs:60` |
 | `PASSWORD_RESET_TOKEN_TTL_MINUTES` | `apps/api/src/routes/auth.ts:449` |
 | `PAYMENT_PROVIDER` | `apps/api/src/production-config.ts:57`<br>`packages/payments/src/index.ts:533` |
+| `PERF_BROWSER` | `infra/scripts/business-load.mjs:204` |
+| `PERF_CHROME_CHANNEL` | `infra/scripts/performance-browser.mjs:46` |
+| `PERF_DATABASE_URL` | `infra/scripts/performance-fixtures.mjs:11`<br>`infra/scripts/performance-fixtures.mjs:13` |
+| `PERF_FIXTURE_RUN_ID` | `infra/scripts/business-load.mjs:58` |
+| `PERF_LOG_LEVEL` | `infra/scripts/business-load.mjs:81` |
 | `PG_DUMP_BIN` | `infra/scripts/backup-postgres.mjs:8` |
 | `PG_RESTORE_BIN` | `infra/scripts/restore-postgres.mjs:13` |
 | `PLAYWRIGHT_BASE_URL` | `infra/scripts/e2e-web-server.mjs:10`<br>`infra/scripts/run-e2e.mjs:10` |
@@ -137,7 +142,7 @@
 | `REDIS_URL` | `apps/api/src/rate-limit-runtime.ts:207`<br>`apps/api/src/runtime-state.ts:106`<br>`packages/ai-providers/src/channel-health.ts:160`<br>`packages/queue/src/index.ts:62`<br>`packages/queue/src/index.ts:129` |
 | `RELEASE_DRILL_ARTIFACT_ROOT` | `infra/scripts/release-drill.mjs:8` |
 | `RELEASE_DRILL_STRICT` | `infra/scripts/release-drill.mjs:9` |
-| `REQUIRE_EMAIL_VERIFICATION` | `apps/api/src/auth-runtime.ts:92`<br>`infra/scripts/release-drill.mjs:92` |
+| `REQUIRE_EMAIL_VERIFICATION` | `apps/api/src/auth-runtime.ts:90`<br>`infra/scripts/release-drill.mjs:92` |
 | `RESEND_VERIFICATION_COOLDOWN_SECONDS` | `apps/api/src/routes/auth.ts:567` |
 | `RUNTIME_STATE_KEY_PREFIX` | `apps/api/src/runtime-state.ts:107`<br>`packages/ai-providers/src/channel-health.ts:161` |
 | `RUNTIME_STATE_PROVIDER` | `apps/api/src/production-config.ts:178`<br>`apps/api/src/runtime-state.ts:390` |
@@ -151,9 +156,9 @@
 | `SAFETY_PROVIDER_TIMEOUT_MS` | `packages/safety/src/index.ts:145` |
 | `SAFETY_PROVIDER_TOKEN` | `packages/safety/src/index.ts:144` |
 | `SCOPED_READ_BENCH_DATABASE_URL` | `infra/scripts/scoped-read-benchmark.mjs:11` |
-| `SESSION_COOKIE_NAME` | `apps/api/src/auth-runtime.ts:138` |
-| `SESSION_COOKIE_SAMESITE` | `apps/api/src/auth-runtime.ts:142`<br>`infra/scripts/release-drill.mjs:80` |
-| `SESSION_COOKIE_SECURE` | `apps/api/src/auth-runtime.ts:108`<br>`apps/api/src/auth-runtime.ts:130`<br>`apps/api/src/captcha-runtime.ts:236`<br>`apps/api/src/captcha-runtime.ts:264`<br>`apps/api/src/production-config.ts:65` |
+| `SESSION_COOKIE_NAME` | `apps/api/src/auth-runtime.ts:136` |
+| `SESSION_COOKIE_SAMESITE` | `apps/api/src/auth-runtime.ts:140`<br>`infra/scripts/release-drill.mjs:80` |
+| `SESSION_COOKIE_SECURE` | `apps/api/src/auth-runtime.ts:106`<br>`apps/api/src/auth-runtime.ts:128`<br>`apps/api/src/captcha-runtime.ts:236`<br>`apps/api/src/captcha-runtime.ts:264`<br>`apps/api/src/production-config.ts:65` |
 | `SMOKE_ADMIN_EMAIL` | `infra/scripts/smoke-test.mjs:11` |
 | `SMOKE_ADMIN_PASSWORD` | `infra/scripts/smoke-test.mjs:13` |
 | `SMOKE_AI_PROVIDER` | `infra/scripts/smoke-test.mjs:228` |

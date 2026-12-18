@@ -525,6 +525,173 @@ test("p2 admin list endpoints authenticate before parsing query strings", async 
   }
 });
 
+test("admin lists, details and user appeals work when full-store reads are forbidden", async (t) => {
+  const { registerAdminRoutes } = await import("../apps/api/dist/routes/admin.js");
+  const { registerInviteRoutes } = await import("../apps/api/dist/routes/invites.js");
+  const directory = await mkdtemp(join(tmpdir(), "imagora-admin-reads-"));
+  const store = new JsonStore(join(directory, "store.json"));
+  const data = createEmptyStoreData();
+  const now = "2026-12-01T00:00:00.000Z";
+  const user = {
+    id: "owner",
+    email: "owner@example.invalid",
+    nickname: "Owner 100%_",
+    passwordHash: "synthetic-never-return",
+    avatarUrl: null,
+    status: "ACTIVE",
+    role: "USER",
+    emailVerifiedAt: now,
+    lastLoginAt: null,
+    createdAt: now,
+    updatedAt: now
+  };
+  data.users = [user, { ...user, id: "admin", email: "admin@example.invalid", role: "ADMIN" }];
+  data.creditAccounts = [{ userId: user.id, balance: 20, totalEarned: 20, totalSpent: 0, updatedAt: now }];
+  data.sessions = data.users.map((item) => ({
+    token: item.id,
+    userId: item.id,
+    createdAt: now,
+    expiresAt: new Date(Date.now() + 60_000).toISOString()
+  }));
+  const task = {
+    id: "task-1",
+    userId: user.id,
+    prompt: "synthetic prompt",
+    status: "SUCCEEDED",
+    style: "photographic",
+    aspectRatio: "1:1",
+    quality: "standard",
+    width: 1024,
+    height: 1024,
+    quantity: 1,
+    creditCost: 10,
+    modelProvider: "mock",
+    modelName: "mock",
+    createdAt: now,
+    updatedAt: now
+  };
+  data.generationTasks = [task, { ...task, id: "task-foreign", userId: "admin" }];
+  const image = {
+    id: "image-1",
+    userId: user.id,
+    taskId: task.id,
+    storageKey: "fixture/image.png",
+    thumbnailKey: "fixture/thumbnail.png",
+    thumbnailUrl: "https://example.invalid/thumbnail.png",
+    publicUrl: "https://example.invalid/image.png",
+    width: 1024,
+    height: 1024,
+    fileSize: 1,
+    mimeType: "image/png",
+    safetyStatus: "PASSED",
+    visibility: "HIDDEN",
+    deletedAt: null,
+    createdAt: now
+  };
+  data.generatedImages = [image, { ...image, id: "image-deleted", deletedAt: now }];
+  data.plans = [{ id: "plan-1", name: "Fixture", sortOrder: 0, createdAt: now, updatedAt: now }];
+  data.orders = [
+    {
+      id: "order-1",
+      userId: user.id,
+      planId: "plan-1",
+      orderNo: "ORDER_100%",
+      status: "PAID",
+      createdAt: now,
+      updatedAt: now
+    }
+  ];
+  data.paymentEvents = [{ id: "payment-1", orderId: "order-1", createdAt: now }];
+  data.safetyEvents = [{ id: "event-1", userId: user.id, status: "BLOCKED", createdAt: now }];
+  const appeal = {
+    id: "appeal-1",
+    userId: user.id,
+    safetyEventId: "event-1",
+    reason: "fixture appeal",
+    status: "PENDING",
+    adminNote: null,
+    createdAt: now,
+    resolvedAt: null
+  };
+  data.safetyAppeals = [appeal, { ...appeal, id: "foreign-appeal", userId: "admin" }];
+  data.adminAuditLogs = [
+    { id: "log-1", adminUserId: "admin", action: "fixture", targetType: "USER", targetId: user.id, createdAt: now }
+  ];
+  data.inviteCodes = [
+    {
+      id: "invite-1",
+      codeHash: "synthetic-invite-hash",
+      suffix: "1234",
+      createdById: "admin",
+      boundUserId: user.id,
+      boundAt: now,
+      revokedAt: null,
+      createdAt: now
+    }
+  ];
+  await store.write(data);
+  const app = Fastify();
+  t.after(async () => {
+    await app.close();
+    await rm(directory, { recursive: true, force: true });
+  });
+  t.mock.method(store, "read", () => assert.fail("The endpoint read the full store"));
+  const context = {
+    ...schemas,
+    ...authRuntime.createAuthRuntime(store),
+    AppError,
+    store,
+    envelope: (_request, result) => ({ data: result }),
+    withSignedImageThumbnail: (item) => item
+  };
+  registerAdminRoutes(app, context);
+  registerInviteRoutes(app, context);
+  const get = async (url, session = "admin") => {
+    const response = await app.inject({ url, headers: { cookie: authRuntime.sessionCookieName() + "=" + session } });
+    assert.equal(response.statusCode, 200, response.body);
+    assert.doesNotMatch(response.body, /passwordHash|synthetic-never-return|codeHash|synthetic-invite-hash/);
+    return response.json().data;
+  };
+  const users = await get("/api/admin/users?sortBy=balance&direction=asc&limit=1");
+  assert.equal(users.total, 2);
+  assert.equal(users.users[0].balance, 0);
+  assert.equal((await get("/api/admin/users?search=100%25_")).total, 2);
+  const details = await get("/api/admin/users/owner");
+  assert.deepEqual(details.stats, { totalOrders: 1, paidOrders: 1, totalTasks: 1, succeededTasks: 1, totalImages: 2 });
+  assert.equal((await get("/api/admin/generation/tasks?userId=owner&limit=1")).tasks[0].id, task.id);
+  assert.equal((await get("/api/admin/generation/tasks/task-1")).images.length, 2);
+  assert.equal((await get("/api/admin/images?visibility=HIDDEN&limit=1")).images.length, 1);
+  assert.equal((await get("/api/admin/images/image-1")).image.visibility, "HIDDEN");
+  assert.equal(
+    (
+      await app.inject({
+        url: "/api/admin/images/image-deleted",
+        headers: { cookie: authRuntime.sessionCookieName() + "=admin" }
+      })
+    ).statusCode,
+    404
+  );
+  assert.equal((await get("/api/admin/orders?orderNo=_100%25")).orders[0].id, "order-1");
+  assert.equal((await get("/api/admin/orders/order-1")).paymentEvents[0].id, "payment-1");
+  assert.equal((await get("/api/admin/plans")).plans.length, 1);
+  assert.equal((await get("/api/admin/audit-logs?action=fixture&targetId=owner")).logs.length, 1);
+  assert.equal((await get("/api/admin/safety-rules")).rules.length, 0);
+  assert.equal((await get("/api/admin/safety-events?status=BLOCKED")).events.length, 1);
+  assert.equal((await get("/api/admin/safety-appeals?status=PENDING&limit=1")).appeals.length, 1);
+  assert.deepEqual(
+    (await get("/api/safety-appeals", "owner")).appeals.map((item) => item.id),
+    [appeal.id]
+  );
+  assert.equal((await get("/api/admin/invite-codes")).invites[0].boundEmail, user.email);
+  for (const url of ["/api/admin/users?limit=invalid", "/api/admin/generation/tasks/task-1"]) {
+    assert.equal(
+      (await app.inject({ url, headers: { cookie: authRuntime.sessionCookieName() + "=owner" } })).statusCode,
+      403
+    );
+    assert.equal((await app.inject({ url })).statusCode, 401);
+  }
+});
+
 function routeBlock(source, signature) {
   const start = source.indexOf(signature);
   assert.ok(start >= 0, `${signature} should exist`);
@@ -721,7 +888,8 @@ async function createUploadTransactionFixture(t) {
     inspectReferenceUpload,
     extensionForMime,
     uploadBodyLimitBytes: () => 1024 * 1024,
-    requireSession: async () => ({ user: { id: "upload-user" } }),
+    requireSession: async () => ({ user: { id: "upload-user", emailVerifiedAt: new Date().toISOString() } }),
+    assertEmailVerified: authRuntime.assertEmailVerified,
     assertFeatureEnabled: (feature) => {
       if (!flags[feature]) throw new AppError("FEATURE_DISABLED", "Feature disabled", 503);
     },

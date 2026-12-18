@@ -5,6 +5,102 @@ import test from "node:test";
 const databaseUrl = process.env.PRISMA_STORE_TEST_DATABASE_URL;
 const enabled = { skip: !databaseUrl };
 
+test("admin reads push filters, pagination and record identifiers into Prisma", async () => {
+  const { PrismaStore } = await import("../packages/database/dist/index.js");
+  const calls = [];
+  const transaction = new Proxy(
+    {},
+    {
+      get(_target, model) {
+        if (model === "$queryRawUnsafe") {
+          return async (sql, ...parameters) => {
+            calls.push({ model: "rawQuery", operation: "query", args: { sql, parameters } });
+            return [];
+          };
+        }
+        return {
+          async findMany(args) {
+            calls.push({ model, operation: "findMany", args });
+            return [];
+          },
+          async findUnique(args) {
+            calls.push({ model, operation: "findUnique", args });
+            return null;
+          },
+          async count(args) {
+            calls.push({ model, operation: "count", args });
+            return 0;
+          }
+        };
+      }
+    }
+  );
+  const store = new PrismaStore({ $transaction: (operation) => operation(transaction) });
+
+  await store.readAdminData("users", {
+    search: "A_%",
+    status: "ACTIVE",
+    role: "USER",
+    emailVerified: "true",
+    sortBy: "createdAt",
+    direction: "desc",
+    offset: 5,
+    limit: 7
+  });
+  const userList = calls.find((call) => call.model === "user" && call.operation === "findMany");
+  assert.equal(userList.args.skip, 5);
+  assert.equal(userList.args.take, 7);
+  assert.equal(userList.args.select.passwordHash, undefined);
+  assert.ok(userList.args.where.OR.every((filter) => Object.values(filter)[0].contains === "A\\_\\%"));
+
+  await store.readAdminData("users", {
+    search: "A_%",
+    status: "ACTIVE",
+    role: "USER",
+    emailVerified: "true",
+    sortBy: "balance",
+    direction: "asc",
+    offset: 2,
+    limit: 6
+  });
+  const balanceQuery = calls.find((call) => call.model === "rawQuery");
+  assert.match(balanceQuery.args.sql, /COALESCE\(a\.balance, 0\) ASC/);
+  assert.match(balanceQuery.args.sql, /LIMIT \$4 OFFSET \$5/);
+  assert.deepEqual(balanceQuery.args.parameters, ["ACTIVE", "USER", "a_%", 6, 2]);
+
+  await store.readAdminData("tasks", {
+    status: "FAILED",
+    userId: "user-1",
+    createdFrom: "2026-12-01T00:00:00.000Z",
+    createdTo: "2026-12-02T00:00:00.000Z",
+    limit: 3
+  });
+  const taskList = calls.find((call) => call.model === "generationTask" && call.operation === "findMany");
+  assert.equal(taskList.args.where.status, "FAILED");
+  assert.equal(taskList.args.where.userId, "user-1");
+  assert.equal(taskList.args.where.createdAt.gte.toISOString(), "2026-12-01T00:00:00.000Z");
+  assert.equal(taskList.args.where.createdAt.lte.toISOString(), "2026-12-02T00:00:00.000Z");
+  assert.equal(taskList.args.take, 3);
+
+  await store.readAdminData("safetyAppeals", { userId: "user-1" });
+  await store.readAdminData("safetyAppeals", { status: "PENDING", limit: 4 });
+  const appealReads = calls.filter((call) => call.model === "safetyAppeal" && call.operation === "findMany");
+  assert.deepEqual(appealReads[0].args.where, { userId: "user-1" });
+  assert.equal(appealReads[0].args.take, undefined);
+  assert.deepEqual(appealReads[1].args.where, { status: "PENDING" });
+  assert.equal(appealReads[1].args.take, 4);
+
+  await store.readAdminData("task", { taskId: "task-1" });
+  const taskDetail = calls.find((call) => call.model === "generationTask" && call.operation === "findUnique");
+  assert.deepEqual(taskDetail.args.where, { id: "task-1" });
+  assert.deepEqual([...new Set(calls.map((call) => call.model))].sort(), [
+    "generationTask",
+    "rawQuery",
+    "safetyAppeal",
+    "user"
+  ]);
+});
+
 // 每例只创建 UUID 命名的合成记录并更新自己的记录；保留 fixture 供复核，不清空任何表。
 test("prisma store updates changed rows without rewriting unrelated tables", enabled, async () => {
   await fixture(async ({ prisma, store }) => {

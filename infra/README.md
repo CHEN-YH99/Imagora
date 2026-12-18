@@ -119,6 +119,80 @@ By default, `npm run load:smoke` starts a local built API on `API_BASE_URL` when
 LOAD_TARGETS=/health,/api/features LOAD_P95_MS=1000 LOAD_FAILURE_RATE_MAX=0 npm run load:smoke
 ```
 
+### PostgreSQL 图库与业务性能测试
+
+准备只监听本机的 PostgreSQL 16 测试实例和空库 `imagora_perf_test`。使用 Docker 时将压测容器的共享内存配置为 `--shm-size=512m`。两项脚本从进程环境读取 `PERF_DATABASE_URL`，只接受本机且符合该命名的数据库，也接受带下划线后缀的独立测试库。默认每次运行追加一批带独立 ID 的合成记录并保留，报告包含实际库表行数。将 `PERF_FIXTURE_RUN_ID` 设为同库图库报告里的 `runId`，业务压测会复用该批记录并签发新的测试会话。
+
+```powershell
+$env:PERF_DATABASE_URL = '<本机专用测试库连接串>'
+$env:DATABASE_URL = $env:PERF_DATABASE_URL
+npm --workspace packages/database run prisma:migrate-deploy
+npm run build:packages
+npm --workspace apps/api run build
+npm run perf:gallery
+npm run load:business
+```
+
+- `perf:gallery` 每批包含 12 万张图，最大账号 5 万张，另有 100 个各 700 张的账号。脚本捕获实际 Prisma 列表及计数 SQL 和绑定参数，比较普通账号、首屏、深页和不同命中率的搜索，输出 `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)` 及耗时分位。
+- `load:business` 通过真实 HTTP 访问图库、搜索、收藏、任务历史和后台任务列表，分别测仅 HTTP、以及同时保留活跃 SSE 的场景。SSE 通过测试任务的数据库版本更新验证广播。默认每轮每场景 40 个请求，HTTP 并发 12，SSE 连接 12，Prisma 连接池上限 8。可用 `PERF_REQUESTS`、`PERF_CONCURRENCY`、`PERF_SSE_CLIENTS`、`PERF_POOL_SIZE` 调整。Prisma 引擎追踪记录连接获取耗时（含排队及获取连接的其他开销）与 SQL 延迟，`PERF_SLOW_QUERY_MS` 默认 25 ms。
+- 添加 `PERF_BROWSER=1` 可测已认证的 `/chat`、`/history` 和 `/favorites`。先用指向压测 API 的 `NEXT_PUBLIC_API_BASE_URL` 构建 Web。Chromium 默认通过 Playwright 启动本机 Chrome，每页使用五个独立上下文。可以用 `PERF_CHROME_CHANNEL=msedge` 改用 Edge。默认 `PERF_API_PORT=44100`、`PERF_WEB_PORT=43100`，使用其他 API 端口时对应调整 Web 构建参数。
+
+```powershell
+$env:NEXT_PUBLIC_API_BASE_URL = 'http://127.0.0.1:44100'
+npm --workspace apps/web run build
+$env:PERF_BROWSER = '1'
+npm run load:business
+```
+
+原始 JSON 记录位于 `.tmp/performance/`，其中浏览器报告含 TTFB、FCP、观察窗口内的 LCP/CLS、页面就绪、长任务及网络请求。浏览器使用回环网络和内联样例缩略图。数据库与 HTTP 压测使用本机合成数据和模拟生成状态更新。
+
+#### 2026-12-17 图库查询基线
+
+PostgreSQL 16.16，12 万张合成图，普通账号 700 张，大账号 5 万张。每个场景预热一次、交错执行九次。前两列来自 `EXPLAIN ANALYZE`，最后一列包含 Prisma 事务、关联读取及结果映射。
+
+| 场景 | SQL 取页 p50 | SQL 计数 p50 | Store p95 |
+| --- | ---: | ---: | ---: |
+| 普通账号首屏 | 0.09 ms | 0.27 ms | 16 ms |
+| 普通账号常见词 | 0.84 ms | 3.15 ms | 19 ms |
+| 大账号首屏 | 0.11 ms | 31.71 ms | 53 ms |
+| 大账号 `offset=40,000` | 32.07 ms | 32.66 ms | 79 ms |
+| 大账号 `offset=1,000,000`（空页） | 82.34 ms | 33.04 ms | 73 ms |
+| 大账号常见词首页 | 1.19 ms | 91.59 ms | 274 ms |
+| 大账号常见词 `offset=5,000` | 137.90 ms | 93.14 ms | 443 ms |
+| 大账号少见词（图片元数据命中） | 136.19 ms | 100.62 ms | 470 ms |
+| 大账号少见词（任务提示词命中） | 140.87 ms | 97.57 ms | 512 ms |
+| 大账号无命中 | 131.72 ms | 99.04 ms | 651 ms |
+
+普通首屏与大账号前 4 万条使用 `generated_images_user_id_created_at_idx`。`offset=40,000` 扫描约 40,025 个索引行，百万偏移的空页走并行扫描和排序。大账号无搜索计数走顺序扫描。常见词首页走有序索引与嵌套循环，计数及少见词取页常走两表扫描和哈希连接。SQL 和 Store 数值来自两组单独计时，受并行计划与缓存波动影响。
+
+下一轮优化实验优先验证把跨表 `OR` 拆成可独立使用索引的两支，并按图片 ID 去重，比较元数据 `lower` 表达式及任务提示词的三元组索引。回归覆盖字面 `%`、`_` 和反斜杠、历史图片回退、项目与收藏过滤及稳定排序。`(created_at,id)` 游标适合连续翻页，同时需要明确现有 `total` 和随机跳页的使用方式。这次提交提供基线脚本，索引和分页契约留待对照实验。
+
+#### 2026-12-17 业务与浏览器基线
+
+同规模 PostgreSQL 16.16 测试库，HTTP 并发 12、连接池上限 8，每阶段 360 个请求。两个阶段共 720 个请求全部通过数据校验。初次测试中 PostgreSQL 日志显示并行查询耗尽容器共享内存，部分搜索返回 HTTP 500。以下结果来自 512 MB 共享内存容器的完整复跑。
+
+| 场景 | 仅 HTTP p95 | 并行 12 条 SSE p95 |
+| --- | ---: | ---: |
+| 普通图库 | 123 ms | 121 ms |
+| 大账号图库 | 150 ms | 139 ms |
+| 大账号图库 `offset=40,000` | 207 ms | 197 ms |
+| 普通账号搜索 | 89 ms | 94 ms |
+| 大账号常见词搜索 | 428 ms | 406 ms |
+| 大账号无命中搜索 | 740 ms | 870 ms |
+| 收藏 | 125 ms | 156 ms |
+| 任务历史 | 123 ms | 142 ms |
+| 后台任务列表 | 126 ms | 119 ms |
+
+混合阶段，连接获取 p95 为 58 ms，SQL p95 为 60 ms。3,072 个 SQL 语句样本中，243 个耗时至少 25 ms。搜索计数和取页两组 SQL 的 p95 分别为 337 ms 和 477 ms，合计出现 120 次达到慢查询阈值的调用。12 条 SSE 都收到更改，首条快照 p95 为 1,054 ms，数据库提交后推送 p95 为 593 ms。请求延迟随缓存、查询并发与计划变化。
+
+| 桌面 Chrome，五次冷浏览器上下文取中位数 | FCP | LCP | CLS | 页面就绪 |
+| --- | ---: | ---: | ---: | ---: |
+| `/chat` | 32 ms | 148 ms | 0.191 | 177 ms |
+| `/history`，重定向到 `/chat?view=history` | 44 ms | 228 ms | 0.310 | 284 ms |
+| `/favorites` | 36 ms | 132 ms | 0.181 | 203 ms |
+
+三页均验证已登录，历史和收藏均验证缩略图成功解码。三页最大的共同位移记录包含页头导航及其下方内容区。这里的页面就绪要求创作页能看到输入区，历史与收藏能看到已解码缩略图。采样使用桌面 1366×768、无网络节流的回环连接和内联缩略图。
+
 `npm run release:drill` performs a local gray-release rehearsal without deploying: it verifies the production configuration checklist, build artifacts, JSON backup/restore hashing, and rollback checklist. Missing real provider credentials are warnings by default because local development cannot invent external accounts; set `RELEASE_DRILL_STRICT=1` before an actual gray release to fail on those gaps.
 
 `npm run p0:check` 是 P0 生产就绪入口。它会以严格模式运行 `release:drill`，并明确标出外部 Provider smoke 的边界：没有灰度环境时，`external-provider-smoke` 只能是 manual，因为真实 OpenAI、S3/R2、Stripe、SMTP、第三方安全审核不能靠本地 mock 结果验收。

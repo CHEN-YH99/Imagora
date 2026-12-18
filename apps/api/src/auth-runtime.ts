@@ -15,7 +15,7 @@ export function createAuthRuntime(store: AuthStore): {
   requireSession: (request: FastifyRequest) => Promise<{ user: User }>;
   requireAdminSession: (request: FastifyRequest) => Promise<{ user: User }>;
   requireAuth: (request: FastifyRequest) => Promise<{ data: StoreData; user: User }>;
-  requireAdmin: (request: FastifyRequest) => Promise<{ data: StoreData; user: User }>;
+  requireAdmin: (request: FastifyRequest) => Promise<{ user: User }>;
 } {
   // 同一次请求的日志、限流与路由复用查询；不跨请求缓存，撤销/停用下次请求立即生效。
   const requestSessions = new WeakMap<FastifyRequest, Promise<SessionIdentity | null>>();
@@ -54,10 +54,8 @@ export function createAuthRuntime(store: AuthStore): {
     return { data, user };
   }
 
-  async function requireAdmin(request: FastifyRequest): Promise<{ data: StoreData; user: User }> {
-    const { user } = await requireAdminSession(request);
-    const data = await store.read();
-    return { data, user };
+  async function requireAdmin(request: FastifyRequest): Promise<{ user: User }> {
+    return requireAdminSession(request);
   }
 
   return { requireAuth, requireAdmin, requireAdminSession, requireSession, readRequestSession };

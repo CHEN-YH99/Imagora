@@ -19,15 +19,26 @@ type Props = {
 };
 
 const captionHeight = 68;
+const virtualizationThreshold = 100;
 const dateFormat = new Intl.DateTimeFormat("zh-CN", { month: "2-digit", day: "2-digit" });
+
+type MasonryCard = {
+  image: GeneratedImage;
+  index: number;
+  position: { left: number; top: number; width: number; height: number };
+  pictureHeight: number;
+  dateLabel: string;
+};
 
 function layoutImages(images: GeneratedImage[], width: number, compact: boolean) {
   const baseColumns = width < 600 ? 2 : width < 840 ? 3 : width < 1080 ? 4 : width < 1320 ? 5 : 6;
-  const columns = compact && width >= 600 ? Math.min(6, baseColumns + 1) : baseColumns;
+  const columnCount = compact && width >= 600 ? Math.min(6, baseColumns + 1) : baseColumns;
   const gap = width < 600 || compact ? 8 : width < 840 ? 12 : width < 1320 ? 16 : 20;
-  const cardWidth = (width - gap * (columns - 1)) / columns;
-  const heights = Array<number>(columns).fill(0);
-  const cards = images.map((image) => {
+  const cardWidth = (width - gap * (columnCount - 1)) / columnCount;
+  const heights = Array<number>(columnCount).fill(0);
+  const columns = Array.from({ length: columnCount }, () => [] as MasonryCard[]);
+  const cardById = new Map<string, MasonryCard>();
+  const cards = images.map((image, index) => {
     const column = heights.indexOf(Math.min(...heights));
     const ratio = image.width > 0 && image.height > 0 ? image.width / image.height : 1;
     const pictureHeight = cardWidth / Math.max(0.55, Math.min(2, ratio));
@@ -39,14 +50,18 @@ function layoutImages(images: GeneratedImage[], width: number, compact: boolean)
     };
     heights[column] += pictureHeight + captionHeight + gap;
     const date = new Date(image.createdAt);
-    return {
+    const card = {
       image,
+      index,
       position,
       pictureHeight,
       dateLabel: Number.isFinite(date.getTime()) ? dateFormat.format(date) : ""
     };
+    columns[column].push(card);
+    cardById.set(image.id, card);
+    return card;
   });
-  return { cards, height: Math.max(0, Math.max(...heights) - gap) };
+  return { cards, columns, cardById, height: Math.max(0, Math.max(...heights) - gap) };
 }
 
 export function ImageMasonryGrid({
@@ -63,28 +78,95 @@ export function ImageMasonryGrid({
 }: Props) {
   const ref = useRef<HTMLDivElement>(null);
   const [width, setWidth] = useState(0);
+  const [viewport, setViewport] = useState({ top: 0, bottom: 0 });
+  const [focusedId, setFocusedId] = useState<string | null>(null);
+  const virtualized = images.length > virtualizationThreshold;
   useLayoutEffect(() => {
     const element = ref.current;
     if (!element) return;
+    const dialog = element.closest("dialog");
+    const scrollTarget = dialog ?? window;
+    let frame = 0;
+    const measure = () => {
+      frame = 0;
+      const bounds = element.getBoundingClientRect();
+      setWidth(bounds.width);
+      if (!virtualized) return;
+      const top = dialog ? dialog.getBoundingClientRect().top + dialog.clientTop : 0;
+      const height = dialog ? dialog.clientHeight : window.innerHeight;
+      // 上下各预渲染一屏；完整容器高度仍由所有图片的位置计算。
+      const next = { top: top - bounds.top - height, bottom: top - bounds.top + height * 2 };
+      setViewport((previous) => (previous.top === next.top && previous.bottom === next.bottom ? previous : next));
+    };
+    const scheduleMeasure = () => {
+      if (!frame) frame = requestAnimationFrame(measure);
+    };
     // 在首次绘制前保留整页高度，避免触底观察器误判空列表。
-    setWidth(element.getBoundingClientRect().width);
-    const observer = new ResizeObserver(([entry]) => setWidth(entry.contentRect.width));
+    measure();
+    const observer = new ResizeObserver(scheduleMeasure);
     observer.observe(element);
-    return () => observer.disconnect();
-  }, []);
+    if (dialog) observer.observe(dialog);
+    if (virtualized) {
+      scrollTarget.addEventListener("scroll", scheduleMeasure, { passive: true });
+      window.addEventListener("resize", scheduleMeasure);
+    }
+    return () => {
+      observer.disconnect();
+      cancelAnimationFrame(frame);
+      scrollTarget.removeEventListener("scroll", scheduleMeasure);
+      window.removeEventListener("resize", scheduleMeasure);
+    };
+  }, [virtualized]);
 
-  const { cards, height } = useMemo(() => layoutImages(images, width, density === "compact"), [images, width, density]);
+  const { cards, columns, cardById, height } = useMemo(
+    () => layoutImages(images, width, density === "compact"),
+    [images, width, density]
+  );
+  const visibleCards = useMemo(() => {
+    if (!virtualized) return cards;
+    const visible: MasonryCard[] = [];
+    for (const column of columns) {
+      let low = 0;
+      let high = column.length;
+      while (low < high) {
+        const middle = Math.floor((low + high) / 2);
+        if (column[middle].position.top + column[middle].position.height < viewport.top) low = middle + 1;
+        else high = middle;
+      }
+      for (let index = low; index < column.length && column[index].position.top <= viewport.bottom; index++) {
+        visible.push(column[index]);
+      }
+    }
+    const focused = focusedId ? cardById.get(focusedId) : undefined;
+    if (focused && !visible.includes(focused)) visible.push(focused);
+    return visible.sort((left, right) => left.index - right.index);
+  }, [cardById, cards, columns, focusedId, viewport, virtualized]);
   const names = useMemo(() => new Map(projects.map((project) => [project.id, project.name])), [projects]);
   return (
-    <div ref={ref} role="list" aria-label={`${label}图片`} className="relative w-full" style={{ height }}>
+    <div
+      ref={ref}
+      role="list"
+      aria-label={`${label}图片`}
+      className="relative w-full"
+      style={{ height }}
+      onFocusCapture={(event) =>
+        setFocusedId(event.target.closest<HTMLElement>("[data-image-id]")?.dataset.imageId ?? null)
+      }
+      onBlurCapture={(event) => {
+        if (!event.currentTarget.contains(event.relatedTarget)) setFocusedId(null);
+      }}
+    >
       {width > 0 &&
-        cards.map(({ image, position, pictureHeight, dateLabel }, index) => {
+        visibleCards.map(({ image, index, position, pictureHeight, dateLabel }) => {
           const project = (image.projectId && names.get(image.projectId)) || "未分组";
           const favoriteLabel = image.favorite ? "取消收藏" : "添加收藏";
           return (
             <article
               key={image.id}
               role="listitem"
+              aria-posinset={index + 1}
+              aria-setsize={images.length}
+              data-image-id={image.id}
               className="group absolute min-w-0 [content-visibility:auto]"
               style={position}
             >

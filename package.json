@@ -27,6 +27,8 @@
     "smoke": "node infra/scripts/smoke-test.mjs",
     "smoke:env": "node --env-file=.env infra/scripts/smoke-test.mjs",
     "load:smoke": "node infra/scripts/load-smoke.mjs",
+    "perf:gallery": "node infra/scripts/gallery-query-plan.mjs",
+    "load:business": "node infra/scripts/business-load.mjs",
     "backup:json": "node infra/scripts/backup-json-store.mjs",
     "restore:json": "node infra/scripts/restore-json-store.mjs",
     "backup:postgres": "node infra/scripts/backup-postgres.mjs",
@@ -43,6 +45,7 @@
     "start:worker": "npm --workspace apps/worker run start"
   },
   "overrides": {
+    "@opentelemetry/instrumentation": "$@opentelemetry/instrumentation",
     "esbuild": "0.28.1",
     "postcss": "8.5.28",
     "bullmq": {
@@ -58,7 +61,10 @@
   },
   "devDependencies": {
     "@eslint/js": "^9.39.4",
+    "@opentelemetry/instrumentation": "0.57.2",
+    "@opentelemetry/sdk-trace-node": "^2.12.2",
     "@playwright/test": "^1.61.1",
+    "@prisma/instrumentation": "^6.19.3",
     "esbuild": "0.28.1",
     "eslint": "^9.39.4",
     "eslint-config-prettier": "^9.1.2",
