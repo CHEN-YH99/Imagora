@@ -48,9 +48,6 @@
     "@opentelemetry/instrumentation": "$@opentelemetry/instrumentation",
     "esbuild": "0.28.1",
     "postcss": "8.5.28",
-    "bullmq": {
-      "semver": "7.8.6"
-    },
     "deepmerge-ts": "8.0.2",
     "@prisma/config": {
       "effect": "3.22.1"
@@ -74,7 +71,7 @@
     "typescript-eslint": "^8.75.0"
   },
   "dependencies": {
-    "bullmq": "^5.65.0",
+    "bullmq": "^6.9.1",
     "sonner": "^2.0.7"
   }
 }
