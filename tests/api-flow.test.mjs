@@ -2,6 +2,7 @@ import { testInvite } from "./invite-fixture.mjs";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHmac, randomUUID } from "node:crypto";
+import { once } from "node:events";
 import { access, mkdtemp, rm } from "node:fs/promises";
 import { createServer as createHttpServer } from "node:http";
 import { createServer } from "node:net";
@@ -794,6 +795,13 @@ test("generation retries preserve the selected channel and use current model ava
   }
 });
 
+async function stopChild(child) {
+  if (!child || child.exitCode !== null || child.signalCode !== null) return;
+  const closed = once(child, "close");
+  child.kill();
+  await closed;
+}
+
 async function createRetryFixture(t, overrides = {}) {
   const dir = await mkdtemp(join(tmpdir(), "imagora-generation-retry-"));
   const storePath = join(dir, "store.json");
@@ -827,16 +835,7 @@ async function createRetryFixture(t, overrides = {}) {
     ...overrides
   };
   t.after(async () => {
-    await Promise.all(
-      processes.map(
-        (child) =>
-          new Promise((done) => {
-            if (child.exitCode !== null || child.signalCode !== null) return done();
-            child.once("exit", done);
-            child.kill();
-          })
-      )
-    );
+    await Promise.all(processes.map(stopChild));
     assert.ok(!relative(tmpdir(), dir).startsWith(".."), "Cleanup must stay inside the test temp directory");
     await rm(dir, { recursive: true, force: true });
   });
@@ -2678,8 +2677,7 @@ test("动态目录任务跨进程固化计费与路由，按张数固定 10 积�
     });
     assert.equal(forbidden.status, 401);
   } finally {
-    api.kill();
-    worker?.kill();
+    await Promise.all([stopChild(api), stopChild(worker)]);
     await gateway.close();
     await backupGateway.close();
     const target = resolve(dir);
