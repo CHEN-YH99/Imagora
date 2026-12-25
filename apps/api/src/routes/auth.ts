@@ -714,7 +714,8 @@ function safeLocalNextPath(value: unknown): string | null {
     value.length > 2048 ||
     !value.startsWith("/") ||
     value.startsWith("//") ||
-    /[\\\u0000-\u0020\u007f]/.test(value)
+    value.includes("\\") ||
+    [...value].some((char) => char.charCodeAt(0) <= 32 || char.charCodeAt(0) === 127)
   ) {
     return null;
   }
