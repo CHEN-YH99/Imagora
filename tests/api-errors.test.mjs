@@ -1,6 +1,43 @@
 import { execFileSync } from "node:child_process";
 import test from "node:test";
 
+test("DeepPrompt export errors show reviewed diagnostics without exposing upstream details", () => {
+  const script = String.raw`
+    import assert from "node:assert/strict";
+    import { ApiRequestError, formatApiErrorMessage } from "./apps/web/lib/api/errors.ts";
+    import { apiFetch } from "./apps/web/lib/api/client.ts";
+    const messages = [
+      "无法连接 DeepPrompt 服务，请确认其 API 已启动。",
+      "DeepPrompt 返回 HTTP 500。请查看 DeepPrompt API 日志。",
+      "DeepPrompt 返回 HTTP 413。请查看 DeepPrompt API 日志。"
+    ];
+    for (const message of messages) {
+      globalThis.fetch = async () => new Response(JSON.stringify({
+        error: { code: "UPSTREAM_ERROR", message }
+      }), { status: 502 });
+      await assert.rejects(apiFetch("/api/images/example/export-deepprompt", {
+        method: "POST", body: { promptId: "example" }
+      }), error => {
+        assert.ok(error instanceof ApiRequestError);
+        assert.equal(error.status, 502);
+        assert.equal(error.message, message);
+        return true;
+      });
+    }
+    for (const message of [
+      "Upstream failed: private-token",
+      messages[0] + " private-token",
+      messages[1] + "\nprivate-token"
+    ]) {
+      assert.equal(formatApiErrorMessage("UPSTREAM_ERROR", message, 502), "请求失败，请稍后重试。（502）");
+    }
+  `;
+  execFileSync(process.execPath, ["--import", "tsx", "--input-type=module", "--eval", script], {
+    cwd: process.cwd(),
+    stdio: "pipe"
+  });
+});
+
 test("captcha client requires an explicit valid mode and never downgrades failed configuration", () => {
   const script = String.raw`
     import assert from "node:assert/strict";

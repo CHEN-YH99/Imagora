@@ -39,6 +39,7 @@ function RegisterForm() {
   const [turnstileResetKey, setTurnstileResetKey] = useState(0);
 
   const fromDemo = searchParams.get("from") === "demo";
+  const nextPath = safeLocalNextPath(searchParams.get("next"));
   const turnstileEnabled = captchaConfig?.turnstile.enabled ?? false;
 
   useEffect(() => {
@@ -96,12 +97,10 @@ function RegisterForm() {
     setLoading(true);
     setMessage("");
     try {
-      const result = await register(
-        email.trim().toLowerCase(),
-        password,
-        inviteCode,
-        turnstileEnabled ? { turnstileToken } : undefined
-      );
+      const result = await register(email.trim().toLowerCase(), password, inviteCode, {
+        ...(turnstileEnabled ? { turnstileToken } : {}),
+        ...(nextPath ? { next: nextPath } : {})
+      });
       setEmailDelivered(result.emailDelivered);
       setRegistered(true);
     } catch (error) {
@@ -141,7 +140,7 @@ function RegisterForm() {
           <div className="mt-6 flex flex-col gap-3">
             <Link
               className="focus-ring inline-flex w-full items-center justify-center rounded-full bg-mint px-5 py-3 font-semibold text-ink hover:bg-volt"
-              href="/login"
+              href={nextPath ? `/login?next=${encodeURIComponent(nextPath)}` : "/login"}
             >
               前往登录
             </Link>
@@ -277,7 +276,10 @@ function RegisterForm() {
           </button>
           <p className="text-center text-sm text-white/56">
             已有账号？{" "}
-            <Link className="text-mint hover:text-volt" href="/login">
+            <Link
+              className="text-mint hover:text-volt"
+              href={nextPath ? `/login?next=${encodeURIComponent(nextPath)}` : "/login"}
+            >
               登录
             </Link>
           </p>
@@ -285,6 +287,19 @@ function RegisterForm() {
       </section>
     </main>
   );
+}
+
+function safeLocalNextPath(value: string | null): string | null {
+  if (
+    !value ||
+    value.length > 2048 ||
+    !value.startsWith("/") ||
+    value.startsWith("//") ||
+    value.includes("\\") ||
+    [...value].some((char) => char.charCodeAt(0) <= 32 || char.charCodeAt(0) === 127)
+  )
+    return null;
+  return value;
 }
 
 function validateRegisterForm(email: string, password: string, confirmPassword: string): string | null {

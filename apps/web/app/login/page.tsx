@@ -63,6 +63,10 @@ function LoginForm() {
     getCurrentUser()
       .then((user) => {
         if (active && user) {
+          if (requestedNextPath?.startsWith("/sso/continue?")) {
+            window.location.replace(requestedNextPath);
+            return;
+          }
           router.replace(resolveLoginDestination(user.role, requestedNextPath));
         }
       })
@@ -155,6 +159,10 @@ function LoginForm() {
         password,
         turnstileEnabled ? { turnstileToken } : { captchaVerificationIds }
       );
+      if (requestedNextPath?.startsWith("/sso/continue?")) {
+        window.location.assign(requestedNextPath);
+        return;
+      }
       router.push(resolveLoginDestination(result.user.role, requestedNextPath));
     } catch (error) {
       if (error instanceof ApiRequestError && error.code === "INVALID_CREDENTIALS") {
@@ -462,7 +470,10 @@ function LoginForm() {
           </button>
           <p className="text-center text-sm text-white/56">
             还没有账号？{" "}
-            <Link className="text-mint hover:text-volt" href="/register">
+            <Link
+              className="text-mint hover:text-volt"
+              href={requestedNextPath ? `/register?next=${encodeURIComponent(requestedNextPath)}` : "/register"}
+            >
               注册
             </Link>
           </p>
@@ -520,7 +531,14 @@ function isEmailLike(value: string): boolean {
 }
 
 function safeNextPath(value: string | null): string | null {
-  if (!value || !value.startsWith("/") || value.startsWith("//")) {
+  if (
+    !value ||
+    value.length > 2048 ||
+    !value.startsWith("/") ||
+    value.startsWith("//") ||
+    value.includes("\\") ||
+    [...value].some((char) => char.charCodeAt(0) <= 32 || char.charCodeAt(0) === 127)
+  ) {
     return null;
   }
   return value;

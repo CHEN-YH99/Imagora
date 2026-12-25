@@ -16,7 +16,8 @@
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
-    "bullmq": "^5.65.0"
+    "bullmq": "^6.9.1",
+    "ioredis": "5.10.1"
   },
   "devDependencies": {
     "typescript": "^5.7.2"

@@ -14,7 +14,15 @@ import {
 } from "../../lib/api";
 import { consumeGenerationDraft, saveGenerationDraft } from "../../lib/generateDrafts";
 import { useImageModelCatalog } from "../generate/hooks/useImageModelCatalog";
-import { buildReferenceImageLabels, chatPath, isActiveChatTask, readChatDraft, saveChatDraft } from "./chatState";
+import {
+  buildReferenceImageLabels,
+  chatPath,
+  isActiveChatTask,
+  readChatDraft,
+  readDeepPromptTarget,
+  saveChatDraft,
+  saveDeepPromptTarget
+} from "./chatState";
 import type { useChatSession } from "./useChatSession";
 
 export function useChatComposer(
@@ -46,6 +54,9 @@ export function useChatComposer(
   const initialized = useRef(false);
   const [draftReady, setDraftReady] = useState(false);
   const draftKey = `imagora:chat-draft:${session.user?.id ?? "guest"}:${conversationId ?? legacyTaskId ?? "new"}`;
+  const deepPromptScope = conversationId ?? legacyTaskId ?? "new";
+  const urlDeepPromptId = params.get("promptId")?.trim() ?? "";
+  const [deepPromptId, setDeepPromptId] = useState(urlDeepPromptId);
   const lastTask = session.thread.tasks.at(-1);
   const referenceImageLabels = buildReferenceImageLabels(session.thread.tasks);
   const referenceImageLabel = referenceImageId
@@ -114,7 +125,13 @@ export function useChatComposer(
     } catch {
       saved = { prompt: rawDraft };
     }
-    setPrompt(incoming?.prompt ?? saved?.prompt ?? "");
+    const urlPrompt = params.get("prompt")?.trim() ?? "";
+    const resolvedDeepPromptId = urlDeepPromptId || readDeepPromptTarget(session.user?.id, deepPromptScope) || "";
+    setDeepPromptId(resolvedDeepPromptId);
+    if (resolvedDeepPromptId) {
+      saveDeepPromptTarget(session.user?.id, deepPromptScope, resolvedDeepPromptId);
+    }
+    setPrompt(incoming?.prompt ?? (urlPrompt || saved?.prompt || ""));
     const savedReferenceId = incoming?.referenceImageId ?? saved?.referenceImageId;
     if (typeof savedReferenceId === "string" && savedReferenceId) {
       setReferenceImageId(savedReferenceId);
@@ -125,6 +142,8 @@ export function useChatComposer(
       if (incoming.channel) catalogState.selectChannel(incoming.channel);
       if (incoming.aspectRatio) setAspectRatio(incoming.aspectRatio);
       if (incoming.quantity) setQuantity(incoming.quantity);
+      setParentOverride(null);
+    } else if (urlPrompt) {
       setParentOverride(null);
     } else {
       const fallback = saved ?? lastTask;
@@ -311,6 +330,9 @@ export function useChatComposer(
       }
       session.setAccount((value) => (value ? { ...value, balance: result.balanceAfter } : value));
       if (result.task.conversationId !== conversationId) {
+        if (deepPromptId && result.task.conversationId) {
+          saveDeepPromptTarget(session.user.id, result.task.conversationId, deepPromptId);
+        }
         if (source)
           saveChatDraft(
             `imagora:chat-draft:${session.user.id}:${result.task.conversationId}`,
@@ -453,6 +475,7 @@ export function useChatComposer(
     pendingText,
     blocked,
     draftReady,
+    deepPromptId,
     submit,
     fillPrompt,
     resend,

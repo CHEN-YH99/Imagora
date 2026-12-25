@@ -194,10 +194,11 @@ test("expired reference image candidates exclude active tasks and paginate with 
 
   const calls = [];
   const afterId = "cursor' OR TRUE; --";
-  const result = await readPrismaExpiredReferenceImageCandidates(
-    queryClient(calls, [{ id: "expired-a" }]),
-    { now, afterId, limit: 7 }
-  );
+  const result = await readPrismaExpiredReferenceImageCandidates(queryClient(calls, [{ id: "expired-a" }]), {
+    now,
+    afterId,
+    limit: 7
+  });
   assert.deepEqual(result, [{ id: "expired-a" }]);
   assert.deepEqual(calls[0].values, [new Date(now), afterId, 7]);
   assert.ok(!calls[0].text.includes(afterId));

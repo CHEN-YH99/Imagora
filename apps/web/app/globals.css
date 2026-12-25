@@ -140,6 +140,7 @@ button {
 
 .generation-processing-card {
   --generation-motion-delay: 0s;
+  container-type: size;
   isolation: isolate;
   border: 1px solid color-mix(in srgb, var(--mint) 16%, transparent);
   background:
@@ -256,7 +257,7 @@ button {
 
 .generation-processing-core-glow {
   position: absolute;
-  width: min(148px, 62%);
+  width: min(148px, 62%, 88cqh);
   aspect-ratio: 1;
   border-radius: 50%;
   background:
@@ -337,10 +338,10 @@ button {
     color-mix(in srgb, var(--cyan) 12%, transparent) 50%,
     transparent 68%
   );
+  background-repeat: no-repeat;
   content: "";
   opacity: 0;
   pointer-events: none;
-  transform: translateX(-100%);
 }
 
 .generation-processing-ripples {
@@ -479,7 +480,7 @@ button {
   0%,
   14% {
     opacity: 0;
-    transform: translateX(-100%);
+    background-position-x: -100cqw;
   }
   30% {
     opacity: 0.8;
@@ -487,7 +488,7 @@ button {
   60%,
   100% {
     opacity: 0;
-    transform: translateX(100%);
+    background-position-x: 100cqw;
   }
 }
 

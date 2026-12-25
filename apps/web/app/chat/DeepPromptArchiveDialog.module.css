@@ -1,0 +1,99 @@
+.dialog {
+  position: fixed;
+  inset: 0;
+  margin: auto;
+  width: min(540px, calc(100vw - 32px));
+  max-height: calc(100dvh - 40px);
+  overflow: auto;
+  border: 1px solid #d8d8dc;
+  border-radius: 16px;
+  padding: 24px;
+  background: #fff;
+  color: #24242b;
+  box-shadow: 0 24px 80px #0003;
+}
+.dialog::backdrop {
+  background: #0007;
+}
+.dialog h2 {
+  margin: 0;
+  font-size: 20px;
+}
+.dialog p {
+  margin: 14px 0;
+}
+.heading,
+.actions {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  align-items: center;
+}
+.dialog button,
+.dialog a {
+  min-height: 40px;
+  padding: 8px 12px;
+  border-radius: 8px;
+}
+.dialog button {
+  border: 1px solid #d8d8dc;
+  cursor: pointer;
+}
+.dialog button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.dialog button[type="submit"] {
+  background: #24242b;
+  color: #fff;
+}
+.options {
+  display: grid;
+  gap: 12px;
+  padding: 14px 0;
+  border: 0;
+}
+.options label {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  min-height: 36px;
+}
+.field {
+  display: grid;
+  gap: 8px;
+  margin: 14px 0;
+}
+.field input,
+.field select {
+  width: 100%;
+  min-width: 0;
+  padding: 10px;
+  border: 1px solid #d8d8dc;
+  border-radius: 8px;
+  background: #fff;
+  color: inherit;
+}
+.hint {
+  color: #686874;
+  font-size: 13px;
+  line-height: 1.7;
+}
+.metadata {
+  padding: 12px;
+  border-radius: 8px;
+  background: #f6f6f8;
+  font-size: 13px;
+}
+.prompt {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 180px;
+  overflow: auto;
+}
+.error {
+  color: #b42318;
+}
+.actions {
+  margin-top: 20px;
+}

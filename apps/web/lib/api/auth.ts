@@ -103,9 +103,10 @@ export async function register(
   email: string,
   password: string,
   inviteCode: string,
-  options?: { turnstileToken?: string }
+  options?: { turnstileToken?: string; next?: string }
 ): Promise<{ user: User; emailDelivered: boolean }> {
-  return apiFetch<{ user: User; emailDelivered: boolean }>("/api/auth/register", {
+  const query = options?.next ? `?next=${encodeURIComponent(options.next)}` : "";
+  return apiFetch<{ user: User; emailDelivered: boolean }>(`/api/auth/register${query}`, {
     method: "POST",
     body: { email, password, inviteCode: inviteCode.trim(), turnstileToken: options?.turnstileToken }
   });

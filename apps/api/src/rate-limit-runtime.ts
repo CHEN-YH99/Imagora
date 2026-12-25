@@ -97,6 +97,24 @@ export const rateLimitRules: RateLimitRule[] = [
     max: envNumber("RATE_LIMIT_GENERATION_MAX", 30)
   },
   {
+    id: "internal-generation-create",
+    method: "POST",
+    pattern: /^\/api\/internal\/generations$/,
+    max: envNumber("RATE_LIMIT_INTERNAL_GENERATION_MAX", 30)
+  },
+  {
+    id: "sso-authorize",
+    method: "GET",
+    pattern: /^\/api\/sso\/authorize$/,
+    max: envNumber("RATE_LIMIT_SSO_MAX", 30)
+  },
+  {
+    id: "sso-token",
+    method: "POST",
+    pattern: /^\/api\/internal\/sso\/token$/,
+    max: envNumber("RATE_LIMIT_SSO_MAX", 30)
+  },
+  {
     id: "reference-upload",
     method: "POST",
     pattern: /^[/]api[/](?:uploads[/]reference-images|images[/][^/]+[/]reference)$/,

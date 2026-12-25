@@ -186,7 +186,8 @@ test("web auth pages wire Turnstile tokens through the configured captcha mode",
   assert.match(loginPage, /setTurnstileResetKey\(\(key\) => key \+ 1\)/);
 
   assert.match(registerPage, /const \[turnstileResetKey, setTurnstileResetKey\] = useState\(0\);/);
-  assert.match(registerPage, /turnstileEnabled \? \{ turnstileToken \} : undefined/);
+  assert.match(registerPage, /turnstileEnabled \? \{ turnstileToken \} : \{\}/);
+  assert.match(registerPage, /nextPath \? \{ next: nextPath \} : \{\}/);
   assert.match(registerPage, /setTurnstileResetKey\(\(key\) => key \+ 1\)/);
   assert.doesNotMatch(registerPage, /handleToken = useCallback/);
 });
@@ -586,4 +587,22 @@ test("p2 order and history polish avoids false promises and handles browser/API 
     historyPage,
     /async function toggleFavorite\(image: GeneratedImage\) \{[\s\S]*try \{[\s\S]*apiFetch<\{ imageId: string; favorite: boolean \}>[\s\S]*result\.favorite[\s\S]*\} catch \(error\) \{[\s\S]*收藏状态更新失败/
   );
+});
+
+test("generated images expose a DeepPrompt archive flow with account linking and source targets", async () => {
+  const turn = await readFile(join(root, "apps/web/app/chat/GenerationTurn.tsx"), "utf8");
+  const dialog = await readFile(join(root, "apps/web/app/chat/DeepPromptArchiveDialog.tsx"), "utf8");
+  const imageRoutes = await readFile(join(root, "apps/api/src/routes/images.ts"), "utf8");
+
+  assert.ok(turn.includes("DeepPromptArchiveDialog"));
+  assert.ok(turn.includes("sourcePromptId"));
+  assert.ok(dialog.includes("<dialog"));
+  assert.ok(dialog.includes('"draft" | "own" | "submission"'));
+  assert.ok(dialog.includes("targets.prompts.map"));
+  assert.ok(dialog.includes("targets.source"));
+  assert.ok(dialog.includes("前往登录 / 绑定"));
+  assert.ok(dialog.includes("重新加载"));
+  assert.ok(imageRoutes.includes('"/api/deepprompt/archive-targets"'));
+  assert.ok(imageRoutes.includes('"/v1/internal/imagora/archive-targets"'));
+  assert.ok(imageRoutes.includes('archivePageUrl: web + "/me/archives?archive="'));
 });

@@ -30,8 +30,11 @@ import {
   advanceGenerationProgress,
   generationFailure,
   generationMetadataFromTask,
+  getInternalGenerationIntegration,
+  signInternalPayload,
   maxQuantity,
   refundTaskCredits,
+  type InternalGenerationCallbackPayload,
   type GeneratedImage,
   type GenerationTask,
   type ReferenceImage,
@@ -106,8 +109,7 @@ const storage = createObjectStorage();
 const referenceImageCleanupRunner = createReferenceImageCleanupRunner(
   store,
   (storageKey) => storage.deleteObject(storageKey),
-  (imageId, phase, error) =>
-    logger.warn({ imageId, phase, err: error }, "expired reference image cleanup failed")
+  (imageId, phase, error) => logger.warn({ imageId, phase, err: error }, "expired reference image cleanup failed")
 );
 const safety = createSafetyProvider();
 const queueProvider = process.env.QUEUE_PROVIDER ?? "inline";
@@ -588,6 +590,75 @@ async function persistTaskOutcome(taskSnapshot: GenerationTask, outcome: TaskExe
 
   if (outcome.kind === "succeeded") {
     logger.info({ taskId: taskSnapshot.id, quantity: outcome.createdImages.length }, "task completed");
+  }
+  await deliverInternalWebhook(taskSnapshot, persistResult.status, createdImages, outcome);
+}
+
+async function deliverInternalWebhook(
+  task: GenerationTask,
+  status: GenerationTask["status"] | null,
+  images: GeneratedImage[],
+  outcome: TaskExecutionResult
+): Promise<void> {
+  const integration = getInternalGenerationIntegration(task);
+  if (!integration || !["SUCCEEDED", "FAILED", "BLOCKED"].includes(status ?? "")) return;
+  const secret = process.env.IMAGORA_INTERNAL_HMAC_SECRET?.trim();
+  if (!secret) {
+    logger.warn({ taskId: task.id }, "internal webhook skipped because HMAC secret is not configured");
+    return;
+  }
+
+  const failure =
+    outcome.kind === "blocked"
+      ? { code: outcome.reasonCode, message: outcome.reasonMessage }
+      : outcome.kind === "failed"
+        ? { code: outcome.code, message: outcome.message }
+        : { code: null, message: null };
+  const payload: InternalGenerationCallbackPayload = {
+    taskId: task.id,
+    promptId: integration.promptId,
+    status: status as InternalGenerationCallbackPayload["status"],
+    images: images.map((image) => ({
+      imageId: image.id,
+      previewUrl: image.publicUrl,
+      thumbnailUrl: image.thumbnailUrl,
+      width: image.width,
+      height: image.height,
+      fileSize: image.fileSize,
+      mimeType: image.mimeType
+    })),
+    imageId: images[0]?.id ?? null,
+    previewUrl: images[0]?.publicUrl ?? null,
+    thumbnailUrl: images[0]?.thumbnailUrl ?? null,
+    failureCode: failure.code,
+    failureMessage: failure.message
+  };
+
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const timestamp = String(Date.now());
+    try {
+      const response = await fetch(integration.webhookUrl, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-imagora-timestamp": timestamp,
+          "x-imagora-signature": signInternalPayload(payload, timestamp, secret)
+        },
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(10_000)
+      });
+      if (response.ok) {
+        logger.info({ taskId: task.id, status: payload.status }, "internal webhook delivered");
+        return;
+      }
+      logger.warn({ taskId: task.id, statusCode: response.status, attempt: attempt + 1 }, "internal webhook rejected");
+    } catch (error) {
+      logger.warn(
+        { taskId: task.id, attempt: attempt + 1, error: error instanceof Error ? error.message : String(error) },
+        "internal webhook request failed"
+      );
+    }
+    if (attempt < 2) await new Promise((resolve) => setTimeout(resolve, 250 * 2 ** attempt));
   }
 }
 

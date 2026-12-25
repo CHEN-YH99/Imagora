@@ -9,6 +9,13 @@ export interface CaptchaChallengeState {
   createdAt: string;
 }
 
+export interface ImagoraSsoAuthorizationCode {
+  userId: string;
+  clientId: string;
+  redirectUri: string;
+  codeChallenge: string;
+}
+
 export interface HttpRouteMetric {
   route: string;
   requests: number;
@@ -92,6 +99,7 @@ export class RuntimeState {
   private readonly connectTimeoutMs: number;
   private readonly commandTimeoutMs: number;
   private readonly captchaChallenges = new Map<string, ExpiringValue<CaptchaChallengeState>>();
+  private readonly imagoraSsoAuthorizationCodes = new Map<string, ExpiringValue<ImagoraSsoAuthorizationCode>>();
   private readonly captchaVerifications = new Map<string, ExpiringValue<true>>();
   private readonly turnstileTokens = new Map<string, ExpiringValue<true>>();
   private readonly loginAttempts = new Map<string, ExpiringValue<number>>();
@@ -131,6 +139,43 @@ export class RuntimeState {
       return null;
     }
     return parseCaptchaChallenge(serialized);
+  }
+
+  async setImagoraSsoAuthorizationCode(
+    code: string,
+    value: ImagoraSsoAuthorizationCode,
+    ttlMs: number
+  ): Promise<boolean> {
+    if (this.provider === "memory") {
+      const now = Date.now();
+      pruneExpired(this.imagoraSsoAuthorizationCodes, now);
+      if (
+        !this.imagoraSsoAuthorizationCodes.has(code) &&
+        this.imagoraSsoAuthorizationCodes.size >= envNumber("IMAGORA_SSO_MAX_CODES", 10_000)
+      ) {
+        throw new Error("Imagora SSO authorization code state capacity exceeded");
+      }
+      if (this.imagoraSsoAuthorizationCodes.has(code)) {
+        return false;
+      }
+      this.imagoraSsoAuthorizationCodes.set(code, { value, expiresAt: now + ttlMs, createdAt: now });
+      return true;
+    }
+    const result = await this.withRedis((redis) =>
+      redis.set(this.key("sso:authorization-code", code), JSON.stringify(value), "PX", ttlMs, "NX")
+    );
+    return result === "OK";
+  }
+
+  async consumeImagoraSsoAuthorizationCode(code: string): Promise<ImagoraSsoAuthorizationCode | null> {
+    if (this.provider === "memory") {
+      return this.consumeExpiringValue(this.imagoraSsoAuthorizationCodes, code);
+    }
+    const serialized = await this.withRedis((redis) => redis.getdel(this.key("sso:authorization-code", code)));
+    if (!serialized) {
+      return null;
+    }
+    return parseImagoraSsoAuthorizationCode(serialized);
   }
 
   async setCaptchaVerification(id: string, ttlMs: number): Promise<void> {
@@ -421,6 +466,25 @@ function parseCaptchaChallenge(serialized: string): CaptchaChallengeState {
     answerHash: parsed.answerHash,
     expiresAt: parsed.expiresAt,
     createdAt: parsed.createdAt
+  };
+}
+
+function parseImagoraSsoAuthorizationCode(serialized: string): ImagoraSsoAuthorizationCode {
+  const parsed = JSON.parse(serialized) as Partial<ImagoraSsoAuthorizationCode>;
+  if (
+    typeof parsed.userId !== "string" ||
+    !parsed.userId ||
+    typeof parsed.clientId !== "string" ||
+    typeof parsed.redirectUri !== "string" ||
+    typeof parsed.codeChallenge !== "string"
+  ) {
+    throw new Error("Invalid Imagora SSO authorization code state");
+  }
+  return {
+    userId: parsed.userId,
+    clientId: parsed.clientId,
+    redirectUri: parsed.redirectUri,
+    codeChallenge: parsed.codeChallenge
   };
 }
 

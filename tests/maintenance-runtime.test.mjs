@@ -364,11 +364,7 @@ test("expired reference cleanup preserves active tasks and retries failed object
   assert.deepEqual(await runner.run({ now, batchSize: 1 }), { scanned: 1, deleted: 1, deferred: 0, failed: 0 });
   const remaining = await store.read();
   assert.deepEqual(remaining.referenceImages.map((image) => image.id).sort(), ["active", "future"]);
-  assert.deepEqual(deletedKeys, [
-    "reference/expired-a.png",
-    "reference/expired-b.png",
-    "reference/expired-a.png"
-  ]);
+  assert.deepEqual(deletedKeys, ["reference/expired-a.png", "reference/expired-b.png", "reference/expired-a.png"]);
   assert.deepEqual(failures, [{ imageId: "expired-a", phase: "storage" }]);
 });
 

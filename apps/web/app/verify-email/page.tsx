@@ -24,6 +24,7 @@ export default function VerifyEmailPage() {
 
 function VerifyEmailForm() {
   const searchParams = useSearchParams();
+  const nextPath = safeLocalNextPath(searchParams.get("next"));
   const [status, setStatus] = useState<"pending" | "success" | "error">("pending");
   const [message, setMessage] = useState("正在验证邮箱，请稍候...");
 
@@ -64,9 +65,9 @@ function VerifyEmailForm() {
             </p>
             <Link
               className="focus-ring mt-6 inline-flex w-full items-center justify-center rounded-full bg-mint px-5 py-3 font-semibold text-ink transition-colors hover:bg-volt"
-              href="/login"
+              href={nextPath ? `/login?next=${encodeURIComponent(nextPath)}` : "/login"}
             >
-              前往登录
+              {nextPath ? "登录并继续" : "前往登录"}
             </Link>
           </>
         ) : (
@@ -87,4 +88,17 @@ function VerifyEmailForm() {
       </section>
     </main>
   );
+}
+
+function safeLocalNextPath(value: string | null): string | null {
+  if (
+    !value ||
+    value.length > 2048 ||
+    !value.startsWith("/") ||
+    value.startsWith("//") ||
+    value.includes("\\") ||
+    [...value].some((char) => char.charCodeAt(0) <= 32 || char.charCodeAt(0) === 127)
+  )
+    return null;
+  return value;
 }

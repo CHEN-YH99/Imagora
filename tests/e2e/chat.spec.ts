@@ -327,6 +327,9 @@ test("参考图上传预览、更换、刷新恢复和移除都不触发生图",
   await expect(page.getByRole("dialog", { name: "参考图预览" })).toBeVisible();
   await page.keyboard.press("Escape");
   await page.locator("input[type=file]").setInputFiles(referenceFile("replacement.png"));
+  await expect
+    .poll(() => page.evaluate(() => JSON.parse(sessionStorage.getItem("imagora:chat-draft:user-chat:new") ?? "{}")))
+    .toMatchObject({ referenceImageId: "reference-2" });
   await expect(page.getByText("图片1", { exact: true })).toBeVisible();
   await page.reload();
   await expect(page.getByText("图片1", { exact: true })).toBeVisible();
@@ -352,6 +355,7 @@ test("聊天历史显示参考图，填入图标同时恢复原图和提示词",
     .toBeGreaterThan(0);
   await expect(turn.getByText("图片1")).toBeVisible();
 
+  await turn.locator(".chat-user-message p").hover();
   await turn.getByRole("button", { name: "填入提示词并恢复参考图" }).click();
   await expect(page.getByLabel("图片描述")).toHaveValue("银色相机的产品摄影，柔和自然光");
   await expect(page.getByRole("button", { name: "预览参考图" })).toBeVisible();

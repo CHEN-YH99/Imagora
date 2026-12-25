@@ -22,6 +22,7 @@ export function validateProductionConfig(options: ProductionConfigOptions): void
 
   requireProductionValue("WEB_ORIGIN");
   rejectLocalhostProductionValue("WEB_ORIGIN");
+  validateProductionImagoraSsoConfig();
   assertProductionTurnstileConfig();
   requireProductionValue("DATABASE_URL");
   requireProductionValue("REDIS_URL");
@@ -181,10 +182,53 @@ function requireProductionRuntimeStateProvider(): void {
   }
 }
 
-function requireProductionSessionCookieSameSite(): void {
+export function requireProductionSessionCookieSameSite(): void {
   const sameSite = requireProductionValue("SESSION_COOKIE_SAMESITE").toLowerCase();
-  if (sameSite !== "strict") {
-    throw new Error("Unsafe production config: SESSION_COOKIE_SAMESITE must be Strict");
+  if (sameSite === "strict") {
+    return;
+  }
+  if (sameSite === "lax" && isImagoraSsoConfigured()) {
+    return;
+  }
+  throw new Error(
+    "Unsafe production config: SESSION_COOKIE_SAMESITE must be Strict, or Lax with complete Imagora SSO config"
+  );
+}
+
+function isImagoraSsoConfigured(): boolean {
+  return Boolean(
+    process.env.IMAGORA_SSO_CLIENT_ID?.trim() &&
+    (process.env.IMAGORA_SSO_CLIENT_SECRET?.trim().length ?? 0) >= 32 &&
+    process.env.IMAGORA_SSO_CALLBACK_URL?.trim() &&
+    process.env.WEB_ORIGIN?.trim()
+  );
+}
+
+function validateProductionImagoraSsoConfig(): void {
+  const names = ["IMAGORA_SSO_CLIENT_ID", "IMAGORA_SSO_CLIENT_SECRET", "IMAGORA_SSO_CALLBACK_URL"];
+  if (!names.some((name) => process.env[name]?.trim())) {
+    return;
+  }
+  for (const name of names) {
+    requireProductionValue(name);
+  }
+  if (
+    (process.env.IMAGORA_SSO_CLIENT_SECRET?.trim().length ?? 0) < 32 ||
+    process.env.IMAGORA_SSO_CLIENT_SECRET?.trim().startsWith("replace-with-")
+  ) {
+    throw new Error("Unsafe production config: IMAGORA_SSO_CLIENT_SECRET must contain at least 32 characters");
+  }
+  for (const name of ["IMAGORA_SSO_CALLBACK_URL", "WEB_ORIGIN"]) {
+    const value = requireProductionValue(name);
+    let parsed: URL;
+    try {
+      parsed = new URL(value);
+    } catch {
+      throw new Error(`Unsafe production config: ${name} must be a valid URL`);
+    }
+    if (parsed.protocol !== "https:" || parsed.username || parsed.password || parsed.hash) {
+      throw new Error(`Unsafe production config: ${name} must be an HTTPS URL without credentials or fragments`);
+    }
   }
 }
 

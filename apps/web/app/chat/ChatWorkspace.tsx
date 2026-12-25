@@ -233,6 +233,7 @@ function Workspace({ conversationId, legacyTaskId }: { conversationId: string | 
                 <GenerationTurn
                   key={task.id}
                   task={task}
+                  deepPromptId={composer.deepPromptId}
                   referenceImageLabel={
                     task.referenceImageId ? referenceImageLabels.get(task.referenceImageId) : undefined
                   }

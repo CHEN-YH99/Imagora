@@ -18,13 +18,16 @@ import {
   maxPromptLength,
   generationMetadataFromTask,
   resolveImageEditPath,
+  withInternalGenerationIntegration,
   type ImageGenerationSnapshot,
   type GenerationTask,
   type Conversation,
   type ReferenceImage,
-  type StoreData
+  type StoreData,
+  type User
 } from "@imagora/shared";
 import type { ApiRouteApp, ApiRouteContext } from "./types.js";
+import type { InternalGenerationSubmission } from "./internal.js";
 
 function positiveSafeInteger(value: number, fallback: number): number {
   return Number.isSafeInteger(value) && value > 0 ? value : fallback;
@@ -297,24 +300,35 @@ export function registerGenerationRoutes(app: ApiRouteApp, context: ApiRouteCont
     };
   }
 
-  async function submitGeneration(request: FastifyRequest, reply: FastifyReply, retry = false) {
+  async function submitGeneration(
+    request: FastifyRequest,
+    reply: FastifyReply,
+    retry = false,
+    internalSubmission?: InternalGenerationSubmission
+  ) {
     assertFeatureEnabled("generation");
-    const { user } = await requireSession(request);
+    const user: User = internalSubmission?.user ?? (await requireSession(request)).user;
     await refreshManagedImageChannels();
     const resolveForPage = (input: z.infer<typeof generationInputSchema>) =>
       withRequestImageChannels(request, user.id, () => resolveRequestedGeneration(input));
     assertEmailVerified(user);
     // 重试与新建共用开关、登录、邮箱验证与限流；原任务 ID 在鉴权之后才解析。
-    const submission = retry
-      ? (() => {
-          const { taskId } = idParamSchema.parse(request.params);
-          const { clientRequestId } = generationRetrySchema.parse(request.body ?? {});
-          return { kind: "retry" as const, taskId, clientRequestId: retryClientRequestId(taskId, clientRequestId) };
-        })()
-      : (() => {
-          const input = generationInputSchema.parse(request.body);
-          return { kind: "create" as const, input, clientRequestId: input.clientRequestId };
-        })();
+    const submission = internalSubmission
+      ? {
+          kind: "create" as const,
+          input: internalSubmission.input,
+          clientRequestId: internalSubmission.input.clientRequestId
+        }
+      : retry
+        ? (() => {
+            const { taskId } = idParamSchema.parse(request.params);
+            const { clientRequestId } = generationRetrySchema.parse(request.body ?? {});
+            return { kind: "retry" as const, taskId, clientRequestId: retryClientRequestId(taskId, clientRequestId) };
+          })()
+        : (() => {
+            const input = generationInputSchema.parse(request.body);
+            return { kind: "create" as const, input, clientRequestId: input.clientRequestId };
+          })();
     // 只加载本次提交涉及的任务、账户、流水、参考图与生效中的安全规则，不读全库。
     const scope = {
       creditAccounts: { userIds: [user.id] },
@@ -465,7 +479,9 @@ export function registerGenerationRoutes(app: ApiRouteApp, context: ApiRouteCont
         quality: input.quality,
         modelProvider: resolvedProviderMetadata.name,
         modelName: resolvedModel,
-        modelSnapshot,
+        modelSnapshot: internalSubmission?.integration
+          ? withInternalGenerationIntegration(modelSnapshot, internalSubmission.integration)
+          : modelSnapshot,
         status: "PENDING",
         progress: createGenerationProgress("QUEUED", now),
         creditCost: cost,
@@ -509,6 +525,12 @@ export function registerGenerationRoutes(app: ApiRouteApp, context: ApiRouteCont
   }
 
   app.post("/api/generation/tasks", (request, reply) => submitGeneration(request, reply));
+
+  context.submitInternalGeneration = (
+    request: FastifyRequest,
+    reply: FastifyReply,
+    submission: InternalGenerationSubmission
+  ) => submitGeneration(request, reply, false, submission);
 
   app.post("/api/uploads/reference-images", { bodyLimit: uploadBodyLimitBytes() }, async (request, reply) => {
     assertFeatureEnabled("uploads");
