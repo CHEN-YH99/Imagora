@@ -182,12 +182,19 @@ export function registerAuthRoutes(app: ApiRouteApp, context: ApiRouteContext): 
       return { user, verifyTokenPlain };
     });
 
-    const verifyUrl = `${envString("WEB_ORIGIN", "http://127.0.0.1:3100")}/verify-email?token=${result.verifyTokenPlain}`;
+    const verifyUrl = new URL(`${envString("WEB_ORIGIN", "http://127.0.0.1:3100")}/verify-email`);
+    verifyUrl.searchParams.set("token", result.verifyTokenPlain);
+    const nextPath = safeLocalNextPath((request.query as Record<string, unknown>).next);
+    if (nextPath) verifyUrl.searchParams.set("next", nextPath);
     // 发信成败通过 emailDelivered 透传给前端：失败时提示用户可稍后重发，不再假装一切正常。
     let emailDelivered = false;
     try {
       await mailer.sendEmail(
-        buildVerificationEmail({ to: result.user.email, nickname: result.user.nickname, verifyUrl })
+        buildVerificationEmail({
+          to: result.user.email,
+          nickname: result.user.nickname,
+          verifyUrl: verifyUrl.toString()
+        })
       );
       emailDelivered = true;
       request.log.info({ userId: result.user.id }, "Verification email sent");
@@ -699,4 +706,17 @@ export function registerAuthRoutes(app: ApiRouteApp, context: ApiRouteContext): 
     const { safetyEvents: events } = await store.readUserRecords({ userId: user.id, safetyEventLimit: query.limit });
     return envelope(request, { events });
   });
+}
+
+function safeLocalNextPath(value: unknown): string | null {
+  if (
+    typeof value !== "string" ||
+    value.length > 2048 ||
+    !value.startsWith("/") ||
+    value.startsWith("//") ||
+    /[\\\u0000-\u0020\u007f]/.test(value)
+  ) {
+    return null;
+  }
+  return value;
 }

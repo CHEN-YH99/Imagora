@@ -1,5 +1,5 @@
-import { randomUUID } from "node:crypto";
-import type { AspectRatio } from "./image-models.js";
+import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
+import type { AspectRatio, ImageGenerationSnapshot } from "./image-models.js";
 export { aspectRatios, aspectRatioOptions, aspectRatioDimensions } from "./image-models.js";
 export type { AspectRatio } from "./image-models.js";
 
@@ -202,6 +202,87 @@ export interface GenerationTask {
   completedAt: string | null;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface InternalGenerationIntegration {
+  source: "deepprompt";
+  promptId: string;
+  webhookUrl: string;
+}
+
+export interface InternalGenerationCallbackImage {
+  imageId: string;
+  previewUrl: string;
+  thumbnailUrl: string;
+  width: number;
+  height: number;
+  fileSize: number;
+  mimeType: string;
+}
+
+export interface InternalGenerationCallbackPayload {
+  taskId: string;
+  promptId: string;
+  status: "SUCCEEDED" | "FAILED" | "BLOCKED";
+  images: InternalGenerationCallbackImage[];
+  imageId: string | null;
+  previewUrl: string | null;
+  thumbnailUrl: string | null;
+  failureCode: string | null;
+  failureMessage: string | null;
+}
+
+export function getInternalGenerationIntegration(task: GenerationTask): InternalGenerationIntegration | null {
+  const snapshot = task.modelSnapshot;
+  if (!snapshot || typeof snapshot !== "object") return null;
+  const integration = (snapshot as unknown as { integration?: unknown }).integration;
+  if (!integration || typeof integration !== "object") return null;
+  const value = integration as Partial<InternalGenerationIntegration>;
+  if (value.source !== "deepprompt" || typeof value.promptId !== "string" || typeof value.webhookUrl !== "string") {
+    return null;
+  }
+  return {
+    source: "deepprompt",
+    promptId: value.promptId,
+    webhookUrl: value.webhookUrl
+  };
+}
+
+export function withInternalGenerationIntegration(
+  snapshot: ImageGenerationSnapshot,
+  integration: InternalGenerationIntegration
+): ImageGenerationSnapshot {
+  return { ...snapshot, integration } as ImageGenerationSnapshot;
+}
+
+export function canonicalInternalJson(value: unknown): string {
+  if (value === null || typeof value !== "object") return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(canonicalInternalJson).join(",")}]`;
+  return `{${Object.keys(value as Record<string, unknown>)
+    .sort()
+    .map((key) => `${JSON.stringify(key)}:${canonicalInternalJson((value as Record<string, unknown>)[key])}`)
+    .join(",")}}`;
+}
+
+export function signInternalPayload(payload: unknown, timestamp: string, secret: string): string {
+  return createHmac("sha256", secret).update(`${timestamp}.${canonicalInternalJson(payload)}`).digest("hex");
+}
+
+export function verifyInternalPayload(
+  payload: unknown,
+  timestamp: string | undefined,
+  signature: string | undefined,
+  secret: string,
+  maxAgeMs = 5 * 60 * 1000
+): boolean {
+  if (!timestamp || !signature || !secret || !/^\d+$/.test(timestamp) || !/^[a-f0-9]{64}$/i.test(signature)) {
+    return false;
+  }
+  const timestampMs = Number(timestamp);
+  if (!Number.isSafeInteger(timestampMs) || Math.abs(Date.now() - timestampMs) > maxAgeMs) return false;
+  const expected = Buffer.from(signInternalPayload(payload, timestamp, secret), "hex");
+  const received = Buffer.from(signature, "hex");
+  return expected.length === received.length && timingSafeEqual(expected, received);
 }
 
 /** 用户侧任务字段白名单；内部快照和供应商成本仅用于服务端。 */

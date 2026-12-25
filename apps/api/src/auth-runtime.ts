@@ -138,6 +138,9 @@ export function sessionCookieName(): string {
 
 export function sessionCookieSameSite(): SameSitePolicy {
   const value = process.env.SESSION_COOKIE_SAMESITE?.trim().toLowerCase();
+  if (!value) {
+    return "Strict";
+  }
   if (value === "lax") {
     return "Lax";
   }

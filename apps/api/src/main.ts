@@ -1272,7 +1272,11 @@ function applySecurityHeaders(reply: FastifyReply): void {
 }
 
 function enforceWriteOrigin(request: FastifyRequest): void {
-  if (["GET", "HEAD", "OPTIONS"].includes(request.method) || isPaymentWebhookPath(request.url)) {
+  if (
+    ["GET", "HEAD", "OPTIONS"].includes(request.method) ||
+    isPaymentWebhookPath(request.url) ||
+    isInternalBridgePath(request.url)
+  ) {
     return;
   }
   const origin = headerValue(request.headers.origin);
@@ -1286,6 +1290,10 @@ function enforceWriteOrigin(request: FastifyRequest): void {
 
 function isPaymentWebhookPath(requestUrl: string): boolean {
   return /^\/api\/payments\/webhooks\/[^/]+$/.test(pathOnly(requestUrl));
+}
+
+function isInternalBridgePath(requestUrl: string): boolean {
+  return /^\/api\/internal\//.test(pathOnly(requestUrl));
 }
 
 function allowedWriteOrigins(): Set<string> {
@@ -1862,6 +1870,7 @@ function createRouteContext(): ApiRouteContext {
     requireAdminSession,
     requireAuth,
     requireSession,
+    runtimeState,
     resetPasswordSchema,
     resolveGenerationProviderSelection,
     resolveInlineDataUrl,
