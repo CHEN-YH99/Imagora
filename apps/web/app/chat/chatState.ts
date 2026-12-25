@@ -58,3 +58,15 @@ export function saveChatDraft(key: string, value: string) {
     /* 私密模式仍可创作。 */
   }
 }
+
+export function deepPromptTargetKey(userId: string | undefined, scope: string | null) {
+  return `imagora:deepprompt-target:${userId ?? "guest"}:${scope ?? "new"}`;
+}
+
+export function readDeepPromptTarget(userId: string | undefined, scope: string | null): string {
+  return readChatDraft(deepPromptTargetKey(userId, scope)).trim();
+}
+
+export function saveDeepPromptTarget(userId: string | undefined, scope: string | null, promptId: string) {
+  saveChatDraft(deepPromptTargetKey(userId, scope), promptId.trim());
+}

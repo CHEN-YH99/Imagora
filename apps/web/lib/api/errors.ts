@@ -1,4 +1,8 @@
 const apiErrorCodeMap: Record<string, string> = {
+  DEEPPROMPT_ACCOUNT_NOT_LINKED: "请先在 DeepPrompt 使用 Imagora 登录并完成账号绑定，再回来重试。",
+  DEEPPROMPT_FORBIDDEN: "此提示词不可直接存入，请选择自己的提示词或向公开提示词投稿。",
+  DEEPPROMPT_UNAVAILABLE: "DeepPrompt 暂时无法完成归档，请稍后重试。",
+  DEEPPROMPT_IMAGE_UNAVAILABLE: "无法读取生成图片，请稍后重试。",
   CONVERSATION_BUSY: "本会话还有图片正在生成，请等待本轮完成。",
   CONVERSATION_ARCHIVED: "该会话已归档，请先恢复会话后继续创作。",
   CONFLICT: "账号信息无法完成注册，请检查邮箱或直接登录。",
@@ -104,6 +108,10 @@ export function formatApiErrorMessage(
   status?: number,
   details?: unknown
 ): string {
+  if (code === "UPSTREAM_ERROR") {
+    if (message === "无法连接 DeepPrompt 服务，请确认其 API 已启动。") return message;
+    if (message && /^DeepPrompt 返回 HTTP \d{3}。请查看 DeepPrompt API 日志。$/.test(message)) return message;
+  }
   if (code === "VALIDATION_ERROR") {
     const validationMessage = formatFieldValidationError(details);
     if (validationMessage) return validationMessage;

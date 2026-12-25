@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
-import { ClipboardPaste, Copy, Download, Heart, Pencil, RotateCcw, Sparkles } from "lucide-react";
+import { ClipboardPaste, Copy, Download, ExternalLink, Heart, Pencil, RotateCcw, Sparkles, Upload } from "lucide-react";
 import { toast } from "sonner";
 import {
   apiFetch,
@@ -19,9 +19,11 @@ import { GenerationProcessingPlaceholder, GenerationTaskActivity } from "../gene
 import { resolvePendingImageIndexes } from "../generate/generationState";
 import { CHAT_GENERATED_IMAGE_DRAG_TYPE, isActiveChatTask } from "./chatState";
 import { SafetyAppeal } from "./SafetyAppeal";
+import { DeepPromptArchiveDialog } from "./DeepPromptArchiveDialog";
 
 export function GenerationTurn({
   task,
+  deepPromptId,
   referenceImageLabel,
   images,
   onPreview,
@@ -36,6 +38,7 @@ export function GenerationTurn({
   submitting
 }: {
   task: Task;
+  deepPromptId?: string;
   referenceImageLabel?: string;
   images: GeneratedImage[];
   onPreview: (image: GeneratedImage) => void;
@@ -51,13 +54,17 @@ export function GenerationTurn({
 }) {
   const active = isActiveChatTask(task);
   const [working, setWorking] = useState<string | null>(null);
+  const [archiveImageId, setArchiveImageId] = useState<string | null>(null);
+  const [exportedLinks, setExportedLinks] = useState<Record<string, string>>({});
   async function run<T>(key: string, operation: () => Promise<T>) {
     if (working) return;
     setWorking(key);
     try {
       return await operation();
     } catch (cause) {
-      onError(cause instanceof Error ? cause.message : "操作失败，请重试。");
+      const message = cause instanceof Error ? cause.message : "操作失败，请重试。";
+      if (key.startsWith("export:")) toast.error(message);
+      else onError(message);
     } finally {
       setWorking(null);
     }
@@ -150,6 +157,16 @@ export function GenerationTurn({
                   <Pencil size={14} />
                   基于此图编辑
                 </button>
+                <button disabled={Boolean(working)} onClick={() => setArchiveImageId(image.id)}>
+                  <Upload size={14} />
+                  存到 DeepPrompt
+                </button>
+                {exportedLinks[image.id] && (
+                  <a href={exportedLinks[image.id]} rel="noopener noreferrer" target="_blank">
+                    <ExternalLink size={14} />
+                    管理归档
+                  </a>
+                )}
               </div>
             </div>
           ))}
@@ -212,6 +229,20 @@ export function GenerationTurn({
           </details>
         </div>
       </div>
+      {archiveImageId && (
+        <DeepPromptArchiveDialog
+          imageId={archiveImageId}
+          task={task}
+          sourcePromptId={deepPromptId}
+          onClose={() => setArchiveImageId(null)}
+          onSaved={(result) => {
+            setExportedLinks((old) => ({ ...old, [archiveImageId]: result.archivePageUrl }));
+            setArchiveImageId(null);
+            toast.success(result.deduplicated ? "这张图片已归档，可在 DeepPrompt 中管理" :
+              result.status === "pending" ? "投稿已提交，等待作者确认" : "已保存到 DeepPrompt");
+          }}
+        />
+      )}
     </article>
   );
 }
