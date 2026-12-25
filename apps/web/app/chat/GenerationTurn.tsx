@@ -238,8 +238,13 @@ export function GenerationTurn({
           onSaved={(result) => {
             setExportedLinks((old) => ({ ...old, [archiveImageId]: result.archivePageUrl }));
             setArchiveImageId(null);
-            toast.success(result.deduplicated ? "这张图片已归档，可在 DeepPrompt 中管理" :
-              result.status === "pending" ? "投稿已提交，等待作者确认" : "已保存到 DeepPrompt");
+            toast.success(
+              result.deduplicated
+                ? "这张图片已归档，可在 DeepPrompt 中管理"
+                : result.status === "pending"
+                  ? "投稿已提交，等待作者确认"
+                  : "已保存到 DeepPrompt"
+            );
           }}
         />
       )}

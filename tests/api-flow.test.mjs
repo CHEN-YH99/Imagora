@@ -3638,12 +3638,7 @@ test("order creation and payment limits are enforced per user", async () => {
     assert.ok(otherUserOrder.data.order.id, "another user should have an independent order limit bucket");
 
     await post(baseUrl, `/api/orders/${firstOrder.data.order.id}/pay`, {}, firstUser.session);
-    const limitedPay = await postRaw(
-      baseUrl,
-      `/api/orders/${secondOrder.data.order.id}/pay`,
-      {},
-      firstUser.session
-    );
+    const limitedPay = await postRaw(baseUrl, `/api/orders/${secondOrder.data.order.id}/pay`, {}, firstUser.session);
     assert.equal(limitedPay.status, 429);
     assert.equal(limitedPay.payload.error.code, "RATE_LIMITED");
     await post(baseUrl, `/api/orders/${otherUserOrder.data.order.id}/pay`, {}, secondUser.session);

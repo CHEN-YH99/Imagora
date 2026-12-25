@@ -265,7 +265,9 @@ export function canonicalInternalJson(value: unknown): string {
 }
 
 export function signInternalPayload(payload: unknown, timestamp: string, secret: string): string {
-  return createHmac("sha256", secret).update(`${timestamp}.${canonicalInternalJson(payload)}`).digest("hex");
+  return createHmac("sha256", secret)
+    .update(`${timestamp}.${canonicalInternalJson(payload)}`)
+    .digest("hex");
 }
 
 export function verifyInternalPayload(

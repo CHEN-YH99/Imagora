@@ -126,8 +126,7 @@ export function useChatComposer(
       saved = { prompt: rawDraft };
     }
     const urlPrompt = params.get("prompt")?.trim() ?? "";
-    const resolvedDeepPromptId =
-      urlDeepPromptId || readDeepPromptTarget(session.user?.id, deepPromptScope) || "";
+    const resolvedDeepPromptId = urlDeepPromptId || readDeepPromptTarget(session.user?.id, deepPromptScope) || "";
     setDeepPromptId(resolvedDeepPromptId);
     if (resolvedDeepPromptId) {
       saveDeepPromptTarget(session.user?.id, deepPromptScope, resolvedDeepPromptId);

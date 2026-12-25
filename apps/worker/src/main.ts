@@ -109,8 +109,7 @@ const storage = createObjectStorage();
 const referenceImageCleanupRunner = createReferenceImageCleanupRunner(
   store,
   (storageKey) => storage.deleteObject(storageKey),
-  (imageId, phase, error) =>
-    logger.warn({ imageId, phase, err: error }, "expired reference image cleanup failed")
+  (imageId, phase, error) => logger.warn({ imageId, phase, err: error }, "expired reference image cleanup failed")
 );
 const safety = createSafetyProvider();
 const queueProvider = process.env.QUEUE_PROVIDER ?? "inline";

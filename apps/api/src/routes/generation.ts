@@ -320,15 +320,15 @@ export function registerGenerationRoutes(app: ApiRouteApp, context: ApiRouteCont
           clientRequestId: internalSubmission.input.clientRequestId
         }
       : retry
-      ? (() => {
-          const { taskId } = idParamSchema.parse(request.params);
-          const { clientRequestId } = generationRetrySchema.parse(request.body ?? {});
-          return { kind: "retry" as const, taskId, clientRequestId: retryClientRequestId(taskId, clientRequestId) };
-        })()
-      : (() => {
-          const input = generationInputSchema.parse(request.body);
-          return { kind: "create" as const, input, clientRequestId: input.clientRequestId };
-        })();
+        ? (() => {
+            const { taskId } = idParamSchema.parse(request.params);
+            const { clientRequestId } = generationRetrySchema.parse(request.body ?? {});
+            return { kind: "retry" as const, taskId, clientRequestId: retryClientRequestId(taskId, clientRequestId) };
+          })()
+        : (() => {
+            const input = generationInputSchema.parse(request.body);
+            return { kind: "create" as const, input, clientRequestId: input.clientRequestId };
+          })();
     // 只加载本次提交涉及的任务、账户、流水、参考图与生效中的安全规则，不读全库。
     const scope = {
       creditAccounts: { userIds: [user.id] },

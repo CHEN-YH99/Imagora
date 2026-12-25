@@ -1,14 +1,21 @@
-import { getInternalGenerationIntegration, signInternalPayload, type ImageProject, type StoreData } from "@imagora/shared";
+import {
+  getInternalGenerationIntegration,
+  signInternalPayload,
+  type ImageProject,
+  type StoreData
+} from "@imagora/shared";
 import { readStoredImage } from "@imagora/storage";
 import { z } from "zod";
 import type { ApiRouteApp, ApiRouteContext } from "./types.js";
 
-const exportDeepPromptSchema = z.object({
-  mode: z.enum(["draft", "own", "submission"]),
-  title: z.string().trim().min(1).max(200),
-  promptId: z.string().trim().uuid().optional(),
-  sourcePromptId: z.string().trim().uuid().optional()
-}).refine((value) => value.mode === "draft" ? !value.promptId : Boolean(value.promptId));
+const exportDeepPromptSchema = z
+  .object({
+    mode: z.enum(["draft", "own", "submission"]),
+    title: z.string().trim().min(1).max(200),
+    promptId: z.string().trim().uuid().optional(),
+    sourcePromptId: z.string().trim().uuid().optional()
+  })
+  .refine((value) => (value.mode === "draft" ? !value.promptId : Boolean(value.promptId)));
 const EXPORTABLE_DEEPPROMPT_MIMES = new Set(["image/png", "image/jpeg", "image/webp"]);
 const MAX_DEEPPROMPT_EXPORT_BYTES = 10 * 1024 * 1024;
 
@@ -31,7 +38,6 @@ export function registerImageRoutes(app: ApiRouteApp, context: ApiRouteContext):
     withFavorite
   } = context;
 
-
   async function callDeepPrompt<T>(path: string, payload: unknown): Promise<T> {
     const secret = process.env.IMAGORA_INTERNAL_HMAC_SECRET?.trim();
     if (!secret) throw new AppError("DEEPPROMPT_UNAVAILABLE", "DeepPrompt bridge is not configured", 503);
@@ -41,14 +47,21 @@ export function registerImageRoutes(app: ApiRouteApp, context: ApiRouteContext):
     try {
       response = await fetch(base + path, {
         method: "POST",
-        headers: { "content-type": "application/json", "x-imagora-timestamp": timestamp,
-          "x-imagora-signature": signInternalPayload(payload, timestamp, secret) },
-        body: JSON.stringify(payload), signal: AbortSignal.timeout(20_000)
+        headers: {
+          "content-type": "application/json",
+          "x-imagora-timestamp": timestamp,
+          "x-imagora-signature": signInternalPayload(payload, timestamp, secret)
+        },
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(20_000)
       });
-    } catch { throw new AppError("DEEPPROMPT_UNAVAILABLE", "DeepPrompt is unavailable", 502); }
-    const body = await response.json().catch(() => null) as { data?: T; error?: { code?: string } } | null;
+    } catch {
+      throw new AppError("DEEPPROMPT_UNAVAILABLE", "DeepPrompt is unavailable", 502);
+    }
+    const body = (await response.json().catch(() => null)) as { data?: T; error?: { code?: string } } | null;
     if (!response.ok) {
-      if (body?.error?.code === "ACCOUNT_NOT_LINKED") throw new AppError("DEEPPROMPT_ACCOUNT_NOT_LINKED", "Link DeepPrompt account first", 409);
+      if (body?.error?.code === "ACCOUNT_NOT_LINKED")
+        throw new AppError("DEEPPROMPT_ACCOUNT_NOT_LINKED", "Link DeepPrompt account first", 409);
       if (response.status === 403) throw new AppError("DEEPPROMPT_FORBIDDEN", "DeepPrompt archive is forbidden", 403);
       if (response.status === 404) throw new AppError("NOT_FOUND", "DeepPrompt prompt was not found", 404);
       throw new AppError("DEEPPROMPT_UNAVAILABLE", "DeepPrompt archive failed", 502);
@@ -63,7 +76,8 @@ export function registerImageRoutes(app: ApiRouteApp, context: ApiRouteContext):
     const web = (process.env.DEEPPROMPT_WEB_URL?.trim() || "http://localhost:3000").replace(/\/+$/, "");
     try {
       const result = await callDeepPrompt("/v1/internal/imagora/archive-targets", {
-        imagoraUserId: user.id, ...(sourcePromptId ? { sourcePromptId } : {})
+        imagoraUserId: user.id,
+        ...(sourcePromptId ? { sourcePromptId } : {})
       });
       return envelope(request, { ...(result as object), linked: true, loginUrl: web + "/login" });
     } catch (error) {
@@ -73,7 +87,6 @@ export function registerImageRoutes(app: ApiRouteApp, context: ApiRouteContext):
       throw error;
     }
   });
-
 
   app.get("/api/images", async (request) => {
     const { user } = await requireSession(request);
@@ -210,26 +223,42 @@ export function registerImageRoutes(app: ApiRouteApp, context: ApiRouteContext):
       throw new AppError("VALIDATION_ERROR", "仅支持导出 PNG/JPEG/WebP 真实图片，占位图不支持同步到 DeepPrompt。", 400);
     }
     let bytes: Buffer;
-    try { bytes = await readStoredImage(storage, image, MAX_DEEPPROMPT_EXPORT_BYTES); }
-    catch { throw new AppError("DEEPPROMPT_IMAGE_UNAVAILABLE", "Cannot read generated image", 500); }
+    try {
+      bytes = await readStoredImage(storage, image, MAX_DEEPPROMPT_EXPORT_BYTES);
+    } catch {
+      throw new AppError("DEEPPROMPT_IMAGE_UNAVAILABLE", "Cannot read generated image", 500);
+    }
     const integration = getInternalGenerationIntegration(task);
     const result = await callDeepPrompt<{ archiveId: string; promptId: string; status: string; deduplicated: boolean }>(
-      "/v1/internal/imagora/ingest-image", {
-        imagoraUserId: user.id, mode: input.mode, title: input.title,
+      "/v1/internal/imagora/ingest-image",
+      {
+        imagoraUserId: user.id,
+        mode: input.mode,
+        title: input.title,
         ...(input.promptId ? { promptId: input.promptId } : {}),
-        imageId: image.id, mimeType: image.mimeType, contentBase64: bytes.toString("base64"),
+        imageId: image.id,
+        mimeType: image.mimeType,
+        contentBase64: bytes.toString("base64"),
         metadata: {
-          taskId: task.id, userPrompt: task.userPrompt || task.prompt, prompt: task.prompt,
-          negativePrompt: task.negativePrompt, model: task.modelName, provider: task.modelProvider,
-          aspectRatio: task.aspectRatio, quality: task.quality, style: task.style,
+          taskId: task.id,
+          userPrompt: task.userPrompt || task.prompt,
+          prompt: task.prompt,
+          negativePrompt: task.negativePrompt,
+          model: task.modelName,
+          provider: task.modelProvider,
+          aspectRatio: task.aspectRatio,
+          quality: task.quality,
+          style: task.style,
           referenceImageId: task.referenceImageId,
           sourcePromptId: integration?.promptId ?? input.sourcePromptId ?? null,
           createdAt: task.createdAt
         }
-      });
+      }
+    );
     const web = (process.env.DEEPPROMPT_WEB_URL?.trim() || "http://localhost:3000").replace(/\/+$/, "");
     return envelope(request, {
-      ...result, promptPageUrl: web + "/prompts/" + encodeURIComponent(result.promptId),
+      ...result,
+      promptPageUrl: web + "/prompts/" + encodeURIComponent(result.promptId),
       archivePageUrl: web + "/me/archives?archive=" + encodeURIComponent(result.archiveId)
     });
   });

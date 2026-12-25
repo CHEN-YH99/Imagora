@@ -35,7 +35,11 @@ export function createReferenceImageCleanupRunner(
       throw new RangeError("Reference image cleanup batch limit must be an integer between 1 and 1000");
     }
 
-    let candidates = await store.readExpiredReferenceImageCandidates({ now: options.now, afterId: cursor, limit: batchSize });
+    let candidates = await store.readExpiredReferenceImageCandidates({
+      now: options.now,
+      afterId: cursor,
+      limit: batchSize
+    });
     if (!candidates.length && cursor !== undefined) {
       cursor = undefined;
       candidates = await store.readExpiredReferenceImageCandidates({ now: options.now, limit: batchSize });
@@ -62,8 +66,7 @@ export function createReferenceImageCleanupRunner(
             if (!image || Date.parse(image.expiresAt) > nowMs) return null;
             if (
               data.generationTasks.some(
-                (task) =>
-                  task.referenceImageId === image.id && (task.status === "PENDING" || task.status === "RUNNING")
+                (task) => task.referenceImageId === image.id && (task.status === "PENDING" || task.status === "RUNNING")
               )
             ) {
               return null;
