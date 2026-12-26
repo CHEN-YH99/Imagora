@@ -137,7 +137,9 @@ export function AppFrame({
   }
 
   const payments = usePaymentsEnabled();
-  const visibleNavItems = navItems.filter((item) => (item.href !== "/pricing" || payments) && Boolean(item.adminOnly) === (user?.role === "ADMIN"));
+  const visibleNavItems = navItems.filter(
+    (item) => (item.href !== "/pricing" || payments) && Boolean(item.adminOnly) === (user?.role === "ADMIN")
+  );
 
   return (
     <main className={`min-h-screen bg-ink text-white ${workspace ? "chat-frame" : compact ? "collection-frame" : ""}`}>

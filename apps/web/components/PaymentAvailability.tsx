@@ -10,8 +10,12 @@ export function PaymentAvailability({ children }: { children: ReactNode }) {
   useEffect(() => {
     const controller = new AbortController();
     apiFetch<{ features: { payments: boolean } }>("/api/features", { signal: controller.signal })
-      .then(({ features }) => { if (!controller.signal.aborted) setEnabled(features.payments === true); })
-      .catch(() => { if (!controller.signal.aborted) setEnabled(false); });
+      .then(({ features }) => {
+        if (!controller.signal.aborted) setEnabled(features.payments === true);
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setEnabled(false);
+      });
     return () => controller.abort();
   }, []);
   return <Payments.Provider value={enabled}>{children}</Payments.Provider>;

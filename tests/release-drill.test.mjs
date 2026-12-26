@@ -397,7 +397,10 @@ test("p2 runtime Dockerfiles install production dependencies without copying bui
   for (const dockerfile of dockerfiles) {
     const content = await readFile(dockerfile.path, "utf8");
     assert.doesNotMatch(content, /COPY --from=builder \/app\/node_modules \.\/node_modules/);
-    assert.match(content, new RegExp(`pnpm --filter ${escapeRegExp(dockerfile.workspace)}[.]{3} install --prod --frozen-lockfile`));
+    assert.match(
+      content,
+      new RegExp(`pnpm --filter ${escapeRegExp(dockerfile.workspace)}[.]{3} install --prod --frozen-lockfile`)
+    );
     assert.match(content, /ARG NPM_REGISTRY=https:\/\/registry\.npmmirror\.com/);
   }
 

@@ -187,10 +187,12 @@ function OrdersView() {
             <RefreshCw className="size-4" aria-hidden="true" />
             {refreshing ? "刷新中..." : "刷新订单"}
           </button>
-          {payments && (<Link className={workspacePrimaryButton} href="/pricing">
-            <Plus className="size-4" aria-hidden="true" />
-            购买积分
-          </Link>)}
+          {payments && (
+            <Link className={workspacePrimaryButton} href="/pricing">
+              <Plus className="size-4" aria-hidden="true" />
+              购买积分
+            </Link>
+          )}
         </>
       }
     >

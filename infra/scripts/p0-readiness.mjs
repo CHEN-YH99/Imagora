@@ -54,8 +54,16 @@ async function runStrictReleaseDrill() {
 }
 
 function checkExternalProviderSmoke() {
-  const payments = ["true", "1", "yes", "on", "enabled"].includes(process.env.FEATURE_PAYMENTS_ENABLED?.trim().toLowerCase());
-  const requiredProviders = ["openai", "s3-or-r2", ...(payments ? ["stripe"] : []), process.env.MAILER_PROVIDER || "resend", "http-safety"];
+  const payments = ["true", "1", "yes", "on", "enabled"].includes(
+    process.env.FEATURE_PAYMENTS_ENABLED?.trim().toLowerCase()
+  );
+  const requiredProviders = [
+    "openai",
+    "s3-or-r2",
+    ...(payments ? ["stripe"] : []),
+    process.env.MAILER_PROVIDER || "resend",
+    "http-safety"
+  ];
   const requireExternalSmoke = requireExternalSmokeFlag || booleanEnv("P0_REQUIRE_EXTERNAL_SMOKE", false);
   const externalSmokePassed = booleanEnv("P0_EXTERNAL_SMOKE_PASSED", false);
   const evidence = process.env.P0_EXTERNAL_SMOKE_EVIDENCE?.trim() ?? "";

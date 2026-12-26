@@ -193,7 +193,13 @@ export class ResendMailer implements Mailer {
       redirect: "error",
       signal: AbortSignal.timeout(15_000),
       headers: { Authorization: `Bearer ${this.key}`, "Content-Type": "application/json" },
-      body: JSON.stringify({ from: this.from, to, subject: sanitizeHeader(input.subject), html: input.html, text: input.text ?? stripHtml(input.html) })
+      body: JSON.stringify({
+        from: this.from,
+        to,
+        subject: sanitizeHeader(input.subject),
+        html: input.html,
+        text: input.text ?? stripHtml(input.html)
+      })
     });
     // 不把上游响应正文写入日志，避免邮件内容和验证链接泄漏。
     if (!response.ok) {

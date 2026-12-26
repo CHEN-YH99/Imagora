@@ -542,10 +542,12 @@ export default function AccountPage() {
                       ? `今日已签到 (+${checkinStatus.todayCredits ?? 0})`
                       : "每日签到 (30-80)"}
                 </button>
-                {payments && (<Link className={workspacePrimaryButton} href="/pricing">
-                  充值积分
-                  <ArrowUpRight className="size-4" aria-hidden="true" />
-                </Link>)}
+                {payments && (
+                  <Link className={workspacePrimaryButton} href="/pricing">
+                    充值积分
+                    <ArrowUpRight className="size-4" aria-hidden="true" />
+                  </Link>
+                )}
               </div>
             </div>
             {account ? (

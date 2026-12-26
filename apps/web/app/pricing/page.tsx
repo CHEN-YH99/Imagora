@@ -30,9 +30,13 @@ type Balance = number | "loading" | "guest" | "unavailable";
 export default function PricingPage() {
   const payments = usePaymentsEnabled();
   if (payments !== true) {
-    return <WorkspacePage title={title} description={payments === null ? "正在读取服务状态…" : "当前暂未开放充值。"}>
-      <Link className={workspaceButton} href="/account">返回账户中心</Link>
-    </WorkspacePage>;
+    return (
+      <WorkspacePage title={title} description={payments === null ? "正在读取服务状态…" : "当前暂未开放充值。"}>
+        <Link className={workspaceButton} href="/account">
+          返回账户中心
+        </Link>
+      </WorkspacePage>
+    );
   }
   return (
     <Suspense
