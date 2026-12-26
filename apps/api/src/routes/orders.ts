@@ -96,7 +96,7 @@ export function registerOrderRoutes(app: ApiRouteApp, context: ApiRouteContext):
 
   app.get("/api/plans", async (request) => {
     return envelope(request, {
-      plans: await store.readActivePlans()
+      plans: context.featureFlags().payments ? await store.readActivePlans() : []
     });
   });
 
@@ -280,6 +280,7 @@ export function registerOrderRoutes(app: ApiRouteApp, context: ApiRouteContext):
   });
 
   app.post("/api/payments/webhooks/:provider", async (request) => {
+    assertFeatureEnabled("payments");
     const { provider } = paymentWebhookParamSchema.parse(request.params);
     if (provider === "mock") {
       assertMockPaymentAllowed();

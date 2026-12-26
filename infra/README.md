@@ -10,7 +10,7 @@ This is a development runtime. The app still uses the local JSON store by defaul
 
 ## Production-Style Runtime
 
-The production-style Compose file builds immutable images for Web, API, and Worker instead of running `npm install && npm run dev` inside containers.
+The production-style Compose file builds immutable images for Web, API, and Worker instead of running `pnpm install --frozen-lockfile && pnpm run dev` inside containers.
 
 Use the production template as the deployment environment checklist:
 
@@ -21,7 +21,7 @@ cp .env.production.example .env.production
 Replace every example value in your deployment platform or secret manager. Do not commit `.env.production` or any real credential file.
 
 ```bash
-npm run deploy:local-prod
+pnpm run deploy:local-prod
 ```
 
 Equivalent direct command:
@@ -95,11 +95,11 @@ Legacy compatibility remains for `AI_PROVIDER` and `OPENAI_IMAGE_MODEL`, but new
 Before a gray release, run the local quality gate:
 
 ```bash
-npm run typecheck
-npm test
-npm run build
-npm run release:drill
-npm run p0:check
+pnpm run typecheck
+pnpm test
+pnpm run build
+pnpm run release:drill
+pnpm run p0:check
 npm audit --omit=dev
 git diff --check
 ```
@@ -107,16 +107,16 @@ git diff --check
 After deployment, run smoke and load checks:
 
 ```bash
-npm run smoke
-npm run load:smoke
+pnpm run smoke
+pnpm run load:smoke
 ```
 
-By default, `npm run load:smoke` starts a local built API on `API_BASE_URL` when `API_BASE_URL` is not set. Use `API_BASE_URL`, `WEB_BASE_URL`, `LOAD_MANAGE_API=0`, `LOAD_REQUESTS`, `LOAD_CONCURRENCY`, `LOAD_TARGETS`, `LOAD_AVG_MS`, `LOAD_P95_MS`, and `LOAD_FAILURE_RATE_MAX` to target another environment and set release thresholds.
+By default, `pnpm run load:smoke` starts a local built API on `API_BASE_URL` when `API_BASE_URL` is not set. Use `API_BASE_URL`, `WEB_BASE_URL`, `LOAD_MANAGE_API=0`, `LOAD_REQUESTS`, `LOAD_CONCURRENCY`, `LOAD_TARGETS`, `LOAD_AVG_MS`, `LOAD_P95_MS`, and `LOAD_FAILURE_RATE_MAX` to target another environment and set release thresholds.
 
-`npm run load:smoke` checks `/health` and `/api/features` by default. `LOAD_TARGETS` accepts a comma-separated list, for example:
+`pnpm run load:smoke` checks `/health` and `/api/features` by default. `LOAD_TARGETS` accepts a comma-separated list, for example:
 
 ```bash
-LOAD_TARGETS=/health,/api/features LOAD_P95_MS=1000 LOAD_FAILURE_RATE_MAX=0 npm run load:smoke
+LOAD_TARGETS=/health,/api/features LOAD_P95_MS=1000 LOAD_FAILURE_RATE_MAX=0 pnpm run load:smoke
 ```
 
 ### PostgreSQL 图库与业务性能测试
@@ -126,11 +126,11 @@ LOAD_TARGETS=/health,/api/features LOAD_P95_MS=1000 LOAD_FAILURE_RATE_MAX=0 npm 
 ```powershell
 $env:PERF_DATABASE_URL = '<本机专用测试库连接串>'
 $env:DATABASE_URL = $env:PERF_DATABASE_URL
-npm --workspace packages/database run prisma:migrate-deploy
-npm run build:packages
-npm --workspace apps/api run build
-npm run perf:gallery
-npm run load:business
+pnpm --filter ./packages/database run prisma:migrate-deploy
+pnpm run build:packages
+pnpm --filter ./apps/api run build
+pnpm run perf:gallery
+pnpm run load:business
 ```
 
 - `perf:gallery` 每批包含 12 万张图，最大账号 5 万张，另有 100 个各 700 张的账号。脚本捕获实际 Prisma 列表及计数 SQL 和绑定参数，比较普通账号、首屏、深页和不同命中率的搜索，输出 `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)` 及耗时分位。
@@ -139,9 +139,9 @@ npm run load:business
 
 ```powershell
 $env:NEXT_PUBLIC_API_BASE_URL = 'http://127.0.0.1:44100'
-npm --workspace apps/web run build
+pnpm --filter ./apps/web run build
 $env:PERF_BROWSER = '1'
-npm run load:business
+pnpm run load:business
 ```
 
 原始 JSON 记录位于 `.tmp/performance/`，其中浏览器报告含 TTFB、FCP、观察窗口内的 LCP/CLS、页面就绪、长任务及网络请求。浏览器使用回环网络和内联样例缩略图。数据库与 HTTP 压测使用本机合成数据和模拟生成状态更新。
@@ -193,27 +193,27 @@ PostgreSQL 16.16，12 万张合成图，普通账号 700 张，大账号 5 万�
 
 三页均验证已登录，历史和收藏均验证缩略图成功解码。三页最大的共同位移记录包含页头导航及其下方内容区。这里的页面就绪要求创作页能看到输入区，历史与收藏能看到已解码缩略图。采样使用桌面 1366×768、无网络节流的回环连接和内联缩略图。
 
-`npm run release:drill` performs a local gray-release rehearsal without deploying: it verifies the production configuration checklist, build artifacts, JSON backup/restore hashing, and rollback checklist. Missing real provider credentials are warnings by default because local development cannot invent external accounts; set `RELEASE_DRILL_STRICT=1` before an actual gray release to fail on those gaps.
+`pnpm run release:drill` performs a local gray-release rehearsal without deploying: it verifies the production configuration checklist, build artifacts, JSON backup/restore hashing, and rollback checklist. Missing real provider credentials are warnings by default because local development cannot invent external accounts; set `RELEASE_DRILL_STRICT=1` before an actual gray release to fail on those gaps.
 
-`npm run p0:check` 是 P0 生产就绪入口。它会以严格模式运行 `release:drill`，并明确标出外部 Provider smoke 的边界：没有灰度环境时，`external-provider-smoke` 只能是 manual，因为真实 OpenAI、S3/R2、Stripe、SMTP、第三方安全审核不能靠本地 mock 结果验收。
+`pnpm run p0:check` 是 P0 生产就绪入口。它会以严格模式运行 `release:drill`，并明确标出外部 Provider smoke 的边界：没有灰度环境时，`external-provider-smoke` 只能是 manual，因为真实 OpenAI、S3/R2、Stripe、SMTP、第三方安全审核不能靠本地 mock 结果验收。
 
 最终灰度 P0 签收前，先对已部署的灰度环境运行 smoke 和 load 检查：
 
 ```bash
-API_BASE_URL=https://<gray-api> WEB_BASE_URL=https://<gray-web> SMOKE_MANAGE_SERVICES=0 npm run smoke
-API_BASE_URL=https://<gray-api> LOAD_MANAGE_API=0 LOAD_FAILURE_RATE_MAX=0 npm run load:smoke
+API_BASE_URL=https://<gray-api> WEB_BASE_URL=https://<gray-web> SMOKE_MANAGE_SERVICES=0 pnpm run smoke
+API_BASE_URL=https://<gray-api> LOAD_MANAGE_API=0 LOAD_FAILURE_RATE_MAX=0 pnpm run load:smoke
 ```
 
 然后强制要求外部联调证据：
 
 ```bash
-P0_REQUIRE_EXTERNAL_SMOKE=1 P0_EXTERNAL_SMOKE_PASSED=1 P0_EXTERNAL_SMOKE_EVIDENCE=<run-id-or-url> npm run p0:check
+P0_REQUIRE_EXTERNAL_SMOKE=1 P0_EXTERNAL_SMOKE_PASSED=1 P0_EXTERNAL_SMOKE_EVIDENCE=<run-id-or-url> pnpm run p0:check
 ```
 
 最终签收也可以使用等价入口：
 
 ```bash
-P0_EXTERNAL_SMOKE_PASSED=1 P0_EXTERNAL_SMOKE_EVIDENCE=<run-id-or-url> npm run p0:check:external
+P0_EXTERNAL_SMOKE_PASSED=1 P0_EXTERNAL_SMOKE_EVIDENCE=<run-id-or-url> pnpm run p0:check:external
 ```
 
 The API health probe is:
@@ -256,9 +256,9 @@ The MVP exposes operational alerts in `GET /api/admin/metrics`. The defaults are
 8. Create one order, simulate a successful payment webhook, and verify credits are granted once.
 9. Upload one valid reference image and one disguised invalid file.
 10. Watch generation success rate, payment event count, HTTP failures, and order maintenance counters for 24 to 48 hours before full rollout.
-11. Run `npm run smoke` against the gray environment.
-12. Run `npm run load:smoke` against the API health and feature endpoints and keep p95 below the release target.
-13. Run `npm run release:drill`; for real gray release rehearsal, use `RELEASE_DRILL_STRICT=1`.
+11. Run `pnpm run smoke` against the gray environment.
+12. Run `pnpm run load:smoke` against the API health and feature endpoints and keep p95 below the release target.
+13. Run `pnpm run release:drill`; for real gray release rehearsal, use `RELEASE_DRILL_STRICT=1`.
 
 ## API Contracts
 
@@ -348,9 +348,9 @@ Never delete the PostgreSQL volume or JSON store during rollback. Data rollback 
 For Prisma checkpoints:
 
 ```bash
-npm --workspace packages/database run prisma:validate
-npm --workspace packages/database run prisma:generate
-npm --workspace packages/database run prisma:push
+pnpm --filter ./packages/database run prisma:validate
+pnpm --filter ./packages/database run prisma:generate
+pnpm --filter ./packages/database run prisma:push
 ```
 
 Migration rollback must use a database backup taken before the migration. Do not rely on `prisma db push` as a reversible migration tool.
@@ -360,8 +360,8 @@ Migration rollback must use a database backup taken before the migration. Do not
 The production-style runtime should use PostgreSQL. For local JSON-store environments, use:
 
 ```bash
-npm run backup:json
-npm run restore:json -- backups/imagora-store-YYYY-MM-DDTHH-MM-SS-000Z.json
+pnpm run backup:json
+pnpm run restore:json -- backups/imagora-store-YYYY-MM-DDTHH-MM-SS-000Z.json
 ```
 
 `IMAGORA_STORE_PATH` controls the source/target store path. `BACKUP_DIR` controls the backup directory.

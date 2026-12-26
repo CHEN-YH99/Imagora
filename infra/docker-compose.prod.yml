@@ -30,7 +30,7 @@ services:
         condition: service_healthy
     environment:
       DATABASE_URL: postgresql://${POSTGRES_USER:?Set POSTGRES_USER}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:?Set POSTGRES_DB}
-    command: ["npm", "--workspace", "@imagora/database", "run", "prisma:migrate-deploy"]
+    command: ["pnpm", "--filter", "@imagora/database", "run", "prisma:migrate-deploy"]
     restart: "no"
 
   api:
@@ -76,17 +76,19 @@ services:
       S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY:?Set S3_SECRET_ACCESS_KEY before production deploy}
       S3_PUBLIC_BASE_URL: ${S3_PUBLIC_BASE_URL:?Set S3_PUBLIC_BASE_URL before production deploy}
       PAYMENT_PROVIDER: stripe
-      STRIPE_SECRET_KEY: ${STRIPE_SECRET_KEY:?Set STRIPE_SECRET_KEY before production deploy}
-      STRIPE_WEBHOOK_SECRET: ${STRIPE_WEBHOOK_SECRET:?Set STRIPE_WEBHOOK_SECRET before production deploy}
+      STRIPE_SECRET_KEY: ${STRIPE_SECRET_KEY:-}
+      STRIPE_WEBHOOK_SECRET: ${STRIPE_WEBHOOK_SECRET:-}
       STRIPE_WEBHOOK_TOLERANCE_SECONDS: ${STRIPE_WEBHOOK_TOLERANCE_SECONDS:-300}
-      STRIPE_SUCCESS_URL: ${STRIPE_SUCCESS_URL:?Set STRIPE_SUCCESS_URL before production deploy}
-      STRIPE_CANCEL_URL: ${STRIPE_CANCEL_URL:?Set STRIPE_CANCEL_URL before production deploy}
-      MAILER_PROVIDER: smtp
-      SMTP_HOST: ${SMTP_HOST:?Set SMTP_HOST before production deploy}
+      STRIPE_SUCCESS_URL: ${STRIPE_SUCCESS_URL:-}
+      STRIPE_CANCEL_URL: ${STRIPE_CANCEL_URL:-}
+      MAILER_PROVIDER: ${MAILER_PROVIDER:-resend}
+      RESEND_API_KEY: ${RESEND_API_KEY:-}
+      RESEND_FROM: ${RESEND_FROM:-}
+      SMTP_HOST: ${SMTP_HOST:-}
       SMTP_PORT: ${SMTP_PORT:-587}
-      SMTP_USER: ${SMTP_USER:?Set SMTP_USER before production deploy}
-      SMTP_PASSWORD: ${SMTP_PASSWORD:?Set SMTP_PASSWORD before production deploy}
-      SMTP_FROM: ${SMTP_FROM:?Set SMTP_FROM before production deploy}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      SMTP_FROM: ${SMTP_FROM:-}
       SMTP_FROM_NAME: ${SMTP_FROM_NAME:-Imagora}
       SMTP_SECURE: ${SMTP_SECURE:-false}
       SMTP_REQUIRE_TLS: ${SMTP_REQUIRE_TLS:-true}
@@ -111,7 +113,7 @@ services:
       UPLOAD_MAX_DIMENSION: ${UPLOAD_MAX_DIMENSION:-8192}
       UPLOAD_REFERENCE_TTL_DAYS: ${UPLOAD_REFERENCE_TTL_DAYS:-1}
       FEATURE_GENERATION_ENABLED: ${FEATURE_GENERATION_ENABLED:-true}
-      FEATURE_PAYMENTS_ENABLED: ${FEATURE_PAYMENTS_ENABLED:-true}
+      FEATURE_PAYMENTS_ENABLED: ${FEATURE_PAYMENTS_ENABLED:-false}
       FEATURE_UPLOADS_ENABLED: ${FEATURE_UPLOADS_ENABLED:-true}
       FEATURE_DOWNLOADS_ENABLED: ${FEATURE_DOWNLOADS_ENABLED:-true}
       GENERATION_RUNNING_TIMEOUT_MS: ${GENERATION_RUNNING_TIMEOUT_MS:-1800000}

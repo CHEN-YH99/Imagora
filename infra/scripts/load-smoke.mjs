@@ -122,7 +122,7 @@ async function ensureApiService() {
   apiBaseUrl = await findAvailableBaseUrl(apiBaseUrl);
   await assertReadable(
     resolve(rootDir, "apps", "api", "dist", "main.js"),
-    "API build output is missing. Run `npm run build` first."
+    "API build output is missing. Run `pnpm run build` first."
   );
 
   const url = new URL(apiBaseUrl);

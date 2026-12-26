@@ -22,7 +22,7 @@
     "prisma:migrate-reset": "node scripts/prisma-cli.mjs migrate reset --force"
   },
   "dependencies": {
-    "@imagora/shared": "0.1.0",
+    "@imagora/shared": "workspace:*",
     "@prisma/client": "^6.19.0",
     "prisma": "^6.19.0"
   },

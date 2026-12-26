@@ -1,5 +1,6 @@
 "use client";
 
+import { usePaymentsEnabled } from "./PaymentAvailability";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import { useEffect, useId, useState } from "react";
@@ -135,8 +136,8 @@ export function AppFrame({
     }
   }
 
-  const visibleNavItems =
-    user?.role === "ADMIN" ? navItems.filter((item) => item.adminOnly) : navItems.filter((item) => !item.adminOnly);
+  const payments = usePaymentsEnabled();
+  const visibleNavItems = navItems.filter((item) => (item.href !== "/pricing" || payments) && Boolean(item.adminOnly) === (user?.role === "ADMIN"));
 
   return (
     <main className={`min-h-screen bg-ink text-white ${workspace ? "chat-frame" : compact ? "collection-frame" : ""}`}>

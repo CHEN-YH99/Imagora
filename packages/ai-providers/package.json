@@ -16,7 +16,7 @@
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
-    "@imagora/shared": "0.1.0",
+    "@imagora/shared": "workspace:*",
     "ioredis": "5.10.1"
   },
   "devDependencies": {

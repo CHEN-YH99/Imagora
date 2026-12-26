@@ -209,7 +209,7 @@ async function ensureApiService() {
   assertLocalUrl(apiBaseUrl, "API_BASE_URL");
   await assertReadable(
     resolve(rootDir, "apps", "api", "dist", "main.js"),
-    "API build output is missing. Run `npm run build` first."
+    "API build output is missing. Run `pnpm run build` first."
   );
 
   const url = new URL(apiBaseUrl);
@@ -251,12 +251,12 @@ async function ensureWebService() {
   assertLocalUrl(webBaseUrl, "WEB_BASE_URL");
   await assertReadable(
     resolve(rootDir, "apps", "web", ".next", "BUILD_ID"),
-    "Web build output is missing. Run `npm run build` first."
+    "Web build output is missing. Run `pnpm run build` first."
   );
 
   const url = new URL(webBaseUrl);
   const nextBin = await resolveNextCli();
-  await assertReadable(nextBin, "Next.js CLI is missing. Run `npm install` first.");
+  await assertReadable(nextBin, "Next.js CLI is missing. Run `pnpm install --frozen-lockfile` first.");
 
   const child = spawn(
     process.execPath,

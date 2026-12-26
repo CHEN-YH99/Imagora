@@ -6,7 +6,7 @@ import pino from "pino";
 import { createStore, hashPassword, verifyPassword, withoutPassword } from "@imagora/database";
 import { buildVerificationEmail, createMailer } from "@imagora/mailer";
 import { createAlertNotifier } from "@imagora/notifier";
-import { createPaymentProvider } from "@imagora/payments";
+import { createPaymentProvider, disabledPaymentProvider } from "@imagora/payments";
 import { createGenerationQueue } from "@imagora/queue";
 import { createSafetyProvider } from "@imagora/safety";
 import { createObjectStorage, FilesystemObjectStorage } from "@imagora/storage";
@@ -70,7 +70,7 @@ import {
 } from "./image-upload.js";
 import { createObservabilityRuntime } from "./observability.js";
 import { createOrderMaintenanceRuntime } from "./order-maintenance.js";
-import { validateProductionConfig, validateProductionImageChannels } from "./production-config.js";
+import { paymentsEnabled, validateProductionConfig, validateProductionImageChannels } from "./production-config.js";
 import { runtimeState, type HttpMetricsSnapshot } from "./runtime-state.js";
 import { captchaMode, turnstileConfigForClient, verifyTurnstileToken } from "./turnstile-runtime.js";
 import { createRateLimitRuntime } from "./rate-limit-runtime.js";
@@ -156,7 +156,8 @@ const { enforceRateLimit } = createRateLimitRuntime(store);
 const mailer = createMailer();
 const alertNotifier = createAlertNotifier({ mailer });
 const safetyProvider = createSafetyProvider();
-const paymentProvider = createPaymentProvider();
+const acceptPayments = paymentsEnabled(isProduction);
+const paymentProvider = acceptPayments ? createPaymentProvider() : disabledPaymentProvider;
 const generationQueue = createGenerationQueue();
 const storage = createObjectStorage();
 
@@ -956,6 +957,7 @@ async function refundOrderWithProvider(input: {
   | { ok: true; order: Order; balanceAfter: number; refundId: string | null; refundedAmountCents: number | null }
   | { ok: false; code: string; message: string }
 > {
+  assertFeatureEnabled("payments");
   const snapshot = await store.read();
   const order = snapshot.orders.find((item) => item.id === input.orderId);
   if (!order) {
@@ -1231,7 +1233,7 @@ function matchesCreatedRange(
 function featureFlags(): FeatureFlags {
   return {
     generation: envBool("FEATURE_GENERATION_ENABLED", true),
-    payments: envBool("FEATURE_PAYMENTS_ENABLED", true),
+    payments: acceptPayments,
     uploads: envBool("FEATURE_UPLOADS_ENABLED", true),
     downloads: envBool("FEATURE_DOWNLOADS_ENABLED", true)
   };
@@ -1933,7 +1935,7 @@ if (process.env.API_NO_LISTEN !== "true") {
   startBackgroundProviderReconcile();
   startBackgroundAlertEvaluation();
 
-  const port = Number(process.env.API_PORT ?? 4100);
-  const host = process.env.API_HOST ?? "127.0.0.1";
+  const port = Number(process.env.PORT ?? process.env.API_PORT ?? 4100);
+  const host = process.env.API_HOST ?? (isProduction ? "0.0.0.0" : "127.0.0.1");
   await app.listen({ port, host });
 }

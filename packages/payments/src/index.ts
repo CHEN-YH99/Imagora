@@ -530,6 +530,15 @@ export class AlipayProvider implements PaymentProvider {
   }
 }
 
+// 关闭支付时不初始化 Stripe，也不允许退回到可模拟付款的开发实现。
+export const disabledPaymentProvider: PaymentProvider = {
+  name: "disabled",
+  createPayment: () => Promise.reject(new Error("Payments disabled")),
+  verifyWebhook: () => Promise.reject(new Error("Payments disabled")),
+  retrieveOrderPaymentStatus: async () => ({ status: "unknown", event: null }),
+  refundOrder: async () => ({ status: "failed", refundId: null, refundedAmountCents: null })
+};
+
 export function createPaymentProvider(name = process.env.PAYMENT_PROVIDER ?? "mock"): PaymentProvider {
   switch (name) {
     case "mock":

@@ -18,7 +18,7 @@ const apiErrorCodeMap: Record<string, string> = {
   EMAIL_NOT_VERIFIED: "请先验证邮箱，再上传或使用参考图。",
   GENERATION_CHANGED: "生成内容或审核规则已更新，请重新提交生成。",
   FORBIDDEN: "当前账号没有权限执行此操作。",
-  INSUFFICIENT_CREDITS: "积分余额不足，请充值后再提交生成。",
+  INSUFFICIENT_CREDITS: "积分余额不足，请先查看账户积分。",
   INTERNAL_ERROR: "服务暂时异常，请稍后重试。",
   INVALID_CURRENT_PASSWORD: "当前密码不正确，请重新输入。",
   INVALID_RESET_TOKEN: "重置链接无效或已过期，请重新申请。",
@@ -37,7 +37,7 @@ const apiErrorCodeMap: Record<string, string> = {
 const apiErrorMessageMap: Record<string, string> = {
   "Admin cannot change own status here": "不能在此处修改当前管理员账号状态。",
   "Cannot remove the last active administrator": "不能移除最后一个启用中的管理员账号。",
-  "Credit balance is not enough": "积分余额不足，请充值后再提交生成。",
+  "Credit balance is not enough": "积分余额不足，请先查看账户积分。",
   "Email is already registered": "该邮箱已注册，请直接登录或更换邮箱。",
   "Unable to create account with these credentials": "账号信息无法完成注册，请检查邮箱或直接登录。",
   "Invalid email or password": "邮箱或密码不正确。",

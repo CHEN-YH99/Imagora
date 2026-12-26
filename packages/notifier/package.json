@@ -17,8 +17,8 @@
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
-    "@imagora/mailer": "0.1.0",
-    "@imagora/shared": "0.1.0"
+    "@imagora/mailer": "workspace:*",
+    "@imagora/shared": "workspace:*"
   },
   "devDependencies": {
     "@types/node": "^22.10.5",

@@ -3,19 +3,15 @@
   "private": true,
   "version": "0.1.0",
   "description": "Imagora AI image generation platform",
-  "workspaces": [
-    "apps/*",
-    "packages/*"
-  ],
   "scripts": {
-    "dev": "npm --workspace apps/web run dev",
-    "dev:web": "npm --workspace apps/web run dev",
-    "dev:api": "npm --workspace apps/api run dev",
-    "dev:worker": "npm --workspace apps/worker run dev",
-    "build": "npm run build:packages && npm --workspace apps/api run build && npm --workspace apps/worker run build && npm --workspace apps/web run build",
-    "build:packages": "npm --workspace packages/shared run build && npm --workspace packages/database run build && npm --workspace packages/ai-providers run build && npm --workspace packages/storage run build && npm --workspace packages/mailer run build && npm --workspace packages/notifier run build && npm --workspace packages/payments run build && npm --workspace packages/safety run build && npm --workspace packages/queue run build",
-    "typecheck": "npm run build:packages && npm --workspace apps/api run typecheck && npm --workspace apps/worker run typecheck && npm --workspace apps/web run typecheck",
-    "test": "npm run build:packages && npm --workspace apps/api run build && npm --workspace apps/worker run build && node --test --test-concurrency=1 tests/*.test.mjs",
+    "dev": "pnpm --filter ./apps/web run dev",
+    "dev:web": "pnpm --filter ./apps/web run dev",
+    "dev:api": "pnpm --filter ./apps/api run dev",
+    "dev:worker": "pnpm --filter ./apps/worker run dev",
+    "build": "pnpm run build:packages && pnpm --filter ./apps/api run build && pnpm --filter ./apps/worker run build && pnpm --filter ./apps/web run build",
+    "build:packages": "pnpm --filter \"./packages/*\" --workspace-concurrency=3 run build",
+    "typecheck": "pnpm run build:packages && pnpm --filter ./apps/api run typecheck && pnpm --filter ./apps/worker run typecheck && pnpm --filter ./apps/web run typecheck",
+    "test": "pnpm run build:packages && pnpm --filter ./apps/api run build && pnpm --filter ./apps/worker run build && node --test --test-concurrency=1 tests/*.test.mjs",
     "test:e2e": "node infra/scripts/run-e2e.mjs",
     "lint": "eslint .",
     "lint:fix": "eslint . --fix",
@@ -23,7 +19,7 @@
     "format:check": "prettier --check --ignore-unknown package.json .prettierrc.json .prettierignore .dockerignore \"apps/**/*.{ts,tsx,js,mjs,cjs,json,css}\" \"packages/**/*.{ts,tsx,js,mjs,cjs,json,css}\" \"infra/**/*.{mjs,js,json}\" \"tests/**/*.mjs\"",
     "docs:maintenance": "node infra/scripts/generate-maintenance-map.mjs",
     "docs:maintenance:check": "node infra/scripts/generate-maintenance-map.mjs --check",
-    "verify:quick": "npm --workspace apps/api run typecheck && npm --workspace apps/web run typecheck && npm run docs:maintenance:check && node --test tests/generation-state.test.mjs tests/api-route-modules.test.mjs tests/maintenance-map.test.mjs tests/web-routes.test.mjs",
+    "verify:quick": "pnpm --filter ./apps/api run typecheck && pnpm --filter ./apps/web run typecheck && pnpm run docs:maintenance:check && node --test tests/generation-state.test.mjs tests/api-route-modules.test.mjs tests/maintenance-map.test.mjs tests/web-routes.test.mjs",
     "smoke": "node infra/scripts/smoke-test.mjs",
     "smoke:env": "node --env-file=.env infra/scripts/smoke-test.mjs",
     "load:smoke": "node infra/scripts/load-smoke.mjs",
@@ -40,21 +36,9 @@
     "p0:check:external": "node infra/scripts/p0-readiness.mjs --require-external-smoke",
     "reconcile:credits": "node infra/scripts/reconcile-credits.mjs",
     "image-channels:rotate-credentials": "node --env-file=.env infra/scripts/rotate-image-channel-credentials.mjs",
-    "start": "npm --workspace apps/web run start",
-    "start:api": "npm --workspace apps/api run start",
-    "start:worker": "npm --workspace apps/worker run start"
-  },
-  "overrides": {
-    "@opentelemetry/instrumentation": "$@opentelemetry/instrumentation",
-    "esbuild": "0.28.1",
-    "postcss": "8.5.28",
-    "deepmerge-ts": "8.0.2",
-    "@prisma/config": {
-      "effect": "3.22.1"
-    },
-    "tsx": {
-      "esbuild": "0.28.1"
-    }
+    "start": "pnpm --filter ./apps/web run start",
+    "start:api": "pnpm --filter ./apps/api run start",
+    "start:worker": "pnpm --filter ./apps/worker run start"
   },
   "devDependencies": {
     "@eslint/js": "^9.39.4",
@@ -68,10 +52,18 @@
     "next": "16.5.1",
     "prettier": "^3.8.4",
     "prisma": "6.19.3",
-    "typescript-eslint": "^8.75.0"
+    "typescript-eslint": "^8.75.0",
+    "@types/node": "^22.10.5",
+    "tsx": "^4.23.0",
+    "sharp": "^0.35.5",
+    "zod": "^4.6.7",
+    "typescript": "^5.7.2"
   },
   "dependencies": {
-    "bullmq": "^6.9.1",
-    "sonner": "^2.0.7"
-  }
+    "bullmq": "^6.9.1"
+  },
+  "engines": {
+    "node": "24.x"
+  },
+  "packageManager": "pnpm@12.30.1"
 }

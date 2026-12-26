@@ -9,16 +9,12 @@ ENV NEXT_PUBLIC_PAYMENT_PROVIDER=${NEXT_PUBLIC_PAYMENT_PROVIDER}
 ARG NPM_REGISTRY=https://registry.npmmirror.com
 
 WORKDIR /app
-COPY package.json package-lock.json ./
+RUN corepack enable
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 COPY apps ./apps
 COPY packages ./packages
-RUN npm config set registry "$NPM_REGISTRY" \
-    && npm config set fetch-retries 5 \
-    && npm config set fetch-retry-mintimeout 20000 \
-    && npm config set fetch-retry-maxtimeout 180000 \
-    && npm config set fetch-timeout 600000 \
-    && npm ci
-RUN npm run build:packages && npm --workspace apps/web run build
+RUN npm_config_registry="$NPM_REGISTRY" pnpm install --frozen-lockfile
+RUN pnpm run build:packages && pnpm --filter ./apps/web run build
 
 FROM node:24-alpine AS runtime
 
@@ -29,14 +25,12 @@ ENV NODE_ENV=production \
     NEXT_PUBLIC_PAYMENT_PROVIDER=mock
 
 WORKDIR /app
-COPY --from=builder /app/package.json /app/package-lock.json ./
+ENV COREPACK_HOME=/opt/corepack
+RUN corepack enable
+COPY --from=builder /app/package.json /app/pnpm-lock.yaml /app/pnpm-workspace.yaml ./
+COPY --from=builder /app/packages/shared ./packages/shared
 COPY --from=builder /app/apps/web/package.json ./apps/web/package.json
-RUN npm config set registry "$NPM_REGISTRY" \
-    && npm config set fetch-retries 5 \
-    && npm config set fetch-retry-mintimeout 20000 \
-    && npm config set fetch-retry-maxtimeout 180000 \
-    && npm config set fetch-timeout 600000 \
-    && npm ci --omit=dev --workspace apps/web --include-workspace-root
+RUN npm_config_registry="$NPM_REGISTRY" pnpm --filter ./apps/web... install --prod --frozen-lockfile
 COPY --from=builder /app/apps/web/.next ./apps/web/.next
 COPY --from=builder /app/apps/web/public ./apps/web/public
 COPY --from=builder /app/apps/web/next.config.mjs ./apps/web/next.config.mjs
@@ -44,4 +38,4 @@ RUN chown -R node:node /app
 
 USER node
 EXPOSE 3100
-CMD ["npm", "--workspace", "apps/web", "run", "start", "--", "-H", "0.0.0.0"]
+CMD ["node", "node_modules/next/dist/bin/next", "start", "apps/web", "-p", "3100", "-H", "0.0.0.0"]

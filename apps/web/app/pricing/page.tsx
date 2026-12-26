@@ -1,5 +1,7 @@
 "use client";
 
+import { usePaymentsEnabled } from "../../components/PaymentAvailability";
+
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { Suspense, useCallback, useEffect, useRef, useState } from "react";
@@ -26,6 +28,12 @@ const description = "对比价格、积分额度和有效期，按需购买一�
 type Balance = number | "loading" | "guest" | "unavailable";
 
 export default function PricingPage() {
+  const payments = usePaymentsEnabled();
+  if (payments !== true) {
+    return <WorkspacePage title={title} description={payments === null ? "正在读取服务状态…" : "当前暂未开放充值。"}>
+      <Link className={workspaceButton} href="/account">返回账户中心</Link>
+    </WorkspacePage>;
+  }
   return (
     <Suspense
       fallback={

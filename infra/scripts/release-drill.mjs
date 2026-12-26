@@ -37,8 +37,7 @@ async function checkProductionConfig() {
     ["DATA_STORE", ["prisma"]],
     ["QUEUE_PROVIDER", ["bullmq"]],
     ["STORAGE_PROVIDER", ["s3", "r2"]],
-    ["PAYMENT_PROVIDER", ["stripe"]],
-    ["MAILER_PROVIDER", ["smtp"]],
+    ["MAILER_PROVIDER", ["smtp", "resend"]],
     ["SAFETY_PROVIDER", ["http"]],
     ["RATE_LIMIT_PROVIDER", ["redis"]],
     ["SESSION_COOKIE_SECURE", ["true"]]
@@ -46,14 +45,8 @@ async function checkProductionConfig() {
   const requiredValues = [
     "WEB_ORIGIN",
     "S3_PUBLIC_BASE_URL",
-    "STRIPE_SUCCESS_URL",
-    "STRIPE_CANCEL_URL",
     "SAFETY_TEXT_ENDPOINT",
     "SAFETY_IMAGE_ENDPOINT",
-    "SMTP_HOST",
-    "SMTP_USER",
-    "SMTP_PASSWORD",
-    "SMTP_FROM",
     "OPENAI_TIMEOUT_MS",
     "OPENAI_MAX_RETRIES",
     "GENERATION_RUNNING_TIMEOUT_MS"
@@ -65,10 +58,19 @@ async function checkProductionConfig() {
     "S3_ENDPOINT",
     "S3_BUCKET",
     "S3_ACCESS_KEY_ID",
-    "S3_SECRET_ACCESS_KEY",
-    "STRIPE_SECRET_KEY",
-    "STRIPE_WEBHOOK_SECRET"
+    "S3_SECRET_ACCESS_KEY"
   ];
+  if (["true", "1", "yes", "on", "enabled"].includes(process.env.FEATURE_PAYMENTS_ENABLED?.trim().toLowerCase())) {
+    required.push(["PAYMENT_PROVIDER", ["stripe"]]);
+    requiredValues.push("STRIPE_SUCCESS_URL", "STRIPE_CANCEL_URL");
+    secrets.push("STRIPE_SECRET_KEY", "STRIPE_WEBHOOK_SECRET");
+  }
+  if (process.env.MAILER_PROVIDER === "resend") {
+    requiredValues.push("RESEND_FROM");
+    secrets.push("RESEND_API_KEY");
+  } else {
+    requiredValues.push("SMTP_HOST", "SMTP_USER", "SMTP_PASSWORD", "SMTP_FROM");
+  }
   const problems = [];
 
   for (const [name, accepted] of required) {
@@ -151,7 +153,7 @@ async function checkBuildArtifacts() {
   pushCheck({
     name: "build-artifacts",
     status: missing.length ? "fail" : "pass",
-    message: missing.length ? "缺少构建产物，请先运行 npm run build。" : "构建产物已就绪。",
+    message: missing.length ? "缺少构建产物，请先运行 pnpm run build。" : "构建产物已就绪。",
     details: missing
   });
 }

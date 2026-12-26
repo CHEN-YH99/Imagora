@@ -26,45 +26,47 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - uses: pnpm/action-setup@v4
+
       - name: Setup Node
         uses: actions/setup-node@v4
         with:
           node-version: 24
-          cache: npm
+          cache: pnpm
 
       - name: Install dependencies
-        run: npm ci
+        run: pnpm install --frozen-lockfile
 
       - name: Lint
-        run: npm run lint
+        run: pnpm run lint
 
       - name: Check formatting
-        run: npm run format:check
+        run: pnpm run format:check
 
       - name: Check maintenance docs
-        run: npm run docs:maintenance:check
+        run: pnpm run docs:maintenance:check
 
       - name: Typecheck
-        run: npm run typecheck
+        run: pnpm run typecheck
 
       - name: Validate Prisma schema
-        run: npm --workspace packages/database run prisma:validate
+        run: pnpm --filter ./packages/database run prisma:validate
 
       - name: Apply Prisma migrations
         env:
           DATABASE_URL: postgresql://imagora:imagora@127.0.0.1:5432/imagora
-        run: npm --workspace packages/database run prisma:migrate-deploy
+        run: pnpm --filter ./packages/database run prisma:migrate-deploy
 
       - name: Test
         env:
           PRISMA_STORE_TEST_DATABASE_URL: postgresql://imagora:imagora@127.0.0.1:5432/imagora
-        run: npm test
+        run: pnpm test
 
       - name: Build
-        run: npm run build
+        run: pnpm run build
 
       - name: Audit dependencies
-        run: npm audit --audit-level=moderate
+        run: pnpm audit --audit-level=moderate
 
   release-drill:
     needs: quality
@@ -73,17 +75,19 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - uses: pnpm/action-setup@v4
+
       - name: Setup Node
         uses: actions/setup-node@v4
         with:
           node-version: 24
-          cache: npm
+          cache: pnpm
 
       - name: Install dependencies
-        run: npm ci
+        run: pnpm install --frozen-lockfile
 
       - name: Build
-        run: npm run build
+        run: pnpm run build
 
       - name: Run strict release drill
         env:
@@ -91,8 +95,10 @@ jobs:
           DATA_STORE: prisma
           QUEUE_PROVIDER: bullmq
           STORAGE_PROVIDER: r2
-          PAYMENT_PROVIDER: stripe
-          MAILER_PROVIDER: smtp
+          FEATURE_PAYMENTS_ENABLED: "false"
+          MAILER_PROVIDER: resend
+          RESEND_API_KEY: re_ci_release_drill
+          RESEND_FROM: noreply@imagora.example.com
           SAFETY_PROVIDER: http
           RATE_LIMIT_PROVIDER: redis
           SESSION_COOKIE_SECURE: "true"
@@ -112,19 +118,11 @@ jobs:
           S3_ACCESS_KEY_ID: ci-release-drill
           S3_SECRET_ACCESS_KEY: ci-release-drill-secret
           S3_PUBLIC_BASE_URL: https://images.imagora.example.com
-          STRIPE_SECRET_KEY: sk_live_ci_release_drill
-          STRIPE_WEBHOOK_SECRET: whsec_ci_release_drill
-          STRIPE_SUCCESS_URL: https://imagora.example.com/orders?paid=1
-          STRIPE_CANCEL_URL: https://imagora.example.com/pricing?canceled=1
           SAFETY_TEXT_ENDPOINT: https://safety.imagora.example.com/text
           SAFETY_IMAGE_ENDPOINT: https://safety.imagora.example.com/image
-          SMTP_HOST: smtp.imagora.example.com
-          SMTP_USER: ci-release-drill
-          SMTP_PASSWORD: ci-release-drill-password
-          SMTP_FROM: noreply@imagora.example.com
           ALERT_WEBHOOK_URL: https://alerts.imagora.example.com/webhook
           ALERT_EMAIL_TO: ops@imagora.example.com
-        run: npm run release:drill
+        run: pnpm run release:drill
 
   smoke:
     needs: quality
@@ -133,23 +131,25 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - uses: pnpm/action-setup@v4
+
       - name: Setup Node
         uses: actions/setup-node@v4
         with:
           node-version: 24
-          cache: npm
+          cache: pnpm
 
       - name: Install dependencies
-        run: npm ci
+        run: pnpm install --frozen-lockfile
 
       - name: Build
-        run: npm run build
+        run: pnpm run build
 
       - name: Run smoke test
         env:
           CI: "true"
           NEXT_TELEMETRY_DISABLED: "1"
-        run: npm run smoke
+        run: pnpm run smoke
 
   e2e:
     needs: quality
@@ -158,23 +158,25 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - uses: pnpm/action-setup@v4
+
       - name: Setup Node
         uses: actions/setup-node@v4
         with:
           node-version: 24
-          cache: npm
+          cache: pnpm
 
       - name: Install dependencies
-        run: npm ci
+        run: pnpm install --frozen-lockfile
 
       - name: Build
-        run: npm run build
+        run: pnpm run build
 
       - name: Install Playwright browser
-        run: npx playwright install --with-deps chromium
+        run: pnpm exec playwright install --with-deps chromium
 
       - name: Run end-to-end tests
         env:
           CI: "true"
           NEXT_TELEMETRY_DISABLED: "1"
-        run: npm run test:e2e
+        run: pnpm run test:e2e
