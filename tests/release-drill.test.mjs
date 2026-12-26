@@ -389,9 +389,9 @@ test("production env template documents P0 provider defaults without development
 
 test("p2 runtime Dockerfiles install production dependencies without copying builder dev node_modules", async () => {
   const dockerfiles = [
-    { path: "infra/Dockerfile.api", workspace: "apps/api" },
-    { path: "infra/Dockerfile.worker", workspace: "apps/worker" },
-    { path: "infra/Dockerfile.web", workspace: "apps/web" }
+    { path: "infra/Dockerfile.api", workspace: "./apps/api" },
+    { path: "infra/Dockerfile.worker", workspace: "./apps/worker" },
+    { path: "infra/Dockerfile.web", workspace: "./apps/web" }
   ];
 
   for (const dockerfile of dockerfiles) {
