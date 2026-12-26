@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 const scriptDir = dirname(fileURLToPath(import.meta.url));
 const repoRoot = join(scriptDir, "..", "..");
 const outputDir = join(repoRoot, "docs", "maintenance", "generated");
-const generatedNotice = "> 自动生成文件。运行 `npm run docs:maintenance` 更新，不要手工编辑本目录内容。\n";
+const generatedNotice = "> 自动生成文件。运行 `pnpm run docs:maintenance` 更新，不要手工编辑本目录内容。\n";
 const checkOnly = process.argv.includes("--check");
 
 const ignoredDirs = new Set([
@@ -49,7 +49,7 @@ if (checkOnly) {
   }
   if (staleFiles.length) {
     process.stderr.write(
-      `[maintenance-map] stale generated docs: ${staleFiles.join(", ")}. Run npm run docs:maintenance.\n`
+      `[maintenance-map] stale generated docs: ${staleFiles.join(", ")}. Run pnpm run docs:maintenance.\n`
     );
     process.exit(1);
   }

@@ -1,3 +1,4 @@
+import { PaymentAvailability } from "../components/PaymentAvailability";
 import type { Metadata, Viewport } from "next";
 import { ImageChannelLifecycle } from "../components/ImageChannelLifecycle";
 import "./globals.css";
@@ -22,7 +23,7 @@ export default function RootLayout({
     <html lang="zh-CN" data-scroll-behavior="smooth">
       <body>
         <ImageChannelLifecycle />
-        {children}
+        <PaymentAvailability>{children}</PaymentAvailability>
       </body>
     </html>
   );

@@ -4,16 +4,12 @@ FROM node:24-alpine AS builder
 ARG NPM_REGISTRY=https://registry.npmmirror.com
 
 WORKDIR /app
-COPY package.json package-lock.json ./
+RUN corepack enable
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 COPY apps ./apps
 COPY packages ./packages
-RUN npm config set registry "$NPM_REGISTRY" \
-    && npm config set fetch-retries 5 \
-    && npm config set fetch-retry-mintimeout 20000 \
-    && npm config set fetch-retry-maxtimeout 180000 \
-    && npm config set fetch-timeout 600000 \
-    && npm ci
-RUN npm run build:packages && npm --workspace apps/worker run build
+RUN npm_config_registry="$NPM_REGISTRY" pnpm install --frozen-lockfile
+RUN pnpm run build:packages && pnpm --filter ./apps/worker run build
 
 FROM node:24-alpine AS runtime
 
@@ -23,15 +19,12 @@ ENV NODE_ENV=production \
     IMAGORA_STORE_PATH=/data/imagora-store.json
 
 WORKDIR /app
-COPY --from=builder /app/package.json /app/package-lock.json ./
+ENV COREPACK_HOME=/opt/corepack
+RUN corepack enable
+COPY --from=builder /app/package.json /app/pnpm-lock.yaml /app/pnpm-workspace.yaml ./
 COPY --from=builder /app/packages ./packages
 COPY --from=builder /app/apps/worker/package.json ./apps/worker/package.json
-RUN npm config set registry "$NPM_REGISTRY" \
-    && npm config set fetch-retries 5 \
-    && npm config set fetch-retry-mintimeout 20000 \
-    && npm config set fetch-retry-maxtimeout 180000 \
-    && npm config set fetch-timeout 600000 \
-    && npm ci --omit=dev --workspace apps/worker --include-workspace-root
+RUN npm_config_registry="$NPM_REGISTRY" pnpm --filter ./apps/worker... install --prod --frozen-lockfile
 COPY --from=builder /app/apps/worker/dist ./apps/worker/dist
 COPY infra/scripts/worker-supervisor.mjs ./infra/scripts/worker-supervisor.mjs
 RUN mkdir -p /data && chown -R node:node /data /app

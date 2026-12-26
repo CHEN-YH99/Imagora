@@ -1,19 +1,7 @@
 export type ImageProtocolValue =
-  | string
-  | number
-  | boolean
-  | null
-  | ImageProtocolValue[]
-  | { [key: string]: ImageProtocolValue };
+  string | number | boolean | null | ImageProtocolValue[] | { [key: string]: ImageProtocolValue };
 export type ImageRequestField =
-  | "model"
-  | "prompt"
-  | "n"
-  | "size"
-  | "aspect_ratio"
-  | "quality"
-  | "output_format"
-  | "response_format";
+  "model" | "prompt" | "n" | "size" | "aspect_ratio" | "quality" | "output_format" | "response_format";
 
 /** 无凭据、无脚本的线路协议；保存到任务快照，运行中不随后台配置变化。 */
 export interface ImageChannelProtocol {

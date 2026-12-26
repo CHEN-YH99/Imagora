@@ -270,7 +270,7 @@ test("p0 readiness passes repo-owned gates with production-shaped config and kee
   assert.equal(releaseDrill.status, "pass");
   const externalSmoke = summary.checks.find((check) => check.name === "external-provider-smoke");
   assert.equal(externalSmoke.status, "manual");
-  assert.match(externalSmoke.message, /真实 OpenAI\/S3\/Stripe\/SMTP\/Safety 联调需要灰度环境/);
+  assert.match(externalSmoke.message, /已启用的外部服务联调需要灰度环境/);
   assert.deepEqual(externalSmoke.details.requiredProviders, ["openai", "s3-or-r2", "stripe", "smtp", "http-safety"]);
 });
 
@@ -294,7 +294,7 @@ test("p0 external readiness script requires gray-release smoke evidence", async 
   assert.equal(summary.passed, false);
   const externalSmoke = summary.checks.find((check) => check.name === "external-provider-smoke");
   assert.equal(externalSmoke.status, "fail");
-  assert.match(externalSmoke.message, /真实 OpenAI\/S3\/Stripe\/SMTP\/Safety 联调尚未提供验收证据/);
+  assert.match(externalSmoke.message, /已启用的外部服务联调尚未提供验收证据/);
 });
 
 test("release drill flags production config that explicitly disables email verification", async () => {
@@ -352,7 +352,8 @@ test("production env template documents P0 provider defaults without development
   assert.equal(values.QUEUE_PROVIDER, "bullmq");
   assert.match(values.STORAGE_PROVIDER, /^(s3|r2)$/);
   assert.equal(values.PAYMENT_PROVIDER, "stripe");
-  assert.equal(values.MAILER_PROVIDER, "smtp");
+  assert.equal(values.MAILER_PROVIDER, "resend");
+  assert.equal(values.FEATURE_PAYMENTS_ENABLED, "false");
   assert.equal(values.SAFETY_PROVIDER, "http");
   assert.equal(values.RATE_LIMIT_PROVIDER, "redis");
   assert.equal(values.SESSION_COOKIE_SECURE, "true");
@@ -388,15 +389,18 @@ test("production env template documents P0 provider defaults without development
 
 test("p2 runtime Dockerfiles install production dependencies without copying builder dev node_modules", async () => {
   const dockerfiles = [
-    { path: "infra/Dockerfile.api", workspace: "apps/api" },
-    { path: "infra/Dockerfile.worker", workspace: "apps/worker" },
-    { path: "infra/Dockerfile.web", workspace: "apps/web" }
+    { path: "infra/Dockerfile.api", workspace: "./apps/api" },
+    { path: "infra/Dockerfile.worker", workspace: "./apps/worker" },
+    { path: "infra/Dockerfile.web", workspace: "./apps/web" }
   ];
 
   for (const dockerfile of dockerfiles) {
     const content = await readFile(dockerfile.path, "utf8");
     assert.doesNotMatch(content, /COPY --from=builder \/app\/node_modules \.\/node_modules/);
-    assert.match(content, new RegExp(`npm ci --omit=dev --workspace ${escapeRegExp(dockerfile.workspace)}`));
+    assert.match(
+      content,
+      new RegExp(`pnpm --filter ${escapeRegExp(dockerfile.workspace)}[.]{3} install --prod --frozen-lockfile`)
+    );
     assert.match(content, /ARG NPM_REGISTRY=https:\/\/registry\.npmmirror\.com/);
   }
 
@@ -409,8 +413,8 @@ test("p0 documentation records the command and real external smoke boundary", as
   const readme = await readFile("README.md", "utf8");
   const infraReadme = await readFile("infra/README.md", "utf8");
 
-  assert.match(readme, /npm run p0:check/);
-  assert.match(infraReadme, /npm run p0:check/);
+  assert.match(readme, /pnpm run p0:check/);
+  assert.match(infraReadme, /pnpm run p0:check/);
   assert.match(infraReadme, /P0_REQUIRE_EXTERNAL_SMOKE=1/);
   assert.match(infraReadme, /真实 OpenAI、S3\/R2、Stripe、SMTP、第三方安全审核/);
 });
@@ -436,6 +440,7 @@ function productionReadyEnv() {
     DATA_STORE: "prisma",
     QUEUE_PROVIDER: "bullmq",
     STORAGE_PROVIDER: "s3",
+    FEATURE_PAYMENTS_ENABLED: "true",
     PAYMENT_PROVIDER: "stripe",
     MAILER_PROVIDER: "smtp",
     SAFETY_PROVIDER: "http",
@@ -476,6 +481,9 @@ function productionEnvNames() {
     "DATA_STORE",
     "QUEUE_PROVIDER",
     "STORAGE_PROVIDER",
+    "FEATURE_PAYMENTS_ENABLED",
+    "RESEND_FROM",
+    "RESEND_API_KEY",
     "PAYMENT_PROVIDER",
     "MAILER_PROVIDER",
     "SAFETY_PROVIDER",

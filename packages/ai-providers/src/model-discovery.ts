@@ -528,14 +528,12 @@ export class ImageModelDiscovery {
   private synchronizationState() {
     const { channels, enabled } = this.configuration();
     // 异步任务只持有地址与指纹，发送请求时再读取仍有效的凭据。
-    const targets = channels.map(
-      (channel): DiscoveryTarget => ({
-        name: channel.name,
-        baseUrl: channel.baseUrl,
-        fingerprint: fingerprint(channel),
-        temporary: channel.expiresAt !== undefined
-      })
-    );
+    const targets = channels.map((channel): DiscoveryTarget => ({
+      name: channel.name,
+      baseUrl: channel.baseUrl,
+      fingerprint: fingerprint(channel),
+      temporary: channel.expiresAt !== undefined
+    }));
     return { enabled, targets, signature: JSON.stringify([enabled, targets]) };
   }
 

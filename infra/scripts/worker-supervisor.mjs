@@ -145,7 +145,7 @@ function startWorker() {
 
   if (!existsSync(join(workerDir, "dist", "main.js"))) {
     supervisorLog(
-      "apps/worker/dist/main.js 不存在，请先构建：npm run build:packages && npm --workspace apps/worker run build。10s 后重试。"
+      "apps/worker/dist/main.js 不存在，请先构建：pnpm run build:packages && pnpm --filter ./apps/worker run build。10s 后重试。"
     );
     consecutiveFailures += 1;
     writeStatus({ state: "waiting-build" });

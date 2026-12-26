@@ -11,6 +11,7 @@ build
 .tmp/
 .tmp-test-store/
 .env
+.env.backup*
 .env.production
 .env.local
 .env.*.local

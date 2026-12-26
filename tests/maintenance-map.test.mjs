@@ -20,9 +20,9 @@ test("maintenance map and quick verification cover modular api routes", async ()
   assert.match(packageJson.scripts["verify:quick"], /apps\/web run typecheck/);
   assert.match(packageJson.scripts["verify:quick"], /tests\\?\/generation-state\.test\.mjs/);
   assert.match(packageJson.scripts["verify:quick"], /tests\\?\/api-route-modules\.test\.mjs/);
-  assert.match(ciWorkflow, /npm run docs:maintenance:check/);
+  assert.match(ciWorkflow, /pnpm run docs:maintenance:check/);
   assert.match(ciWorkflow, /services:\s+postgres:/);
-  assert.match(ciWorkflow, /npm --workspace packages\/database run prisma:migrate-deploy/);
+  assert.match(ciWorkflow, /pnpm --filter \.\/packages\/database run prisma:migrate-deploy/);
   assert.match(ciWorkflow, /PRISMA_STORE_TEST_DATABASE_URL:/);
 
   assert.match(maintenanceScript, /process\.argv\.includes\("--check"\)/);
@@ -35,9 +35,9 @@ test("root typecheck builds shared packages once before application no-emit chec
   const packageJson = JSON.parse(await readFile(join(root, "package.json"), "utf8"));
   const typecheckScript = packageJson.scripts.typecheck;
 
-  assert.match(typecheckScript, /^npm run build:packages && npm --workspace apps\/api run typecheck/);
-  assert.match(typecheckScript, /npm --workspace apps\/worker run typecheck/);
-  assert.match(typecheckScript, /npm --workspace apps\/web run typecheck$/);
+  assert.match(typecheckScript, /^pnpm run build:packages && pnpm --filter \.\/apps\/api run typecheck/);
+  assert.match(typecheckScript, /pnpm --filter \.\/apps\/worker run typecheck/);
+  assert.match(typecheckScript, /pnpm --filter \.\/apps\/web run typecheck$/);
   assert.doesNotMatch(typecheckScript, /packages\/shared run typecheck/);
   assert.doesNotMatch(typecheckScript, /packages\/database run typecheck/);
 });

@@ -1,5 +1,7 @@
 "use client";
 
+import { usePaymentsEnabled } from "../../components/PaymentAvailability";
+
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -76,6 +78,7 @@ function isExceptionalOrder(order: Order): order is ExceptionalOrder {
 }
 
 export default function AccountPage() {
+  const payments = usePaymentsEnabled();
   const router = useRouter();
   const [section, setSection] = useState<(typeof accountSections)[number]["id"]>("profile");
   const [loading, setLoading] = useState(true);
@@ -539,10 +542,12 @@ export default function AccountPage() {
                       ? `今日已签到 (+${checkinStatus.todayCredits ?? 0})`
                       : "每日签到 (30-80)"}
                 </button>
-                <Link className={workspacePrimaryButton} href="/pricing">
-                  充值积分
-                  <ArrowUpRight className="size-4" aria-hidden="true" />
-                </Link>
+                {payments && (
+                  <Link className={workspacePrimaryButton} href="/pricing">
+                    充值积分
+                    <ArrowUpRight className="size-4" aria-hidden="true" />
+                  </Link>
+                )}
               </div>
             </div>
             {account ? (
@@ -811,9 +816,9 @@ export default function AccountPage() {
                     <div className="mt-4">
                       <EmptyState
                         title={ledgerType === "ALL" ? "暂无积分流水" : "没有匹配的积分流水"}
-                        description="充值、生成扣减和退回都会形成流水记录。"
-                        actionLabel={ledgerType === "ALL" ? "查看积分套餐" : "清空筛选"}
-                        actionHref={ledgerType === "ALL" ? "/pricing" : undefined}
+                        description="积分获取、生成扣减和退回都会形成流水记录。"
+                        actionLabel={ledgerType === "ALL" ? (payments ? "查看积分套餐" : undefined) : "清空筛选"}
+                        actionHref={ledgerType === "ALL" && payments ? "/pricing" : undefined}
                         onAction={ledgerType === "ALL" ? undefined : () => setLedgerType("ALL")}
                       />
                     </div>

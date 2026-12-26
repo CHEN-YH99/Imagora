@@ -54,7 +54,16 @@ async function runStrictReleaseDrill() {
 }
 
 function checkExternalProviderSmoke() {
-  const requiredProviders = ["openai", "s3-or-r2", "stripe", "smtp", "http-safety"];
+  const payments = ["true", "1", "yes", "on", "enabled"].includes(
+    process.env.FEATURE_PAYMENTS_ENABLED?.trim().toLowerCase()
+  );
+  const requiredProviders = [
+    "openai",
+    "s3-or-r2",
+    ...(payments ? ["stripe"] : []),
+    process.env.MAILER_PROVIDER || "resend",
+    "http-safety"
+  ];
   const requireExternalSmoke = requireExternalSmokeFlag || booleanEnv("P0_REQUIRE_EXTERNAL_SMOKE", false);
   const externalSmokePassed = booleanEnv("P0_EXTERNAL_SMOKE_PASSED", false);
   const evidence = process.env.P0_EXTERNAL_SMOKE_EVIDENCE?.trim() ?? "";
@@ -64,7 +73,7 @@ function checkExternalProviderSmoke() {
     return {
       name: "external-provider-smoke",
       status: "fail",
-      message: "真实 OpenAI/S3/Stripe/SMTP/Safety 联调尚未提供验收证据。",
+      message: "已启用的外部服务联调尚未提供验收证据。",
       details: {
         requiredProviders,
         requiredEvidence:
@@ -89,7 +98,7 @@ function checkExternalProviderSmoke() {
   return {
     name: "external-provider-smoke",
     status: "manual",
-    message: "真实 OpenAI/S3/Stripe/SMTP/Safety 联调需要灰度环境和外部账号；本地 P0 只确认仓库内门禁。",
+    message: "已启用的外部服务联调需要灰度环境和外部账号；本地 P0 只确认仓库内门禁。",
     details: {
       requiredProviders,
       commands: externalSmokeCommands()
@@ -99,9 +108,9 @@ function checkExternalProviderSmoke() {
 
 function externalSmokeCommands() {
   return [
-    "API_BASE_URL=https://<gray-api> WEB_BASE_URL=https://<gray-web> SMOKE_MANAGE_SERVICES=0 npm run smoke",
-    "API_BASE_URL=https://<gray-api> LOAD_MANAGE_API=0 LOAD_FAILURE_RATE_MAX=0 npm run load:smoke",
-    "P0_REQUIRE_EXTERNAL_SMOKE=1 P0_EXTERNAL_SMOKE_PASSED=1 P0_EXTERNAL_SMOKE_EVIDENCE=<run-id-or-url> npm run p0:check"
+    "API_BASE_URL=https://<gray-api> WEB_BASE_URL=https://<gray-web> SMOKE_MANAGE_SERVICES=0 pnpm run smoke",
+    "API_BASE_URL=https://<gray-api> LOAD_MANAGE_API=0 LOAD_FAILURE_RATE_MAX=0 pnpm run load:smoke",
+    "P0_REQUIRE_EXTERNAL_SMOKE=1 P0_EXTERNAL_SMOKE_PASSED=1 P0_EXTERNAL_SMOKE_EVIDENCE=<run-id-or-url> pnpm run p0:check"
   ];
 }
 

@@ -1,6 +1,6 @@
 # Workspace 包地图
 
-> 自动生成文件。运行 `npm run docs:maintenance` 更新，不要手工编辑本目录内容。
+> 自动生成文件。运行 `pnpm run docs:maintenance` 更新，不要手工编辑本目录内容。
 
 | 包 | 版本 | 入口 | 源码入口 |
 | --- | --- | --- | --- |

@@ -3493,6 +3493,12 @@ async function setupApiMocks(page: Pick<Page, "route">, options: MockOptions = {
       await fulfillData(route, { imageId, deleted: true });
       return;
     }
+    if (method === "GET" && path === "/api/features") {
+      await fulfillData(route, {
+        features: { generation: true, payments: true, uploads: true, downloads: true }
+      });
+      return;
+    }
     if (method === "GET" && path === "/api/plans") {
       await fulfillData(route, { plans });
       return;

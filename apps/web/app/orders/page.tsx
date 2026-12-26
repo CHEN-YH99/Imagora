@@ -1,5 +1,7 @@
 "use client";
 
+import { usePaymentsEnabled } from "../../components/PaymentAvailability";
+
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { Suspense, useCallback, useEffect, useRef, useState } from "react";
@@ -18,7 +20,7 @@ import {
 
 const ORDER_SYNC_INTERVAL_MS = 5000;
 const title = "订单记录";
-const description = "查看订单状态、金额、支付渠道和创建时间，或继续支付未完成的订单。";
+const description = "查看订单状态、金额、支付渠道和创建时间。";
 const statuses = ["ALL", "PENDING", "PAID", "CLOSED", "CANCELED", "REFUNDED"] as const;
 const statusDescriptions: Record<Order["status"], string> = {
   PENDING: "订单待支付，付款确认后积分会自动到账。",
@@ -55,6 +57,7 @@ function OrdersLoading() {
 }
 
 function OrdersView() {
+  const payments = usePaymentsEnabled();
   const router = useRouter();
   const searchParams = useSearchParams();
   const [orders, setOrders] = useState<Order[] | null>(null);
@@ -117,7 +120,7 @@ function OrdersView() {
   const paid = searchParams.get("paid");
   const canceled = searchParams.get("canceled");
   useEffect(() => {
-    if (paid !== "1" && canceled !== "1") return;
+    if (!payments || (paid !== "1" && canceled !== "1")) return;
     setReturnNotice(
       paid === "1"
         ? { tone: "info", text: "支付完成回跳成功。我们正在等待支付平台回调，积分到账后会在订单列表显示已支付。" }
@@ -127,10 +130,10 @@ function OrdersView() {
     url.searchParams.delete("paid");
     url.searchParams.delete("canceled");
     router.replace(url.pathname + url.search, { scroll: false });
-  }, [paid, canceled, router]);
+  }, [paid, canceled, router, payments]);
 
   async function continuePay(order: Order) {
-    if (paymentInProgress.current) return;
+    if (!payments || paymentInProgress.current) return;
     paymentInProgress.current = true;
     setPayingOrderId(order.id);
     setMessage(null);
@@ -184,10 +187,12 @@ function OrdersView() {
             <RefreshCw className="size-4" aria-hidden="true" />
             {refreshing ? "刷新中..." : "刷新订单"}
           </button>
-          <Link className={workspacePrimaryButton} href="/pricing">
-            <Plus className="size-4" aria-hidden="true" />
-            购买积分
-          </Link>
+          {payments && (
+            <Link className={workspacePrimaryButton} href="/pricing">
+              <Plus className="size-4" aria-hidden="true" />
+              购买积分
+            </Link>
+          )}
         </>
       }
     >
@@ -286,9 +291,9 @@ function OrdersView() {
               ) : (
                 <EmptyState
                   title="暂无订单记录"
-                  description="购买积分或完成支付后，订单状态、金额、支付渠道和创建时间会显示在这里。"
-                  actionLabel="查看积分套餐"
-                  actionHref="/pricing"
+                  description="这里会显示历史订单的状态、金额、支付渠道和创建时间。"
+                  actionLabel={payments ? "查看积分套餐" : undefined}
+                  actionHref={payments ? "/pricing" : undefined}
                 />
               )}
             </div>
@@ -415,6 +420,7 @@ function OrderAction({
   payingOrderId: string | null;
   onPay(order: Order): Promise<void>;
 }) {
+  if (!usePaymentsEnabled()) return null;
   if (order.status === "PENDING") {
     return (
       <button

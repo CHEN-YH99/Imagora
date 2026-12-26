@@ -34,16 +34,25 @@ export function validateProductionConfig(options: ProductionConfigOptions): void
   requireProductionValue("S3_ACCESS_KEY_ID");
   requireProductionValue("S3_SECRET_ACCESS_KEY");
   requireProductionValue("S3_PUBLIC_BASE_URL");
-  requireProductionValue("STRIPE_SECRET_KEY");
-  requireProductionValue("STRIPE_WEBHOOK_SECRET");
-  requireProductionValue("STRIPE_SUCCESS_URL");
-  requireProductionValue("STRIPE_CANCEL_URL");
+  if (paymentsEnabled(true)) {
+    requireProductionSetting("PAYMENT_PROVIDER", "stripe");
+    requireProductionValue("STRIPE_SECRET_KEY");
+    requireProductionValue("STRIPE_WEBHOOK_SECRET");
+    requireProductionValue("STRIPE_SUCCESS_URL");
+    requireProductionValue("STRIPE_CANCEL_URL");
+  }
   requireProductionValue("SAFETY_TEXT_ENDPOINT");
   requireProductionValue("SAFETY_IMAGE_ENDPOINT");
-  requireProductionValue("SMTP_HOST");
-  requireProductionValue("SMTP_USER");
-  requireProductionValue("SMTP_PASSWORD");
-  requireProductionValue("SMTP_FROM");
+  requireProductionSetting("MAILER_PROVIDER", "smtp", "resend");
+  if (process.env.MAILER_PROVIDER === "resend") {
+    requireProductionValue("RESEND_API_KEY");
+    requireProductionValue("RESEND_FROM");
+  } else {
+    requireProductionValue("SMTP_HOST");
+    requireProductionValue("SMTP_USER");
+    requireProductionValue("SMTP_PASSWORD");
+    requireProductionValue("SMTP_FROM");
+  }
   if (!options.requireEmailVerification()) {
     throw new Error("Unsafe production config: REQUIRE_EMAIL_VERIFICATION must not be disabled in production");
   }
@@ -55,8 +64,6 @@ export function validateProductionConfig(options: ProductionConfigOptions): void
   assertProductionOpenAiGenerationConfig();
   requireProductionGenerationRunningTimeout();
   requireProductionSetting("STORAGE_PROVIDER", "s3", "r2");
-  requireProductionSetting("PAYMENT_PROVIDER", "stripe");
-  requireProductionSetting("MAILER_PROVIDER", "smtp");
   requireProductionSetting("SAFETY_PROVIDER", "http");
   requireProductionSetting("RATE_LIMIT_PROVIDER", "redis");
   requireProductionRuntimeStateProvider();
@@ -72,6 +79,11 @@ export function validateProductionConfig(options: ProductionConfigOptions): void
       "Unsafe production config: at least one alert channel is required (set ALERT_WEBHOOK_URL or ALERT_EMAIL_TO)"
     );
   }
+}
+
+export function paymentsEnabled(isProduction: boolean): boolean {
+  const flag = process.env.FEATURE_PAYMENTS_ENABLED?.trim().toLowerCase();
+  return flag === undefined ? !isProduction : ["true", "1", "yes", "on", "enabled"].includes(flag);
 }
 
 export function validateProductionImageChannels(isProduction: boolean): void {

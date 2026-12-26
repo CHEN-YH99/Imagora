@@ -22,8 +22,8 @@ Imagora 是一个**面向 C 端付费用户的 AI 出图 SaaS**，完整实现�
 - 会话保存在服务端；浏览器按账号和会话缓存输入草稿、参数及尚未确认的请求 ID。断线重发复用请求 ID，明确重试生成才创建新任务。
 - 同一会话同时只执行一轮。后续文本在服务端结合父轮描述，保存用户原话和最终提示词；清除引用后可独立创作。
 - 连续描述生成仍是文生图；当前 OpenAI provider 未接入真实原图编辑，不提供“修改指定图片”或未经实现的取消任务按钮。
-- PostgreSQL 部署须先应用仓库中所有待执行的 Prisma migration，再启动新版 API/Worker。使用目标部署环境执行 `npm --workspace packages/database run prisma:migrate-deploy`；JSON Store 自动兼容旧数据。不要用 `prisma migrate reset` 升级已有数据。
-- 验证入口：`npm test`、`npm run typecheck`、`npm run build`，以及 `npx playwright test tests/e2e/chat.spec.ts`。浏览器测试使用隔离接口数据，不产生真实生图费用。
+- PostgreSQL 部署须先应用仓库中所有待执行的 Prisma migration，再启动新版 API/Worker。使用目标部署环境执行 `pnpm --filter ./packages/database run prisma:migrate-deploy`；JSON Store 自动兼容旧数据。不要用 `prisma migrate reset` 升级已有数据。
+- 验证入口：`pnpm test`、`pnpm run typecheck`、`pnpm run build`，以及 `pnpm exec playwright test tests/e2e/chat.spec.ts`。浏览器测试使用隔离接口数据，不产生真实生图费用。
 
 ## 技术栈
 
@@ -70,7 +70,7 @@ imagora/
 
 ### 本地开发（零外部依赖，最快上手）
 
-clone 下来 `npm install` 后即可运行，无需 Postgres、Redis 或任何真实密钥：
+clone 下来 `pnpm install --frozen-lockfile` 后即可运行，无需 Postgres、Redis 或任何真实密钥：
 
 ```bash
 # 1. 克隆仓库
@@ -78,19 +78,19 @@ git clone https://github.com/CHEN-YH99/Imagora.git
 cd Imagora
 
 # 2. 安装依赖（workspaces 单体仓，根目录一次装全部子包）
-npm install
+pnpm install --frozen-lockfile
 
 # 3. 构建内部依赖包（shared/database 等是 api/web 的依赖，先编译一次）
-npm run build:packages
+pnpm run build:packages
 
 # 4. 生成本地环境变量文件，并配置仅供本机使用的管理员账号
 cp .env.example .env
 # 修改 IMAGORA_BOOTSTRAP_ADMIN_EMAIL 和 IMAGORA_BOOTSTRAP_ADMIN_PASSWORD
 
 # 5. 分别在三个终端启动三个服务
-npm run dev:api       # API 服务   -> http://127.0.0.1:4100
-npm run dev:web       # 前端        -> http://127.0.0.1:3100
-npm run dev:worker    # Worker 任务消费（出图靠它）
+pnpm run dev:api       # API 服务   -> http://127.0.0.1:4100
+pnpm run dev:web       # 前端        -> http://127.0.0.1:3100
+pnpm run dev:worker    # Worker 任务消费（出图靠它）
 ```
 
 打开 http://127.0.0.1:3100，使用以下本地管理员账号登录：
@@ -143,21 +143,21 @@ docker compose -f infra/docker-compose.yml up -d
 
 | 命令 | 说明 |
 |---|---|
-| `npm run dev` | 启动前端开发服务 |
-| `npm run dev:api` | 启动 API 开发服务 |
-| `npm run dev:worker` | 启动 Worker 开发服务 |
-| `npm run build` | 构建全部 |
-| `npm run typecheck` | 全量类型检查 |
-| `npm run test` | 运行集成测试 |
-| `npm run lint` | ESLint 检查 |
-| `npm run lint:fix` | ESLint 自动修复 |
-| `npm run format` | Prettier 格式化 |
-| `npm run format:check` | Prettier 检查 |
-| `npm run smoke` | 冒烟测试 |
-| `npm run p0:check` | P0 生产就绪检查 |
-| `npm run start` | 生产模式启动前端 |
-| `npm run start:api` | 生产模式启动 API |
-| `npm run start:worker` | 生产模式启动 Worker |
+| `pnpm run dev` | 启动前端开发服务 |
+| `pnpm run dev:api` | 启动 API 开发服务 |
+| `pnpm run dev:worker` | 启动 Worker 开发服务 |
+| `pnpm run build` | 构建全部 |
+| `pnpm run typecheck` | 全量类型检查 |
+| `pnpm run test` | 运行集成测试 |
+| `pnpm run lint` | ESLint 检查 |
+| `pnpm run lint:fix` | ESLint 自动修复 |
+| `pnpm run format` | Prettier 格式化 |
+| `pnpm run format:check` | Prettier 检查 |
+| `pnpm run smoke` | 冒烟测试 |
+| `pnpm run p0:check` | P0 生产就绪检查 |
+| `pnpm run start` | 生产模式启动前端 |
+| `pnpm run start:api` | 生产模式启动 API |
+| `pnpm run start:worker` | 生产模式启动 Worker |
 
 ## 环境变量
 
@@ -285,7 +285,7 @@ Worker <- Queue 消费任务
 |---|---|
 | [`docs/maintenance/00-项目总览.md`](docs/maintenance/00-项目总览.md) | 代码分层、模块责任、推荐阅读顺序 |
 | [`docs/maintenance/01`~`07`](docs/maintenance/) | 本地启动、认证、出图主链路、积分支付、存储预览、后台安全、问题排查 |
-| [`docs/maintenance/generated/`](docs/maintenance/generated/) | 自动生成地图：API 路由、Web 页面、包结构、环境变量（`npm run docs:maintenance` 更新） |
+| [`docs/maintenance/generated/`](docs/maintenance/generated/) | 自动生成地图：API 路由、Web 页面、包结构、环境变量（`pnpm run docs:maintenance` 更新） |
 | [`infra/README.md`](infra/README.md) | API 契约、错误码表、告警阈值、回滚与事故处置 runbook |
 | [`docs/生产部署与验证手册.md`](docs/生产部署与验证手册.md) | Docker Compose 生产形态部署与验证流程 |
 
@@ -318,7 +318,7 @@ docker compose -f infra/docker-compose.prod.yml build
 仓库内 P0 收口命令：
 
 ```bash
-npm run p0:check
+pnpm run p0:check
 ```
 
 它会强制执行生产配置、构建产物、备份恢复和灰度清单检查。真实 OpenAI、S3/R2、Stripe、SMTP、第三方安全审核必须在灰度环境拿真实账号与密钥再做 smoke，不能用本地 mock 结果冒充。
@@ -326,7 +326,7 @@ npm run p0:check
 最终灰度签收使用强制外部验收入口：
 
 ```bash
-npm run p0:check:external
+pnpm run p0:check:external
 ```
 
 这个命令要求 `P0_EXTERNAL_SMOKE_PASSED=1` 且 `P0_EXTERNAL_SMOKE_EVIDENCE` 指向灰度 smoke/load 运行记录。
@@ -335,10 +335,10 @@ npm run p0:check:external
 
 ```bash
 # 运行集成测试（需要先构建 packages 和 apps）
-npm run test
+pnpm run test
 
 # 冒烟测试
-npm run smoke
+pnpm run smoke
 ```
 
 ## License

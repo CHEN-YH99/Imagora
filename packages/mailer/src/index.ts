@@ -177,11 +177,46 @@ export class AliyunMailer implements Mailer {
   }
 }
 
+export class ResendMailer implements Mailer {
+  private readonly key = process.env.RESEND_API_KEY?.trim();
+  private readonly from = process.env.RESEND_FROM?.trim();
+
+  constructor() {
+    if (!this.key || !this.from) throw new Error("RESEND_API_KEY and RESEND_FROM are required");
+  }
+
+  async sendEmail(input: SendEmailInput): Promise<void> {
+    const to = parseRecipients(input.to);
+    if (!to.length) throw new Error("Email recipient is required");
+    const response = await fetch("https://api.resend.com/emails", {
+      method: "POST",
+      redirect: "error",
+      signal: AbortSignal.timeout(15_000),
+      headers: { Authorization: `Bearer ${this.key}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        from: this.from,
+        to,
+        subject: sanitizeHeader(input.subject),
+        html: input.html,
+        text: input.text ?? stripHtml(input.html)
+      })
+    });
+    // 不把上游响应正文写入日志，避免邮件内容和验证链接泄漏。
+    if (!response.ok) {
+      await response.body?.cancel();
+      throw new Error(`Resend delivery failed (HTTP ${response.status})`);
+    }
+    const result = (await response.json().catch(() => null)) as { id?: unknown } | null;
+    if (typeof result?.id !== "string" || !result.id) throw new Error("Resend did not return a message ID");
+  }
+}
+
 /**
  * 创建邮件服务实例
  * 根据环境变量 MAILER_PROVIDER 选择实现：
  * - "console" (默认): ConsoleMailer - 开发环境，输出到控制台
  * - "smtp": SmtpMailer - 使用 SMTP 发送
+ * - "resend": ResendMailer - 通过 HTTPS 发送
  */
 export function createMailer(): Mailer {
   const provider = process.env.MAILER_PROVIDER ?? "console";
@@ -191,8 +226,10 @@ export function createMailer(): Mailer {
       return new ConsoleMailer();
     case "smtp":
       return new SmtpMailer();
+    case "resend":
+      return new ResendMailer();
     default:
-      throw new Error(`Unknown MAILER_PROVIDER: ${provider}. Implemented providers: console, smtp`);
+      throw new Error(`Unknown MAILER_PROVIDER: ${provider}. Implemented providers: console, smtp, resend`);
   }
 }
 
