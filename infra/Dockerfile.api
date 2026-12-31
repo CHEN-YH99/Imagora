@@ -26,10 +26,13 @@ RUN corepack enable
 COPY --from=builder /app/package.json /app/pnpm-lock.yaml /app/pnpm-workspace.yaml ./
 COPY --from=builder /app/packages ./packages
 COPY --from=builder /app/apps/api/package.json ./apps/api/package.json
-RUN npm_config_registry="$NPM_REGISTRY" pnpm --filter ./apps/api... install --prod --frozen-lockfile
+# 运行阶段仅包含 API 和共享包，完整安装这些工作区的生产依赖，供预部署迁移使用。
+RUN npm_config_registry="$NPM_REGISTRY" pnpm install --prod --frozen-lockfile
 COPY --from=builder /app/apps/api/dist ./apps/api/dist
 RUN mkdir -p /data && chown -R node:node /data /app
 
 USER node
+ENV PATH="/app/packages/database/node_modules/.bin:/app/node_modules/.bin:$PATH"
+RUN prisma --version && prisma migrate deploy --help
 EXPOSE 4100
 CMD ["node", "apps/api/dist/main.js"]
