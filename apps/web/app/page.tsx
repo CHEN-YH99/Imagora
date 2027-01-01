@@ -12,7 +12,14 @@ export default function HomePage() {
         <div className="preview-stage" aria-hidden="true">
           {galleryItems.map((item) => (
             <div key={item.title} className="stage-card">
-              <Image src={item.image} alt="" fill unoptimized sizes="(max-width: 640px) 50vw, (max-width: 1024px) 33vw, 16vw" className="object-cover" />
+              <Image
+                src={item.image}
+                alt=""
+                fill
+                unoptimized
+                sizes="(max-width: 640px) 50vw, (max-width: 1024px) 33vw, 16vw"
+                className="object-cover"
+              />
             </div>
           ))}
         </div>
