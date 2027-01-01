@@ -4,42 +4,42 @@ export const galleryItems = [
     style: "电影写实",
     prompt: "雨夜赛博巷道，霓虹反射，35mm 电影镜头",
     cost: 16,
-    artClass: "art-cinematic"
+    image: "/images/showcase/neon-alley.webp"
   },
   {
     title: "陶瓷质感耳机",
     style: "产品摄影",
     prompt: "白瓷无线耳机，薄荷色光带，干净棚拍",
     cost: 14,
-    artClass: "art-product"
-  },
-  {
-    title: "太阳能信使",
-    style: "动漫插画",
-    prompt: "未来城市信使，明亮发光披风，动画封面",
-    cost: 12,
-    artClass: "art-anime"
+    image: "/images/showcase/ceramic-earbuds.webp"
   },
   {
     title: "音乐节主视觉",
     style: "海报设计",
     prompt: "音乐节主视觉，撞色几何，留出标题版位",
     cost: 18,
-    artClass: "art-poster"
+    image: "/images/showcase/festival-poster.webp"
+  },
+  {
+    title: "太阳能信使",
+    style: "动漫插画",
+    prompt: "未来城市信使，明亮发光披风，动画封面",
+    cost: 12,
+    image: "/images/showcase/solar-messenger.webp"
   },
   {
     title: "海岸创作室",
     style: "空间概念",
     prompt: "海边创作工作室，玻璃立面，晨光进入空间",
     cost: 16,
-    artClass: "art-architecture"
+    image: "/images/showcase/coastal-studio.webp"
   },
   {
     title: "创作流程图",
     style: "等距图形",
     prompt: "智能创作流程等距插图，节点清晰，活力配色",
     cost: 10,
-    artClass: "art-isometric"
+    image: "/images/showcase/creative-workflow.webp"
   }
 ];
 

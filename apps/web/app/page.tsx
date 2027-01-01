@@ -1,24 +1,19 @@
 import type { LucideIcon } from "lucide-react";
 import { Coins, Gauge, Moon, Palette, ShieldCheck } from "lucide-react";
+import Image from "next/image";
 import { HomeExperience } from "./home/HomeExperience";
 import { SectionHeading } from "./home/HomeSectionHeading";
-
-const stageClasses = [
-  "stage-cinematic",
-  "stage-product",
-  "stage-anime",
-  "stage-poster",
-  "stage-architecture",
-  "stage-isometric"
-];
+import { galleryItems } from "./home/homeContent";
 
 export default function HomePage() {
   return (
     <HomeExperience
       heroBackdrop={
         <div className="preview-stage" aria-hidden="true">
-          {stageClasses.map((cls) => (
-            <div key={cls} className={`stage-card ${cls}`} />
+          {galleryItems.map((item) => (
+            <div key={item.title} className="stage-card">
+              <Image src={item.image} alt="" fill unoptimized sizes="(max-width: 640px) 50vw, (max-width: 1024px) 33vw, 16vw" className="object-cover" />
+            </div>
           ))}
         </div>
       }
