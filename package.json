@@ -4,6 +4,7 @@
   "version": "0.1.0",
   "description": "Imagora AI image generation platform",
   "scripts": {
+    "prepare": "husky",
     "dev": "pnpm --filter ./apps/web run dev",
     "dev:web": "pnpm --filter ./apps/web run dev",
     "dev:api": "pnpm --filter ./apps/api run dev",
@@ -46,21 +47,26 @@
     "@opentelemetry/sdk-trace-node": "^2.12.2",
     "@playwright/test": "^1.61.1",
     "@prisma/instrumentation": "^6.19.3",
+    "@types/node": "^22.10.5",
     "esbuild": "0.28.1",
     "eslint": "^9.39.4",
     "eslint-config-prettier": "^9.1.2",
+    "husky": "^9.1.7",
+    "lint-staged": "^17.7.1",
     "next": "16.5.1",
     "prettier": "^3.8.4",
     "prisma": "6.19.3",
-    "typescript-eslint": "^8.75.0",
-    "@types/node": "^22.10.5",
-    "tsx": "^4.23.0",
     "sharp": "^0.35.5",
-    "zod": "^4.6.7",
-    "typescript": "^5.7.2"
+    "tsx": "^4.23.0",
+    "typescript": "^5.7.2",
+    "typescript-eslint": "^8.75.0",
+    "zod": "^4.6.7"
   },
   "dependencies": {
     "bullmq": "^6.9.1"
+  },
+  "lint-staged": {
+    "*.{ts,tsx,js,mjs,cjs,json,css}": "prettier --write"
   },
   "engines": {
     "node": "24.x"

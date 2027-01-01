@@ -17,3 +17,4 @@ overrides:
   postcss: 8.5.28
   deepmerge-ts: 8.0.2
   "@prisma/config>effect": 3.22.1
+  "minimatch@>=11.0.0 <11.0.25": 11.0.25

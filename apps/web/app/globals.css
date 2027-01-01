@@ -834,6 +834,7 @@ button {
 }
 
 .stage-card {
+  position: relative;
   min-height: clamp(10rem, 22vw, 22rem);
   border: 1px solid rgba(255, 255, 255, 0.16);
   border-radius: 1.4rem;

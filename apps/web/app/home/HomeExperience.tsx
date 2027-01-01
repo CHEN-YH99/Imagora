@@ -1,6 +1,7 @@
 "use client";
 
 import Link from "next/link";
+import Image from "next/image";
 import { useEffect, useState, type ReactNode } from "react";
 import {
   ArrowRight,
@@ -252,7 +253,16 @@ export function HomeExperience({ heroBackdrop, heroIntro, workflow, footer }: Pr
                 key={item.title}
                 className="group rounded-[1.35rem] border border-white/12 bg-white/7 p-3 transition-colors duration-200 hover:border-white/24 hover:bg-white/10"
               >
-                <div className={`gallery-art ${item.artClass}`} role="img" aria-label={`${item.title}预览`} />
+                <div className="gallery-art">
+                  <Image
+                    src={item.image}
+                    alt={`${item.title}预览`}
+                    fill
+                    unoptimized
+                    sizes="(max-width: 768px) 100vw, (max-width: 1280px) 50vw, 33vw"
+                    className="object-cover"
+                  />
+                </div>
                 <div className="space-y-4 p-3">
                   <div className="flex items-start justify-between gap-3">
                     <div className="min-w-0">
