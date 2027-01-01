@@ -62,7 +62,7 @@ function checkExternalProviderSmoke() {
     "s3-or-r2",
     ...(payments ? ["stripe"] : []),
     process.env.MAILER_PROVIDER || "resend",
-    "http-safety"
+    ...(process.env.SAFETY_PROVIDER?.trim() === "http" ? ["http-safety"] : [])
   ];
   const requireExternalSmoke = requireExternalSmokeFlag || booleanEnv("P0_REQUIRE_EXTERNAL_SMOKE", false);
   const externalSmokePassed = booleanEnv("P0_EXTERNAL_SMOKE_PASSED", false);

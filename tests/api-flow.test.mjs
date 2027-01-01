@@ -38,6 +38,30 @@ test("api and worker reject production demo seeding before connecting to storage
   }
 });
 
+test("api and worker only require safety endpoints for explicit http mode in production", async (t) => {
+  for (const entry of ["apps/api/dist/main.js", "apps/worker/dist/main.js"]) {
+    for (const [provider, expected] of [
+      ["local", /IMAGORA_SEED_DEMO_DATA must be disabled/],
+      ["http", /SAFETY_TEXT_ENDPOINT is required/],
+      ["", /SAFETY_PROVIDER is required/],
+      ["off", /SAFETY_PROVIDER must be http or local/]
+    ]) {
+      await t.test(entry + " " + JSON.stringify(provider), async () => {
+        // 让通过全部生产配置校验的进程在连接数据库前停下来。
+        const env = productionApiEnv({
+          SAFETY_PROVIDER: provider,
+          SAFETY_TEXT_ENDPOINT: "",
+          SAFETY_IMAGE_ENDPOINT: "",
+          IMAGORA_SEED_DEMO_DATA: "true"
+        });
+        const result = await runProcess(process.execPath, [entry], env);
+        assert.notEqual(result.code, 0);
+        assert.match(result.stderr, expected);
+      });
+    }
+  }
+});
+
 test("api rejects bearer session auth in production config", async () => {
   const env = productionApiEnv({ ALLOW_BEARER_SESSION_AUTH: "true" });
 
@@ -3152,7 +3176,7 @@ for (const storageProvider of ["inline", "filesystem"]) {
   });
 }
 
-test("api and worker complete generation with openai provider flow", async () => {
+test("api and worker complete generation via a relay without contacting external safety in local mode", async () => {
   const dir = await mkdtemp(join(tmpdir(), "imagora-api-openai-"));
   const port = 4700 + Math.floor(Math.random() * 400);
   const storePath = join(dir, "store.json");
@@ -3191,6 +3215,9 @@ test("api and worker complete generation with openai provider flow", async () =>
     ORDER_PENDING_TTL_MINUTES: "30",
     WORKER_POLL_INTERVAL_MS: "300",
     QUEUE_PROVIDER: "inline",
+    SAFETY_PROVIDER: "local",
+    SAFETY_TEXT_ENDPOINT: `http://127.0.0.1:${openAiServer.port}/moderate/text`,
+    SAFETY_IMAGE_ENDPOINT: `http://127.0.0.1:${openAiServer.port}/moderate/image`,
     IMAGE_PROVIDER_DEFAULT: "openai",
     IMAGE_MODEL_DEFAULT: "openai:gpt-image-2",
     OPENAI_API_KEY: "sk-test",
@@ -3215,7 +3242,7 @@ test("api and worker complete generation with openai provider flow", async () =>
       "/api/generation/tasks",
       {
         clientRequestId,
-        prompt: "A realistic product showcase on a white studio background",
+        prompt: "奥斯卡奖ask放假",
         style: "product_photography",
         aspectRatio: "1:1",
         quantity: 2,
@@ -3253,7 +3280,7 @@ test("api and worker complete generation with openai provider flow", async () =>
       assert.equal(body.output_format, "png");
       assert.equal(body.size, "1024x1024");
       assert.equal(body.quality, "medium");
-      assert.match(body.prompt, /A realistic product showcase/);
+      assert.match(body.prompt, /奥斯卡奖ask放假/);
       assert.match(body.prompt, /Style: product photography/);
       assert.match(body.prompt, /Aspect ratio: 1:1/);
     }
@@ -3991,6 +4018,7 @@ function productionApiEnv(overrides = {}) {
     DATABASE_URL: "postgresql://imagora:imagora@db.example:5432/imagora",
     REDIS_URL: "redis://redis.example:6379",
     OPENAI_API_KEY: "sk-test",
+    OPENAI_BASE_URL: "https://relay.example/v1",
     IMAGE_CHANNEL_CONFIG_KEY: "production-test-key-with-32-characters",
     S3_ENDPOINT: "https://s3.example",
     S3_BUCKET: "imagora",

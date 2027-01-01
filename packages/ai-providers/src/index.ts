@@ -25,6 +25,7 @@ import {
   type ChannelHealthStore
 } from "./channel-health.js";
 import {
+  assertRelayHost,
   hasConfiguredImageChannel,
   isPublicAddress,
   normalizeHostname,
@@ -959,7 +960,9 @@ export class OpenAiImageGenerationProvider implements ImageGenerationProvider {
                 ])
               )
             : JSON.stringify(body));
-      response = await fetch(resolveImageProtocolUrl(activeChannel.baseUrl, path, taskId), {
+      const endpoint = resolveImageProtocolUrl(activeChannel.baseUrl, path, taskId);
+      assertRelayHost(new URL(endpoint));
+      response = await fetch(endpoint, {
         method: queryPath ? "GET" : "POST",
         signal,
         redirect: "error",
@@ -1765,6 +1768,7 @@ export async function assertSafeOpenAiRemoteImageUrl(
 ): Promise<SafeRemoteImageTarget> {
   const allowInsecureLocalhost = Boolean(options.allowInsecureLocalhost);
   const url = normalizeFetchableOpenAiImageUrl(urlValue, allowInsecureLocalhost, options.allowedHosts, payload);
+  assertRelayHost(url);
   const hostname = normalizeHostname(url.hostname);
   const allowLocalTarget = allowInsecureLocalhost && isLocalHostname(hostname);
 
