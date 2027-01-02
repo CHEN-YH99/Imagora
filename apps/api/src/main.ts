@@ -1103,12 +1103,16 @@ function adjustCredits(
   amount: number,
   adminUserId: string,
   idempotencyKey: string,
-  remark: string
+  remark: string,
+  expectedBalance?: number
 ): boolean {
   if (data.creditLedgerEntries.some((entry) => entry.idempotencyKey === idempotencyKey)) {
     return false;
   }
   const account = mustFindCreditAccount(data, userId);
+  if (expectedBalance !== undefined && account.balance !== expectedBalance) {
+    throw new AppError("CONFLICT", "积分余额已变化，请核对最新余额后重新修改。", 409);
+  }
   if (amount < 0 && account.balance < Math.abs(amount)) {
     throw new AppError("INSUFFICIENT_CREDITS", "Credit balance is not enough", 402);
   }
@@ -1861,6 +1865,7 @@ function createRouteContext(): ApiRouteContext {
     planParamSchema,
     publicUser,
     quote,
+    removeGenerationTask: (taskId: string) => generationQueue.removeGenerationTask(taskId),
     randomUUID,
     readFile,
     recordLocalAlertNotifications,

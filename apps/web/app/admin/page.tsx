@@ -3,7 +3,7 @@
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { Suspense, useEffect, useMemo, useRef, useState } from "react";
 import { RefreshCw } from "lucide-react";
-import { AppFrame, ConfirmDialog, InlineNotice, Panel, ToastContainer } from "../../components/AppFrame";
+import { AppFrame, ConfirmDialog, InlineNotice, Panel } from "../../components/AppFrame";
 import { workspaceButton } from "../../components/WorkspacePage";
 import { toast } from "sonner";
 import {
@@ -55,6 +55,7 @@ import { AdminDetailDrawer } from "./components/AdminDetailDrawer";
 import { AdminFiltersPanel } from "./components/AdminFiltersPanel";
 import { AdminGenerationPanels } from "./components/AdminGenerationPanels";
 import { AdminModerationPanel } from "./components/AdminModerationPanel";
+import { AdminSiteAnnouncementPanel } from "./components/AdminSiteAnnouncementPanel";
 import { AdminImageModelsPanel } from "./components/AdminImageModelsPanel";
 import { AdminObservability } from "./components/AdminObservability";
 import { AdminOrdersPanel } from "./components/AdminOrdersPanel";
@@ -88,7 +89,9 @@ function AdminWorkspace() {
     adminSections.find((section) => section.id === searchParams.get("section")) ?? adminSections[0];
   const activeSection = activeSectionMeta.id;
   const usersActive = activeSection === "users";
-  const independentSection = usersActive || activeSection === "models" || activeSection === "invites";
+  const announcementActive = activeSection === "announcement";
+  const independentSection =
+    usersActive || activeSection === "models" || activeSection === "invites" || announcementActive;
   const [usersRevision, setUsersRevision] = useState(0);
   const [metrics, setMetrics] = useState<AdminMetrics | null>(null);
   const [operationalMetrics, setOperationalMetrics] = useState<AdminOperationalMetrics | null>(null);
@@ -211,7 +214,7 @@ function AdminWorkspace() {
   }, [selectedDetail]);
 
   useEffect(() => {
-    if (accessState !== "granted" || pathname !== "/admin" || usersActive) {
+    if (accessState !== "granted" || pathname !== "/admin" || usersActive || announcementActive) {
       return;
     }
     void load();
@@ -219,6 +222,7 @@ function AdminWorkspace() {
     accessState,
     pathname,
     usersActive,
+    announcementActive,
     taskStatusFilter,
     reviewOnly,
     safetyAppealStatusFilter,
@@ -680,17 +684,26 @@ function AdminWorkspace() {
     openConfirm({ kind: "user-role", userId: user.id, userEmail: user.email, nextRole });
   }
 
-  function requestCreditAdjustment(user: User) {
-    const draft = creditAdjustments[user.id] ?? { amount: "10", reason: "人工调整积分" };
-    const amount = Number(draft.amount);
-    if (!Number.isInteger(amount) || amount === 0 || draft.reason.trim().length < 3) {
+  function requestCreditAdjustment(user: User & { balance: number }, amount: number, reason?: string) {
+    if (!Number.isInteger(amount) || amount === 0 || (reason !== undefined && reason.trim().length < 3)) {
       setNotice({ tone: "danger", text: "积分调整必须填写非零整数金额和调整原因。" });
+      return;
+    }
+    if (amount < 0 && user.balance + amount < 0) {
+      setNotice({ tone: "danger", text: "扣减数量不能超过当前积分余额。" });
       return;
     }
     // 幂等键在发起时生成一次并绑定到本次确认，重复点击确认不会叠加扣加积分
     openConfirm(
-      { kind: "credit-adjust", userId: user.id, userEmail: user.email, amount, clientRequestId: crypto.randomUUID() },
-      draft.reason.trim()
+      {
+        kind: "credit-adjust",
+        userId: user.id,
+        userEmail: user.email,
+        expectedBalance: user.balance,
+        amount,
+        clientRequestId: crypto.randomUUID()
+      },
+      reason?.trim()
     );
   }
 
@@ -825,10 +838,19 @@ function AdminWorkspace() {
         }
         case "credit-adjust": {
           // 执行到此处说明 ConfirmDialog 已被确认，将确认结果透传后端，放行大额调整的二次确认闸门
-          await apiFetch<{ account: { balance: number } }>(`/api/admin/users/${confirmState.userId}/credits/adjust`, {
-            method: "POST",
-            body: { amount: confirmState.amount, reason, confirm: true, clientRequestId: confirmState.clientRequestId }
-          });
+          const { account } = await apiFetch<{ account: { balance: number } }>(
+            `/api/admin/users/${confirmState.userId}/credits/adjust`,
+            {
+              method: "POST",
+              body: {
+                amount: confirmState.amount,
+                expectedBalance: confirmState.expectedBalance,
+                reason,
+                confirm: true,
+                clientRequestId: confirmState.clientRequestId
+              }
+            }
+          );
           setCreditAdjustments((current) => ({
             ...current,
             [confirmState.userId]: { amount: "10", reason: "人工调整积分" }
@@ -836,7 +858,7 @@ function AdminWorkspace() {
           setUsersRevision((revision) => revision + 1);
           setNotice({
             tone: "success",
-            text: `${confirmState.userEmail} 的积分已调整 ${confirmState.amount > 0 ? `+${confirmState.amount}` : confirmState.amount}。`
+            text: `${confirmState.userEmail} 的积分余额已更新为 ${formatCredits(account.balance)}。`
           });
           break;
         }
@@ -960,7 +982,12 @@ function AdminWorkspace() {
       let errorTitle = "操作失败";
       let errorDescription = "管理员操作失败，请稍后重试。";
 
-      if (error instanceof ApiRequestError) {
+      if (confirmState.kind === "credit-adjust" && error instanceof ApiRequestError && error.code === "CONFLICT") {
+        resetConfirm();
+        setUsersRevision((revision) => revision + 1);
+        errorTitle = "积分余额已变化";
+        errorDescription = "本次修改未生效，请核对最新余额后重新修改。";
+      } else if (error instanceof ApiRequestError) {
         switch (error.code) {
           case "PROVIDER_REFUND_FAILED":
             errorTitle = "支付方退款失败";
@@ -989,7 +1016,10 @@ function AdminWorkspace() {
       } else if (error instanceof Error) {
         if (error.message.includes("网络") || error.message.includes("超时")) {
           errorTitle = "网络异常";
-          errorDescription = "请求超时或网络连接失败。退款可能已提交，请勿重复操作，刷新列表确认状态。";
+          errorDescription =
+            confirmState.kind === "credit-adjust"
+              ? "无法确认积分是否已调整，请刷新用户列表核对余额。"
+              : "请求超时或网络连接失败。退款可能已提交，请勿重复操作，刷新列表确认状态。";
         } else {
           errorDescription = error.message;
         }
@@ -1037,12 +1067,12 @@ function AdminWorkspace() {
           tone: "danger" as const
         };
       case "credit-adjust": {
-        const isLarge = Math.abs(confirmState.amount) >= LARGE_CREDIT_ADJUST_THRESHOLD;
+        const { amount, expectedBalance, userEmail } = confirmState;
+        const isLarge = Math.abs(amount) >= LARGE_CREDIT_ADJUST_THRESHOLD;
+        const change = `${amount > 0 ? "增加" : "扣减"} ${formatCredits(Math.abs(amount))}`;
         return {
           title: isLarge ? "确认大额积分调整？" : "确认调整用户积分？",
-          description: isLarge
-            ? `⚠️ 本次将调整 ${confirmState.amount > 0 ? `+${confirmState.amount}` : confirmState.amount} 积分，已达到大额阈值（${LARGE_CREDIT_ADJUST_THRESHOLD}）。请再次核对金额与 ${confirmState.userEmail}，确认无误后提交，账本会保留原因。`
-            : `${confirmState.userEmail} 将被调整 ${confirmState.amount > 0 ? `+${confirmState.amount}` : confirmState.amount} 积分，账本会保留原因。`,
+          description: `${userEmail} 的余额将从 ${formatCredits(expectedBalance)} 变为 ${formatCredits(expectedBalance + amount)}，本次${change}。请核对账号和余额，调整原因将记入积分流水。`,
           confirmLabel: isLarge ? "确认大额调整" : "确认调整",
           tone: "danger" as const
         };
@@ -1220,6 +1250,7 @@ function AdminWorkspace() {
                 {modelsVisited || activeSection === "models" ? <AdminImageModelsPanel /> : null}
               </section>
               {activeSection === "invites" ? <AdminInvitesPanel /> : null}
+              {announcementActive ? <AdminSiteAnnouncementPanel /> : null}
               <section hidden={activeSection !== "users"} className="admin-section" aria-label="用户管理">
                 <AdminUsersPanel
                   active={usersActive}
@@ -1358,8 +1389,6 @@ function AdminWorkspace() {
         onClose={() => setSelectedDetail(null)}
         onRequestRefund={requestOrderRefund}
       />
-
-      <ToastContainer />
     </AppFrame>
   );
 }

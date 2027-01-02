@@ -10,6 +10,13 @@ export type User = {
   lastLoginAt: string | null;
 };
 
+export type SiteAnnouncement = {
+  enabled: boolean;
+  title: string;
+  content: string;
+  updatedAt: string | null;
+};
+
 export type CaptchaChallenge = {
   captchaId: string;
   imageSvg: string;
@@ -89,6 +96,12 @@ export type Task = {
   completedAt: string | null;
   createdAt: string;
   updatedAt: string;
+};
+
+export type GenerationWaitEstimate = {
+  queuePosition: number | null;
+  sampleCount: number;
+  remainingWaitMinutes: { typical: number; slower: number } | null;
 };
 
 export type Conversation = {

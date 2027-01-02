@@ -1,7 +1,9 @@
 import { FilesystemObjectStorage } from "@imagora/storage";
+import { siteAnnouncementStore } from "@imagora/database";
 import type { ApiRouteApp, ApiRouteContext } from "./types.js";
 
 export function registerSystemRoutes(app: ApiRouteApp, context: ApiRouteContext): void {
+  const announcementStore = context.siteAnnouncementStore ?? siteAnnouncementStore;
   const {
     AppError,
     contentTypeForStorageKey,
@@ -21,6 +23,14 @@ export function registerSystemRoutes(app: ApiRouteApp, context: ApiRouteContext)
   }));
 
   app.get("/api/features", async (request) => envelope(request, { features: featureFlags() }));
+
+  app.get("/api/site-announcement", async (request, reply) => {
+    reply.header("Cache-Control", "no-store");
+    return envelope(request, { announcement: await announcementStore.read() });
+  });
+  app.addHook("onClose", async () => {
+    await announcementStore.close?.();
+  });
 
   // filesystem 存储模式下的文件回读：复刻 S3 signed URL 的私有 + 过期语义。
   // getSignedUrl 生成 /api/files/<key>?expiresAt=&signature=，这里校验 HMAC 与过期后回读磁盘文件。

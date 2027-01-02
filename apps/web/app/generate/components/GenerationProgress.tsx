@@ -2,9 +2,10 @@
 
 import { memo, useEffect, useRef, useState } from "react";
 import { Clock3 } from "lucide-react";
-import type { GeneratedImage, Task } from "../../../lib/api";
+import { apiFetch, type GeneratedImage, type GenerationWaitEstimate, type Task } from "../../../lib/api";
 import {
   isTerminalTaskStatus,
+  isGenerationProgressStale,
   resolveGenerationElapsedSeconds,
   resolveGenerationProgress,
   resolveImageProgressLabel,
@@ -21,6 +22,7 @@ export const GenerationTaskActivity = memo(function GenerationTaskActivity({
   quantity: number;
 }) {
   const [now, setNow] = useState<number | null>(null);
+  const [waitEstimate, setWaitEstimate] = useState<GenerationWaitEstimate | null>(null);
   const active = Boolean(task && !isTerminalTaskStatus(task.status));
   useEffect(() => {
     const update = () => setNow(Date.now());
@@ -34,8 +36,45 @@ export const GenerationTaskActivity = memo(function GenerationTaskActivity({
     };
   }, [task?.id, active]);
 
+  useEffect(() => {
+    if (!task || task.status !== "PENDING") {
+      setWaitEstimate(null);
+      return;
+    }
+
+    const controller = new AbortController();
+    let current = true;
+    let fetching = false;
+    setWaitEstimate(null);
+    const refresh = async () => {
+      if (fetching || document.visibilityState !== "visible") return;
+      fetching = true;
+      try {
+        const result = await apiFetch<GenerationWaitEstimate>(
+          `/api/generation/tasks/${encodeURIComponent(task.id)}/wait-estimate`,
+          { signal: controller.signal }
+        );
+        if (current) setWaitEstimate(result);
+      } catch {
+        // 估算不可用时保留队列状态，任务状态仍由实时任务流更新。
+      } finally {
+        fetching = false;
+      }
+    };
+    void refresh();
+    const interval = window.setInterval(() => void refresh(), 15_000);
+    document.addEventListener("visibilitychange", refresh);
+    return () => {
+      current = false;
+      controller.abort();
+      window.clearInterval(interval);
+      document.removeEventListener("visibilitychange", refresh);
+    };
+  }, [task?.id, task?.status]);
+
   const progress = resolveGenerationProgress(task, images, quantity);
   const seconds = now === null ? null : resolveGenerationElapsedSeconds(task, now);
+  const progressStale = now !== null && isGenerationProgressStale(task, now);
   const duration =
     seconds === null
       ? null
@@ -60,6 +99,31 @@ export const GenerationTaskActivity = memo(function GenerationTaskActivity({
         ) : null}
       </div>
       <p className="text-white/60">{progress.detail}</p>
+      {progressStale ? (
+        <p className="text-white/65" role="status">
+          模型暂时没有新的进度回报，仍在处理，任务没有失败。服务端状态和结果会自动更新。
+        </p>
+      ) : null}
+      {task?.status === "PENDING" && waitEstimate && (
+        <div className="flex flex-wrap gap-x-4 gap-y-1 text-white/75" aria-live="off">
+          {waitEstimate.queuePosition !== null && (
+            <span>
+              整体队列第 {waitEstimate.queuePosition} 位
+              {waitEstimate.queuePosition > 1
+                ? `，前面还有 ${waitEstimate.queuePosition - 1} 个任务`
+                : "，前面没有排队任务"}
+            </span>
+          )}
+          {waitEstimate.remainingWaitMinutes ? (
+            <span>
+              历史剩余等待中位数约 {waitEstimate.remainingWaitMinutes.typical} 分钟，P90 约{" "}
+              {waitEstimate.remainingWaitMinutes.slower} 分钟（{waitEstimate.sampleCount} 个同模型与线路样本）
+            </span>
+          ) : (
+            <span>排队中</span>
+          )}
+        </div>
+      )}
       {active ? (
         <p aria-live="polite" aria-atomic="true" className="flex flex-wrap gap-x-4 gap-y-1 tabular-nums text-white/75">
           <span>

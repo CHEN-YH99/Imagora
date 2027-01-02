@@ -4,7 +4,7 @@ import dynamic from "next/dynamic";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useParams, useRouter, useSearchParams } from "next/navigation";
 import { Archive, ArrowDown, Images, Menu, MessageSquare, Pencil, Sparkles, X } from "lucide-react";
-import { AppFrame, ToastContainer } from "../../components/AppFrame";
+import { AppFrame } from "../../components/AppFrame";
 import { GeneratedImageLightbox } from "../../components/GeneratedImagePreview";
 import { apiFetch, formatCredits, type Conversation, type GeneratedImage } from "../../lib/api";
 import { ChatComposer } from "./ChatComposer";
@@ -242,6 +242,14 @@ function Workspace({ conversationId, legacyTaskId }: { conversationId: string | 
                   onReuse={composer.reuse}
                   onEditImage={composer.editImage}
                   onRetry={(value) => void composer.submit(value)}
+                  onCancel={async (task) => {
+                    const result = await apiFetch<{ task: typeof task; balanceAfter: number }>(
+                      `/api/generation/tasks/${encodeURIComponent(task.id)}/cancel`,
+                      { method: "POST", body: {} }
+                    );
+                    session.applyTask({ task: result.task, images: [] });
+                    await session.refreshAccount();
+                  }}
                   onFill={composer.fillPrompt}
                   onResend={composer.resend}
                   busy={composer.active || composer.submitting}
@@ -405,7 +413,6 @@ function Workspace({ conversationId, legacyTaskId }: { conversationId: string | 
         </ChatDialog>
       )}
       <GeneratedImageLightbox image={preview} onClose={() => setPreview(null)} />
-      <ToastContainer />
     </AppFrame>
   );
 }

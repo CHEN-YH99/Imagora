@@ -12,7 +12,7 @@ const fullSizeImageUrl = `data:image/svg+xml,${encodeURIComponent(
 const captchaSvg =
   '<svg xmlns="http://www.w3.org/2000/svg" width="180" height="130"><rect width="180" height="130" fill="#f8fafc"/><rect x="66" y="42" width="48" height="48" rx="8" fill="#10b981"/></svg>';
 
-type GenerationOutcome = "success" | "failed" | "recoverAfterPollingError" | "historyCompletesAfterNavigation";
+type GenerationOutcome = "success" | "failed" | "historyCompletesAfterNavigation";
 
 type MockOptions = {
   generationOutcome?: GenerationOutcome;
@@ -1602,17 +1602,33 @@ test("生成任务覆盖创建、轮询、成功和失败状态", async ({ page 
 
 test("生成任务轮询短暂失败后无需刷新也会继续显示结果", async ({ page }) => {
   const completion = deferred();
-  const state = await setupApiMocks(page, {
-    generationOutcome: "recoverAfterPollingError",
-    completionGate: completion.promise
+  const state = await setupApiMocks(page);
+  let taskPolls = 0;
+  await page.route("**/api/generation/tasks/task-e2e", async (route) => {
+    taskPolls += 1;
+    if (taskPolls === 1) {
+      await fulfillError(route, "Temporary task polling failure", 503);
+      return;
+    }
+    await completion.promise;
+    const createdTask = state.tasks.find((task) => task.id === "task-e2e")!;
+    await fulfillData(route, {
+      task: { ...createdTask, status: "SUCCEEDED", completedAt: now, updatedAt: now },
+      images: [createGeneratedImage("image-e2e", "task-e2e")]
+    });
   });
 
   await page.goto("/generate");
   await page.getByRole("textbox", { name: "图片描述", exact: true }).fill("电影感茶杯广告图，薄荷色轮廓光");
+  const taskResponse = page.waitForResponse((response) => {
+    const request = response.request();
+    return request.method() === "POST" && new URL(request.url()).pathname === "/api/generation/tasks";
+  });
   await page.getByRole("button", { name: "发送生成" }).first().click();
+  await taskResponse;
+  await expect.poll(() => taskPolls).toBeGreaterThanOrEqual(2);
   await expect(page.getByRole("status", { name: "第 1 张图片正在生成" })).toBeVisible();
 
-  await expect.poll(() => state.generationTaskPolls).toBeGreaterThanOrEqual(2);
   completion.resolve();
   await expect(page.locator(".chat-image-card img")).toHaveCount(1, { timeout: 10_000 });
   await expect(page.locator(".chat-image-card img").first()).toBeVisible();
@@ -2391,18 +2407,20 @@ test("普通账户更换邮箱时分步输入，自动回填、取消与离开�
   });
   await page.goto("/account");
   const security = page.getByRole("button", { name: "账户安全" });
+  const securityPanel = page.getByRole("region", { name: "账户安全", exact: true });
   const edit = page.getByRole("button", { name: "修改邮箱" });
   const email = page.getByLabel("新邮箱地址");
   const password = page.getByLabel("更换邮箱时的当前密码");
   const next = page.getByRole("button", { name: "下一步" });
   const save = page.getByRole("button", { name: "更新邮箱" });
   await security.click();
+  await expect(securityPanel).toBeVisible();
   await expect(page.locator("header")).toContainText(creatorUser.email);
   await expect(page.locator("body")).not.toContainText(adminUser.email);
-  await expect(page.locator("input")).toHaveCount(0);
+  await expect(securityPanel.locator("input")).toHaveCount(0);
   await edit.click();
   await expect(email).toHaveValue("");
-  await expect(page.locator("input[type=password]")).toHaveCount(0);
+  await expect(securityPanel.locator("input[type=password]")).toHaveCount(0);
   // 模拟未聚焦时的表单回填，只使用虚构测试数据。
   await email.evaluate((field, value) => {
     const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
@@ -2439,7 +2457,7 @@ test("普通账户更换邮箱时分步输入，自动回填、取消与离开�
   await password.fill("test-current");
   await save.click();
   await expect(page.locator("header")).toContainText(replacement);
-  await expect(page.locator("input")).toHaveCount(0);
+  await expect(securityPanel.locator("input")).toHaveCount(0);
   expect(submitted).toBe(1);
 });
 
@@ -2659,6 +2677,71 @@ test("用户表格确认操作后刷新余额，末页变空后回退并保留�
   await expect(table).not.toContainText(creatorUser.email);
 });
 
+test("用户表格可直接修改普通用户、本人和其他管理员的余额并核对差额", async ({ page }) => {
+  await setupApiMocks(page);
+  const rows = [
+    { ...creatorUser, balance: 125 },
+    { ...adminUser, balance: 0 },
+    { ...adminUser, id: "second-admin", email: "second@imagora.test", balance: 88 }
+  ];
+  await page.route("**/api/admin/users?*", (route) => fulfillData(route, { users: rows, total: rows.length }));
+  await page.route("**/api/admin/users/*/credits/adjust", async (route) => {
+    const user = rows.find((row) => route.request().url().endsWith(`/${row.id}/credits/adjust`))!;
+    const body = route.request().postDataJSON();
+    expect(body).toMatchObject({ expectedBalance: user.balance, reason: "测试余额修改", confirm: true });
+    expect(body.clientRequestId).toBeTruthy();
+    user.balance += body.amount;
+    await fulfillData(route, { account: { balance: user.balance } });
+  });
+  await page.goto("/admin?section=users");
+  const table = page.getByRole("table", { name: "用户列表" });
+  const dialog = page.getByRole("dialog");
+  for (const [index, target] of [0, 1200, 99].entries()) {
+    const user = rows[index];
+    const row = table.getByRole("row").filter({ hasText: user.email });
+    await row.getByRole("button", { name: "修改余额" }).click();
+    const input = table.getByLabel("新余额");
+    const review = table.getByRole("button", { name: "下一步" });
+    if (index === 0) {
+      for (const invalid of ["", "-1", "1.5", "125", "100126"]) {
+        await input.fill(invalid);
+        await expect(review).toBeDisabled();
+      }
+    }
+    await input.fill(String(target));
+    await review.click();
+    const formatted = target.toLocaleString("zh-CN");
+    await expect(dialog).toContainText(`${user.email} 的余额将从 ${user.balance} 积分 变为 ${formatted} 积分`);
+    const confirm = dialog.getByRole("button", { name: target === 1200 ? "确认大额调整" : "确认调整" });
+    await expect(confirm).toBeDisabled();
+    await dialog.getByLabel("处理原因").fill("测试余额修改");
+    await confirm.click();
+    await expect(dialog).toBeHidden();
+    await expect(row.getByRole("cell", { name: formatted, exact: true })).toBeVisible();
+  }
+});
+
+test("用户表格修改余额遇到并发变动时刷新列表并要求重新核对", async ({ page }) => {
+  await setupApiMocks(page);
+  const user = { ...creatorUser, balance: 125 };
+  await page.route("**/api/admin/users?*", (route) => fulfillData(route, { users: [user], total: 1 }));
+  await page.route("**/api/admin/users/user-creator/credits/adjust", async (route) => {
+    user.balance = 115;
+    await route.fulfill({ status: 409, json: { error: { code: "CONFLICT", message: "积分余额已变化" } } });
+  });
+  await page.goto("/admin?section=users");
+  const table = page.getByRole("table", { name: "用户列表" });
+  await table.getByRole("button", { name: "修改余额" }).click();
+  await table.getByLabel("新余额").fill("150");
+  await table.getByRole("button", { name: "下一步" }).click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByLabel("处理原因").fill("测试并发修改");
+  await dialog.getByRole("button", { name: "确认调整" }).click();
+  await expect(dialog).toBeHidden();
+  await expect(table.getByRole("cell", { name: "115", exact: true })).toBeVisible();
+  await expect(page.getByText(/本次修改未生效/).first()).toBeVisible();
+});
+
 test("用户表格在窄屏上可以筛选和操作长邮箱账号", async ({ page }) => {
   await setupApiMocks(page);
   const user = {
@@ -2673,10 +2756,13 @@ test("用户表格在窄屏上可以筛选和操作长邮箱账号", async ({ pa
   const toggle = table.getByRole("button", { name: /^(管理|收起)$/ });
   const measureWidths = () =>
     table.evaluate((node) => ({ table: node.clientWidth, userColumn: node.querySelector("th")!.clientWidth }));
-  for (const width of [1440, 1024, 768, 375]) {
+  for (const width of [1440, 1024, 768, 375, 320]) {
     await page.setViewportSize({ width, height: 850 });
     if ((await toggle.getAttribute("aria-expanded")) === "true") await toggle.click();
     const widthsBeforeExpand = await measureWidths();
+    await table.getByRole("button", { name: "修改余额" }).click();
+    await expect(table.getByLabel("新余额")).toBeFocused();
+    await expect.poll(measureWidths).toEqual(widthsBeforeExpand);
     await toggle.click();
     await expect(table.getByRole("button", { name: "调整积分" })).toBeVisible();
     await expect.poll(measureWidths).toEqual(widthsBeforeExpand);
@@ -2685,6 +2771,13 @@ test("用户表格在窄屏上可以筛选和操作长邮箱账号", async ({ pa
       .poll(() => table.evaluate((node) => node.parentElement!.scrollWidth <= node.parentElement!.clientWidth))
       .toBe(true);
   }
+  await table.getByRole("button", { name: "修改余额" }).click();
+  await table.getByLabel("新余额").fill("200");
+  await table.getByRole("button", { name: "下一步" }).click();
+  const review = page.getByRole("dialog");
+  await expect(review).toContainText(user.email);
+  expect(await review.evaluate((node) => node.scrollWidth <= node.clientWidth)).toBe(true);
+  await review.getByRole("button", { name: "取消" }).click();
   await page.getByLabel("用户排序").selectOption("balance:asc");
   await expect(table.getByRole("button", { name: "管理", exact: true })).toBeVisible();
   await table.getByRole("button", { name: "详情" }).click();
@@ -3359,14 +3452,6 @@ async function setupApiMocks(page: Pick<Page, "route">, options: MockOptions = {
     if (method === "GET" && /^\/api\/generation\/tasks\/[^/]+$/.test(path)) {
       state.generationTaskPolls += 1;
       const taskId = path.split("/").at(-1) ?? "task-e2e";
-      if (
-        taskId === "task-e2e" &&
-        generationOutcome === "recoverAfterPollingError" &&
-        state.generationTaskPolls === 1
-      ) {
-        await fulfillError(route, "Temporary task polling failure", 503);
-        return;
-      }
       if (taskId === "task-failed" || generationOutcome === "failed") {
         const failed = {
           ...createTask(taskId, "触发失败场景的广告图", state.generationTaskPolls > 1 ? "FAILED" : "RUNNING"),

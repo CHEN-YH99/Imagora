@@ -40,7 +40,8 @@ import { createObjectStorage } from "../packages/storage/dist/index.js";
 import {
   DEFAULT_PENDING_TASK_TIMEOUT_MS,
   DEFAULT_RUNNING_TASK_TIMEOUT_MS,
-  checkPromptSafety
+  checkPromptSafety,
+  generationFailure
 } from "../packages/shared/dist/index.js";
 
 const onePixelPngBase64 =
@@ -1914,6 +1915,13 @@ test("http safety provider sends uncertain provider failures to manual review", 
 test("default pending generation timeout is not shorter than the running timeout", () => {
   assert.equal(DEFAULT_PENDING_TASK_TIMEOUT_MS, DEFAULT_RUNNING_TASK_TIMEOUT_MS);
   assert.ok(DEFAULT_PENDING_TASK_TIMEOUT_MS >= 30 * 60 * 1000);
+});
+
+test("user-canceled generation tasks preserve the cancellation code and refund message", () => {
+  assert.deepEqual(generationFailure("USER_CANCELED"), {
+    code: "USER_CANCELED",
+    message: "已取消排队，本次扣除的积分已退回。"
+  });
 });
 
 test("createSafetyProvider resolves configured http third-party provider", () => {

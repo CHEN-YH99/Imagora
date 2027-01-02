@@ -38,6 +38,7 @@ test("generation view state helper resolves visible states and placeholder count
       resolveGenerationViewState,
       resolveGenerationProgress,
       resolveGenerationElapsedSeconds,
+      isGenerationProgressStale,
       resolveImageProgressStages,
       resolveImageProgressLabel,
       resolveProcessingPlaceholderCount
@@ -194,6 +195,12 @@ test("generation view state helper resolves visible states and placeholder count
     assert.equal(resolveGenerationElapsedSeconds(liveTask, start), null);
     assert.equal(resolveGenerationElapsedSeconds({ ...liveTask, startedAt: baseTask.createdAt, status: "SUCCEEDED", completedAt: "2026-07-13T00:00:12.000Z" }, start + 90_000), 12);
     assert.equal(resolveGenerationElapsedSeconds({ ...liveTask, startedAt: baseTask.createdAt, status: "FAILED", completedAt: "2026-07-13T00:00:12.000Z" }, start + 90_000), 12);
+    assert.equal(isGenerationProgressStale(liveTask, start + 59_999), false);
+    assert.equal(isGenerationProgressStale(liveTask, start + 60_000), true);
+    assert.equal(isGenerationProgressStale({ ...liveTask, status: "SUCCEEDED" }, start + 120_000), false);
+    assert.equal(isGenerationProgressStale({ ...liveTask, progress: undefined }, start + 120_000), false);
+    assert.equal(isGenerationProgressStale({ ...liveTask, progress: { ...liveProgress, updatedAt: "invalid" } }, start + 120_000), false);
+    assert.equal(isGenerationProgressStale(liveTask, start - 1_000), false);
     const newerTask = { ...baseTask, progress: { ...liveProgress, generatedImages: 2 }, updatedAt: "2026-09-24T12:00:02.000Z" };
     const newerState = { ...workspaceState, task: newerTask };
     const staleUpdate = generationWorkspaceReducer(newerState, {

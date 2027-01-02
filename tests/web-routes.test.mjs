@@ -499,6 +499,16 @@ test("generation turns surface actual failures and refunds while background reco
   assert.match(worker, /NO_IMAGES_DELIVERED/);
 });
 
+test("chat only offers queue cancellation for pending tasks and applies the server result", async () => {
+  const turn = await readFile(join(root, "apps/web/app/chat/GenerationTurn.tsx"), "utf8");
+  const workspace = await readFile(join(root, "apps/web/app/chat/ChatWorkspace.tsx"), "utf8");
+  assert.match(turn, /task\.status === "PENDING" &&/);
+  assert.match(turn, /取消排队/);
+  assert.match(workspace, /\/api\/generation\/tasks\/\$\{encodeURIComponent\(task\.id\)\}\/cancel/);
+  assert.match(workspace, /session\.applyTask\(\{ task: result\.task, images: \[\] \}\)/);
+  assert.match(workspace, /await session\.refreshAccount\(\)/);
+});
+
 test("each chat turn owns its real progress and proportional placeholders", async () => {
   const turn = await readFile(join(root, "apps/web/app/chat/GenerationTurn.tsx"), "utf8");
   const progress = await readFile(join(root, "apps/web/app/generate/components/GenerationProgress.tsx"), "utf8");

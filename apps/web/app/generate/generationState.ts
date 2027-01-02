@@ -141,6 +141,12 @@ export function resolveGenerationElapsedSeconds(task: Task | null, now: number):
   return Math.max(0, Math.floor((end - start) / 1000));
 }
 
+export function isGenerationProgressStale(task: Task | null, now: number, staleAfterSeconds = 60): boolean {
+  if (task?.status !== "RUNNING" || !task.progress?.updatedAt) return false;
+  const lastProgressAt = Date.parse(task.progress.updatedAt);
+  return Number.isFinite(lastProgressAt) && now - lastProgressAt >= staleAfterSeconds * 1000;
+}
+
 export function resolveImageProgressLabel(task: Task | null, index: number): string {
   if (!task) return "正在提交任务";
   if (task.status === "PENDING") return "排队等待";

@@ -26,7 +26,7 @@ type AdminUsersPanelProps = {
   onOpenDetail(userId: string): void;
   onRequestRoleChange(user: User): void;
   onRequestStatusChange(user: User): void;
-  onRequestCreditAdjustment(user: User): void;
+  onRequestCreditAdjustment(user: UserRow, amount: number, reason?: string): void;
   onRefresh(): void;
 };
 
@@ -69,7 +69,7 @@ export function AdminUsersPanel(props: AdminUsersPanelProps) {
   const [query, setQuery] = useState(initialQuery);
   const [result, setResult] = useState<UserPage | null>(null);
   const [error, setError] = useState(false);
-  const [expandedId, setExpandedId] = useState<string | null>(null);
+  const [expandedRow, setExpandedRow] = useState<{ id: string; mode: "manage" | "balance" } | null>(null);
   const tableRegion = useRef<HTMLDivElement>(null);
   const lastSearch = useRef("");
   const { search, role, status, emailVerified, sortBy, direction, page, limit } = query;
@@ -81,7 +81,7 @@ export function AdminUsersPanel(props: AdminUsersPanelProps) {
     if (!active) return;
     const controller = new AbortController();
     const { signal } = controller;
-    setExpandedId(null);
+    setExpandedRow(null);
     setError(false);
     setResult(null);
     const timer = window.setTimeout(
@@ -250,11 +250,11 @@ export function AdminUsersPanel(props: AdminUsersPanelProps) {
           <tbody>
             {result?.users.map((user) => {
               const self = user.id === currentAdminId;
-              const expanded = expandedId === user.id;
+              const mode = expandedRow?.id === user.id ? expandedRow.mode : null;
               const verification = user.emailVerifiedAt ? "已验证" : "未验证";
               return (
                 <Fragment key={user.id}>
-                  <tr className="user-row" data-expanded={expanded}>
+                  <tr className="user-row" data-expanded={Boolean(mode)}>
                     <th scope="row">
                       <div className="flex items-center gap-2">
                         <span className="truncate font-medium" title={user.nickname}>
@@ -288,23 +288,34 @@ export function AdminUsersPanel(props: AdminUsersPanelProps) {
                       <UserTime value={user.lastLoginAt} />
                     </td>
                     <td className="user-actions">
+                      <button
+                        type="button"
+                        aria-expanded={mode === "balance"}
+                        onClick={() => setExpandedRow(mode === "balance" ? null : { id: user.id, mode: "balance" })}
+                      >
+                        修改余额
+                      </button>
                       <button type="button" onClick={() => props.onOpenDetail(user.id)}>
                         详情
                       </button>
                       <button
                         type="button"
-                        aria-expanded={expanded}
-                        onClick={() => setExpandedId(expanded ? null : user.id)}
+                        aria-expanded={mode === "manage"}
+                        onClick={() => setExpandedRow(mode === "manage" ? null : { id: user.id, mode: "manage" })}
                       >
-                        {expanded ? "收起" : "管理"}
+                        {mode === "manage" ? "收起" : "管理"}
                         <ChevronDown size={13} aria-hidden="true" />
                       </button>
                     </td>
                   </tr>
-                  {expanded && (
+                  {mode && (
                     <tr>
                       <td colSpan={8}>
-                        <UserActions user={user} panel={props} />
+                        {mode === "balance" ? (
+                          <BalanceEditor user={user} onReview={props.onRequestCreditAdjustment} />
+                        ) : (
+                          <UserActions user={user} panel={props} />
+                        )}
                       </td>
                     </tr>
                   )}
@@ -337,8 +348,57 @@ export function AdminUsersPanel(props: AdminUsersPanelProps) {
   );
 }
 
+function BalanceEditor({
+  user,
+  onReview
+}: {
+  user: UserRow;
+  onReview: AdminUsersPanelProps["onRequestCreditAdjustment"];
+}) {
+  const [value, setValue] = useState("");
+  const target = Number(value);
+  const amount = target - user.balance;
+  const error =
+    !Number.isSafeInteger(target) || target < 0
+      ? "请输入非负整数"
+      : Math.abs(amount) > 100000
+        ? "单次最多增减 100,000 积分"
+        : amount === 0
+          ? "新余额与当前余额相同"
+          : "";
+  return (
+    <form
+      className="user-credits"
+      onSubmit={(event) => {
+        event.preventDefault();
+        if (value && !error) onReview(user, amount);
+      }}
+    >
+      <Field label="新余额">
+        <input
+          autoFocus
+          className="scroll-mb-16"
+          required
+          type="number"
+          min={0}
+          step={1}
+          value={value}
+          onChange={(event) => setValue(event.target.value)}
+        />
+      </Field>
+      <p className="user-muted flex min-h-10 items-center" role="status">
+        当前余额 {user.balance.toLocaleString("zh-CN")} 积分
+        {value && ` · ${error || `将${amount > 0 ? "增加" : "扣减"} ${Math.abs(amount).toLocaleString("zh-CN")} 积分`}`}
+      </p>
+      <button type="submit" className="user-button text-mint" disabled={!value || Boolean(error)}>
+        下一步
+      </button>
+    </form>
+  );
+}
+
 function UserActions({ user, panel }: { user: UserRow; panel: AdminUsersPanelProps }) {
-  const draft = panel.creditAdjustments[user.id];
+  const draft = panel.creditAdjustments[user.id] ?? { amount: "10", reason: "人工调整积分" };
   const isAdmin = user.role === "ADMIN";
   return (
     <div className="grid gap-3">
@@ -386,36 +446,37 @@ function UserActions({ user, panel }: { user: UserRow; panel: AdminUsersPanelPro
           最近登录 <UserTime value={user.lastLoginAt} />
         </span>
       </div>
-      {!isAdmin && (
-        <form
-          className="user-credits"
-          onSubmit={(event) => {
-            event.preventDefault();
-            panel.onRequestCreditAdjustment(user);
-          }}
-        >
-          <Field label="调整数量">
-            <input
-              type="number"
-              required
-              step={1}
-              value={draft?.amount ?? "10"}
-              onChange={(event) => panel.onUpdateCreditDraft(user.id, { amount: event.target.value })}
-            />
-          </Field>
-          <Field label="调整原因">
-            <input
-              required
-              minLength={3}
-              value={draft?.reason ?? "人工调整积分"}
-              onChange={(event) => panel.onUpdateCreditDraft(user.id, { reason: event.target.value })}
-            />
-          </Field>
-          <button type="submit" className="user-button text-mint">
-            调整积分
-          </button>
-        </form>
-      )}
+      <form
+        className="user-credits"
+        onSubmit={(event) => {
+          event.preventDefault();
+          panel.onRequestCreditAdjustment(user, Number(draft.amount), draft.reason);
+        }}
+      >
+        <Field label="调整数量">
+          <input
+            type="number"
+            required
+            step={1}
+            min={-100000}
+            max={100000}
+            value={draft.amount}
+            onChange={(event) => panel.onUpdateCreditDraft(user.id, { amount: event.target.value })}
+          />
+        </Field>
+        <Field label="调整原因">
+          <input
+            required
+            minLength={3}
+            maxLength={240}
+            value={draft.reason}
+            onChange={(event) => panel.onUpdateCreditDraft(user.id, { reason: event.target.value })}
+          />
+        </Field>
+        <button type="submit" className="user-button text-mint">
+          调整积分
+        </button>
+      </form>
     </div>
   );
 }

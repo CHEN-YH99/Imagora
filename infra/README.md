@@ -348,6 +348,14 @@ Never delete the PostgreSQL volume or JSON store during rollback. Data rollback 
 
 ## Database Migration Notes
 
+生产环境使用 Prisma/PostgreSQL 时，先将 `DATABASE_URL` 指向目标数据库，再把已提交的迁移作为一次性发布步骤执行。此步骤应在 API 启动前完成，API 启动本身不会自动应用迁移：
+
+```bash
+pnpm --filter ./packages/database run prisma:migrate-deploy
+```
+
+本地性能测试库也使用该迁移命令。不要在生产环境用 `prisma:push` 代替已提交的迁移。
+
 For Prisma checkpoints:
 
 ```bash

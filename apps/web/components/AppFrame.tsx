@@ -5,7 +5,7 @@ import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import { useEffect, useId, useState } from "react";
 import { LogOut, Sparkles } from "lucide-react";
-import { Toaster } from "sonner";
+import { GenerationReminderSettings } from "./GenerationReminderSettings";
 import {
   formatStatusLabel,
   getCurrentUser,
@@ -179,6 +179,7 @@ export function AppFrame({
             ) : user ? (
               <>
                 <span className="min-w-0 truncate">{user.email}</span>
+                <GenerationReminderSettings />
                 <button
                   type="button"
                   onClick={requestLogout}
@@ -347,23 +348,6 @@ export function InlineNotice({
   );
 }
 
-export function ToastContainer() {
-  return (
-    <Toaster
-      position="top-right"
-      toastOptions={{
-        className: "!border-white/12 !bg-ink/95 !backdrop-blur-xl !text-white !shadow-2xl",
-        style: {
-          borderRadius: "1rem",
-          padding: "1rem"
-        },
-        duration: 4000
-      }}
-      theme="dark"
-    />
-  );
-}
-
 export function EmptyState({
   title,
   description,
@@ -461,7 +445,7 @@ export function ConfirmDialog({
         <h2 className="text-lg font-semibold text-white" id={titleId}>
           {title}
         </h2>
-        <p className="mt-2 text-sm leading-6 text-white/66" id={descriptionId}>
+        <p className="mt-2 break-words text-sm leading-6 text-white/66" id={descriptionId}>
           {description}
         </p>
         {children ? <div className="mt-4">{children}</div> : null}

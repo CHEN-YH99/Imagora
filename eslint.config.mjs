@@ -6,6 +6,7 @@ export default tseslint.config(
   {
     ignores: [
       ".tmp/**",
+      ".local-dev-logs/**",
       "**/dist/**",
       "**/.next/**",
       "**/node_modules/**",
@@ -56,7 +57,8 @@ export default tseslint.config(
         clearInterval: "readonly",
         URL: "readonly",
         URLSearchParams: "readonly",
-        Response: "readonly"
+        Response: "readonly",
+        structuredClone: "readonly"
       }
     },
     rules: {

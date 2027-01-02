@@ -319,6 +319,7 @@ async function fixture(t) {
     resolveGenerationProviderSelection: () => ({ model: "mock:default" }),
     quote: () => {},
     enqueueGenerationTask: async () => {},
+    removeGenerationTask: async () => false,
     uploadBodyLimitBytes: () => 1024,
     idParamSchema: z.object({ taskId: z.string() }),
     taskQuerySchema,

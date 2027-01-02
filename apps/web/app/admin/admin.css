@@ -668,7 +668,7 @@
   display: block;
 }
 .user-actions {
-  width: 130px;
+  width: 202px;
   text-align: right;
   white-space: nowrap;
 }
@@ -766,7 +766,7 @@
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
   .user-filters .user-button,
-  .user-credits label:nth-child(2) {
+  .user-credits > :nth-child(2) {
     grid-column: 1/-1;
   }
   .user-credits button {
@@ -784,6 +784,10 @@
   }
   .user-actions {
     width: 111px;
+    white-space: normal;
+  }
+  .user-actions button:first-child {
+    width: 100%;
   }
   .user-actions button {
     padding-inline: 5px;
@@ -796,8 +800,7 @@
 }
 @container (max-width: 380px) {
   .user-actions {
-    width: 70px;
-    white-space: normal;
+    width: 76px;
     text-align: center;
   }
   .user-actions button {
