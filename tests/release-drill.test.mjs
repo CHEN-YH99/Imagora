@@ -177,11 +177,30 @@ test("release drill reports external configuration gaps without printing secret 
   assert.match(result.stdout, /production-config/);
   const productionConfig = summary.checks.find((check) => check.name === "production-config");
   assert.equal(productionConfig.status, "warn");
-  assert.match(productionConfig.details.join("\n"), /SAFETY_PROVIDER must be http/);
+  assert.match(productionConfig.details.join("\n"), /SAFETY_PROVIDER must be http or local/);
   assert.match(productionConfig.details.join("\n"), /MAILER_PROVIDER must be smtp/);
-  assert.match(productionConfig.details.join("\n"), /SAFETY_TEXT_ENDPOINT is missing or placeholder/);
+  assert.doesNotMatch(productionConfig.details.join("\n"), /SAFETY_(TEXT|IMAGE)_ENDPOINT/);
   assert.match(productionConfig.details.join("\n"), /SMTP_HOST is missing or placeholder/);
   assert.doesNotMatch(result.stdout, /sk_live_|whsec_|OPENAI_API_KEY=/);
+});
+
+test("local rules need no external moderation checks, while http needs both endpoints", async () => {
+  const env = {
+    ...productionReadyEnv(),
+    RELEASE_DRILL_ARTIFACT_ROOT: await createFakeBuildArtifacts(),
+    P0_REQUIRE_EXTERNAL_SMOKE: "0",
+    SAFETY_TEXT_ENDPOINT: "",
+    SAFETY_IMAGE_ENDPOINT: ""
+  };
+  const local = await runNodeScript("infra/scripts/p0-readiness.mjs", [], { ...env, SAFETY_PROVIDER: "local" });
+  assert.equal(local.code, 0, local.stdout);
+  const smoke = JSON.parse(local.stdout).checks.find((check) => check.name === "external-provider-smoke");
+  assert.deepEqual(smoke.details.requiredProviders, ["openai", "s3-or-r2", "stripe", "smtp"]);
+
+  const http = await runNodeScript("infra/scripts/p0-readiness.mjs", [], { ...env, SAFETY_PROVIDER: "http" });
+  assert.equal(http.code, 1);
+  assert.match(http.stdout, /SAFETY_TEXT_ENDPOINT is missing or placeholder/);
+  assert.match(http.stdout, /SAFETY_IMAGE_ENDPOINT is missing or placeholder/);
 });
 
 test("release drill treats replacement placeholders as missing production secrets", async () => {
@@ -235,7 +254,7 @@ test("p0 readiness command fails safely on missing production providers without 
     STORAGE_PROVIDER: "inline",
     PAYMENT_PROVIDER: "mock",
     MAILER_PROVIDER: "console",
-    SAFETY_PROVIDER: "local",
+    SAFETY_PROVIDER: "off",
     RATE_LIMIT_PROVIDER: "memory",
     SESSION_COOKIE_SECURE: "false",
     OPENAI_API_KEY: "sk_live_should_not_print",
@@ -250,7 +269,7 @@ test("p0 readiness command fails safely on missing production providers without 
   const releaseDrill = summary.checks.find((check) => check.name === "strict-release-drill");
   assert.equal(releaseDrill.status, "fail");
   assert.match(JSON.stringify(releaseDrill.details), /DATA_STORE must be prisma/);
-  assert.match(JSON.stringify(releaseDrill.details), /SAFETY_PROVIDER must be http/);
+  assert.match(JSON.stringify(releaseDrill.details), /SAFETY_PROVIDER must be http or local/);
   assert.doesNotMatch(result.stdout, /sk_live_should_not_print|whsec_should_not_print|OPENAI_API_KEY=/);
 });
 
@@ -397,10 +416,16 @@ test("p2 runtime Dockerfiles install production dependencies without copying bui
   for (const dockerfile of dockerfiles) {
     const content = await readFile(dockerfile.path, "utf8");
     assert.doesNotMatch(content, /COPY --from=builder \/app\/node_modules \.\/node_modules/);
-    assert.match(
-      content,
-      new RegExp(`pnpm --filter ${escapeRegExp(dockerfile.workspace)}[.]{3} install --prod --frozen-lockfile`)
-    );
+    if (dockerfile.workspace === "./apps/api") {
+      const runtime = content.split(" AS runtime")[1];
+      assert.match(runtime, /pnpm install --prod --frozen-lockfile/);
+      assert.match(runtime, /USER node[\s\S]*RUN prisma --version && prisma migrate deploy --help/);
+    } else {
+      assert.match(
+        content,
+        new RegExp(`pnpm --filter ${escapeRegExp(dockerfile.workspace)}[.]{3} install --prod --frozen-lockfile`)
+      );
+    }
     assert.match(content, /ARG NPM_REGISTRY=https:\/\/registry\.npmmirror\.com/);
   }
 
@@ -416,7 +441,8 @@ test("p0 documentation records the command and real external smoke boundary", as
   assert.match(readme, /pnpm run p0:check/);
   assert.match(infraReadme, /pnpm run p0:check/);
   assert.match(infraReadme, /P0_REQUIRE_EXTERNAL_SMOKE=1/);
-  assert.match(infraReadme, /真实 OpenAI、S3\/R2、Stripe、SMTP、第三方安全审核/);
+  assert.match(infraReadme, /生图中转、S3\/R2/);
+  assert.match(infraReadme, /仅在 .*SAFETY_PROVIDER=http.*时.*外部审核/);
 });
 
 async function createFakeBuildArtifacts() {

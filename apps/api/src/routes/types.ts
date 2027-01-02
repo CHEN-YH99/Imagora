@@ -27,6 +27,7 @@ export interface ApiRouteContext {
     data: Pick<StoreData, "creditLedgerEntries">,
     task: GenerationTask
   ) => PublicGenerationTask & { refundedCredits: number };
+  removeGenerationTask: (taskId: string) => Promise<boolean>;
   mustFindOwnTask: (data: StoreData, userId: string, taskId: string) => GenerationTask;
   mustFindTask: (data: StoreData, taskId: string) => GenerationTask;
   mustFindOwnImage: (data: Pick<StoreData, "generatedImages">, userId: string, imageId: string) => GeneratedImage;

@@ -656,6 +656,7 @@ const generationFailureMessages = {
   PROVIDER_FAILED: "图片生成失败，请稍后重试。",
   NO_IMAGES_DELIVERED: "模型服务未返回可用图片，本次扣除的积分已自动返还。",
   PARTIAL_IMAGE_FAILURE: "部分图片生成失败，未交付部分的积分已自动返还。",
+  USER_CANCELED: "已取消排队，本次扣除的积分已退回。",
   QUEUE_TIMEOUT: "生成任务排队超时，已自动返还本次扣除的积分。",
   WORKER_TIMEOUT: "生成处理超时，已自动返还本次扣除的积分。",
   LOCAL_RULE_HIT: "图片内容触发安全限制，未交付图片。",

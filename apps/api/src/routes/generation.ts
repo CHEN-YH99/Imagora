@@ -14,9 +14,15 @@ import { generationInputSchema, generationRetrySchema, taskBatchQuerySchema } fr
 import { sessionToken } from "../auth-runtime.js";
 import { createGenerationEventsRuntime } from "../generation-events-runtime.js";
 import {
+  GENERATION_WAIT_HISTORY_MS,
+  GENERATION_WAIT_SAMPLE_LIMIT,
+  resolveGenerationWaitEstimate
+} from "../generation-wait-estimate.js";
+import {
   createGenerationProgress,
   maxPromptLength,
   generationMetadataFromTask,
+  refundTaskCredits,
   resolveImageEditPath,
   withInternalGenerationIntegration,
   type ImageGenerationSnapshot,
@@ -52,6 +58,7 @@ export function registerGenerationRoutes(app: ApiRouteApp, context: ApiRouteCont
     mustFindOwnReferenceImage,
     mustFindOwnImage,
     mustFindOwnTask,
+    removeGenerationTask,
     quote,
     randomUUID,
     referenceUploadSchema,
@@ -767,6 +774,60 @@ export function registerGenerationRoutes(app: ApiRouteApp, context: ApiRouteCont
     if (!task) throw new AppError("NOT_FOUND", "Task was not found", 404);
     const images = data.generatedImages.map(withoutImagePublicUrl);
     return envelope(request, { task: taskWithRefund(data, task), images });
+  });
+
+  app.post("/api/generation/tasks/:taskId/cancel", async (request) => {
+    const { user } = await requireSession(request);
+    const { taskId } = idParamSchema.parse(request.params);
+    const result = await store.updateScoped(
+      {
+        generationTasks: { userId: user.id, ids: [taskId] },
+        creditAccounts: { userIds: [user.id] },
+        creditLedgerEntries: "loadedTasks"
+      } satisfies StoreScope,
+      (data) => {
+        const task = mustFindOwnTask(data, user.id, taskId);
+        if (task.status === "CANCELED") {
+          return { task: taskWithRefund(data, task), balanceAfter: mustFindCreditAccount(data, user.id).balance };
+        }
+        if (task.status !== "PENDING") {
+          throw new AppError("TASK_NOT_CANCELABLE", "Only queued generation tasks can be canceled", 409, {
+            status: task.status
+          });
+        }
+
+        const now = new Date().toISOString();
+        task.status = "CANCELED";
+        task.failureCode = "USER_CANCELED";
+        task.failureMessage = "已取消排队，本次扣除的积分已退回。";
+        task.completedAt = now;
+        task.updatedAt = now;
+        if (task.progress) task.progress = { ...task.progress, updatedAt: now };
+        refundTaskCredits(data, task, task.creditCost, "用户取消排队任务，积分已退回。", now);
+        return { task: taskWithRefund(data, task), balanceAfter: mustFindCreditAccount(data, user.id).balance };
+      }
+    );
+
+    try {
+      await removeGenerationTask(taskId);
+    } catch (error) {
+      request.log.warn({ err: error, taskId }, "canceled generation task could not be removed from queue");
+    }
+    return envelope(request, result);
+  });
+
+  app.get("/api/generation/tasks/:taskId/wait-estimate", async (request, reply) => {
+    const { user } = await requireSession(request);
+    const { taskId } = idParamSchema.parse(request.params);
+    const snapshot = await store.readGenerationWaitSnapshot({
+      taskId,
+      userId: user.id,
+      since: new Date(Date.now() - GENERATION_WAIT_HISTORY_MS).toISOString(),
+      sampleLimit: GENERATION_WAIT_SAMPLE_LIMIT
+    });
+    if (!snapshot.task) throw new AppError("NOT_FOUND", "Task was not found", 404);
+    reply.header("Cache-Control", "no-store");
+    return envelope(request, { waitEstimate: resolveGenerationWaitEstimate(snapshot) });
   });
 
   app.get("/api/generation/tasks/:taskId/events", async (request, reply) => {

@@ -41,8 +41,10 @@ export function validateProductionConfig(options: ProductionConfigOptions): void
     requireProductionValue("STRIPE_SUCCESS_URL");
     requireProductionValue("STRIPE_CANCEL_URL");
   }
-  requireProductionValue("SAFETY_TEXT_ENDPOINT");
-  requireProductionValue("SAFETY_IMAGE_ENDPOINT");
+  if (requireProductionSetting("SAFETY_PROVIDER", "http", "local") === "http") {
+    requireProductionValue("SAFETY_TEXT_ENDPOINT");
+    requireProductionValue("SAFETY_IMAGE_ENDPOINT");
+  }
   requireProductionSetting("MAILER_PROVIDER", "smtp", "resend");
   if (process.env.MAILER_PROVIDER === "resend") {
     requireProductionValue("RESEND_API_KEY");
@@ -64,7 +66,6 @@ export function validateProductionConfig(options: ProductionConfigOptions): void
   assertProductionOpenAiGenerationConfig();
   requireProductionGenerationRunningTimeout();
   requireProductionSetting("STORAGE_PROVIDER", "s3", "r2");
-  requireProductionSetting("SAFETY_PROVIDER", "http");
   requireProductionSetting("RATE_LIMIT_PROVIDER", "redis");
   requireProductionRuntimeStateProvider();
   if (options.allowBearerSessionAuth()) {
@@ -98,11 +99,12 @@ function requireProductionValue(name: string): string {
   return value;
 }
 
-function requireProductionSetting(name: string, ...allowedValues: string[]): void {
+function requireProductionSetting(name: string, ...allowedValues: string[]): string {
   const value = requireProductionValue(name);
   if (!allowedValues.includes(value)) {
     throw new Error(`Unsafe production config: ${name} must be ${allowedValues.join(" or ")}`);
   }
+  return value;
 }
 
 function requireProductionNumber(name: string): number {

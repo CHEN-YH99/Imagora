@@ -59,6 +59,8 @@ import {
 export type { StoreScope } from "./store-scope.js";
 export { issueInviteCode, redeemInviteCode } from "./invite-codes.js";
 export { createImageChannelConfigStore } from "./image-channel-config.js";
+export { createSiteAnnouncementStore, siteAnnouncementStore } from "./site-announcement-store.js";
+export type { SiteAnnouncement, SiteAnnouncementDraft, SiteAnnouncementStore } from "./site-announcement-store.js";
 export type {
   ImageChannelConfigStore,
   ImageChannelMetadata,
@@ -193,6 +195,7 @@ export interface Store {
   ): Promise<AdminReadQueryMap[K]["result"]>;
   readSession(token: string): Promise<SessionIdentity | null>;
   readGenerationTasks(query: GenerationTasksQuery): Promise<GenerationTasksData>;
+  readGenerationWaitSnapshot(query: GenerationWaitSnapshotQuery): Promise<GenerationWaitSnapshot>;
   readConversations(query: ConversationsQuery): Promise<{ conversations: Conversation[]; total: number }>;
   readImages(query: ImagesQuery): Promise<ImagesData>;
   readUserRecords(query: UserRecordsQuery): Promise<UserRecordsData>;
@@ -244,6 +247,19 @@ export interface GenerationTasksQuery {
   offset: number;
   limit: number;
   includeImages?: boolean;
+}
+
+export interface GenerationWaitSnapshotQuery {
+  taskId: string;
+  userId: string;
+  since: string;
+  sampleLimit: number;
+}
+
+export interface GenerationWaitSnapshot {
+  task: GenerationTask | null;
+  pendingAheadCount: number | null;
+  sampleWaitMs: number[];
 }
 
 export interface ConversationsQuery {
@@ -424,6 +440,43 @@ export class JsonStore implements Store {
           ids.has(entry.sourceId)
       ),
       total: matching.length
+    });
+  }
+
+  async readGenerationWaitSnapshot(query: GenerationWaitSnapshotQuery): Promise<GenerationWaitSnapshot> {
+    const data = await this.readSnapshot();
+    const task = data.generationTasks.find((item) => item.id === query.taskId && item.userId === query.userId) ?? null;
+    if (!task || task.status !== "PENDING") {
+      return { task, pendingAheadCount: null, sampleWaitMs: [] };
+    }
+
+    const channel = generationMetadataFromTask(task).channel;
+    const since = Date.parse(query.since);
+    const sampleWaitMs = channel
+      ? data.generationTasks
+          .filter((sample) => {
+            if (
+              sample.modelProvider !== task.modelProvider ||
+              sample.modelName !== task.modelName ||
+              !sample.startedAt ||
+              Date.parse(sample.startedAt) < since
+            ) {
+              return false;
+            }
+            return generationMetadataFromTask(sample).channel === channel;
+          })
+          .sort((left, right) => (right.startedAt ?? "").localeCompare(left.startedAt ?? ""))
+          .slice(0, query.sampleLimit)
+          .map((sample) => Date.parse(sample.startedAt!) - Date.parse(sample.createdAt))
+          .filter((duration) => Number.isFinite(duration) && duration >= 0)
+      : [];
+
+    return structuredClone({
+      task,
+      pendingAheadCount: data.generationTasks.filter(
+        (candidate) => candidate.status === "PENDING" && comparePendingPosition(candidate, task) < 0
+      ).length,
+      sampleWaitMs
     });
   }
 
@@ -806,6 +859,10 @@ class DevelopmentFallbackStore implements Store {
     return this.run((store) => store.readGenerationTasks(query));
   }
 
+  async readGenerationWaitSnapshot(query: GenerationWaitSnapshotQuery): Promise<GenerationWaitSnapshot> {
+    return this.run((store) => store.readGenerationWaitSnapshot(query));
+  }
+
   async readConversations(query: ConversationsQuery): Promise<{ conversations: Conversation[]; total: number }> {
     return this.run((store) => store.readConversations(query));
   }
@@ -972,6 +1029,51 @@ export class PrismaStore implements Store {
           creditLedgerEntries: entries.map(creditLedgerEntryFromRow),
           total
         };
+      },
+      { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead, timeout: 5_000 }
+    );
+  }
+
+  async readGenerationWaitSnapshot(query: GenerationWaitSnapshotQuery): Promise<GenerationWaitSnapshot> {
+    return this.prisma.$transaction(
+      async (tx) => {
+        const row = await tx.generationTask.findFirst({ where: { id: query.taskId, userId: query.userId } });
+        if (!row) return { task: null, pendingAheadCount: null, sampleWaitMs: [] };
+        const task = generationTaskFromRow(row);
+        if (task.status !== "PENDING") return { task, pendingAheadCount: null, sampleWaitMs: [] };
+
+        const channel = generationMetadataFromTask(task).channel;
+        const currentCreatedAt = new Date(task.createdAt);
+        const [pendingAheadCount, sampleRows] = await Promise.all([
+          tx.generationTask.count({
+            where: {
+              status: "PENDING",
+              OR: [{ createdAt: { lt: currentCreatedAt } }, { createdAt: currentCreatedAt, id: { lt: task.id } }]
+            }
+          }),
+          channel
+            ? tx.generationTask.findMany({
+                where: {
+                  modelProvider: task.modelProvider,
+                  modelName: task.modelName,
+                  startedAt: { gte: new Date(query.since) },
+                  OR: [
+                    { modelSnapshot: { path: ["model", "primaryChannel"], equals: channel } },
+                    { modelSnapshot: { path: ["channels", "0", "name"], equals: channel } }
+                  ]
+                },
+                orderBy: [{ startedAt: "desc" }, { id: "desc" }],
+                take: Math.min(1000, query.sampleLimit)
+              })
+            : Promise.resolve([])
+        ]);
+        const sampleWaitMs = sampleRows
+          .map(generationTaskFromRow)
+          .filter((sample) => generationMetadataFromTask(sample).channel === channel)
+          .slice(0, query.sampleLimit)
+          .map((sample) => Date.parse(sample.startedAt!) - Date.parse(sample.createdAt))
+          .filter((duration) => Number.isFinite(duration) && duration >= 0);
+        return { task, pendingAheadCount, sampleWaitMs };
       },
       { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead, timeout: 5_000 }
     );

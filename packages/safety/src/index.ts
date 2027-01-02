@@ -19,9 +19,10 @@ export class LocalSafetyProvider implements SafetyProvider {
   readonly name = "local-rules";
 
   async checkText(input: { text: string; blockedTerms?: string[]; reviewTerms?: string[] }): Promise<SafetyResult> {
-    const terms = input.blockedTerms?.length ? input.blockedTerms : defaultBlockedTerms;
     const normalized = input.text.toLowerCase();
-    const hit = terms.find((term) => normalized.includes(term.toLowerCase()));
+    const matches = (term: string) => term.trim() !== "" && normalized.includes(term.trim().toLowerCase());
+    // 后台明确传入空词表时，尊重管理员停用全部拦截规则的选择。
+    const hit = (input.blockedTerms ?? defaultBlockedTerms).find(matches);
     if (hit) {
       return {
         status: "BLOCKED",
@@ -30,7 +31,7 @@ export class LocalSafetyProvider implements SafetyProvider {
         provider: this.name
       };
     }
-    const reviewHit = input.reviewTerms?.find((term) => normalized.includes(term.toLowerCase()));
+    const reviewHit = input.reviewTerms?.find(matches);
     if (reviewHit) {
       return {
         status: "REVIEW_REQUIRED",
@@ -334,7 +335,7 @@ function defaultReasonMessage(status: SafetyStatus): string {
   return "第三方内容安全检查要求人工复核";
 }
 
-export function createSafetyProvider(name = process.env.SAFETY_PROVIDER ?? "local"): SafetyProvider {
+export function createSafetyProvider(name = process.env.SAFETY_PROVIDER?.trim() ?? "local"): SafetyProvider {
   switch (name) {
     case "local":
       return new LocalSafetyProvider();

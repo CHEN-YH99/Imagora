@@ -40,7 +40,8 @@ import { createObjectStorage } from "../packages/storage/dist/index.js";
 import {
   DEFAULT_PENDING_TASK_TIMEOUT_MS,
   DEFAULT_RUNNING_TASK_TIMEOUT_MS,
-  checkPromptSafety
+  checkPromptSafety,
+  generationFailure
 } from "../packages/shared/dist/index.js";
 
 const onePixelPngBase64 =
@@ -91,19 +92,23 @@ test("image provider config prefers canonical IMAGE_PROVIDER_DEFAULT and IMAGE_M
   }
 });
 
-test("image provider config auto-selects openai when only OPENAI_API_KEY is configured", () => {
+test("image provider config auto-selects the openai protocol with a relay key and URL", () => {
   const previous = snapshotEnv([
     "IMAGE_PROVIDER_DEFAULT",
     "IMAGE_MODEL_DEFAULT",
     "AI_PROVIDER",
     "OPENAI_IMAGE_MODEL",
-    "OPENAI_API_KEY"
+    "OPENAI_API_KEY",
+    "OPENAI_BASE_URL",
+    "IMAGE_CHANNELS"
   ]);
   try {
     delete process.env.IMAGE_PROVIDER_DEFAULT;
     delete process.env.IMAGE_MODEL_DEFAULT;
     delete process.env.AI_PROVIDER;
     delete process.env.OPENAI_IMAGE_MODEL;
+    delete process.env.IMAGE_CHANNELS;
+    process.env.OPENAI_BASE_URL = "https://relay.example/v1";
     process.env.OPENAI_API_KEY = "sk-test";
 
     assert.equal(resolveDefaultImageProvider(), "openai");
@@ -1854,6 +1859,17 @@ test("http safety provider checks third-party text and image endpoints", async (
   }
 });
 
+test("local prompt checks respect the active rule lists, including an explicitly empty list", async () => {
+  const provider = createSafetyProvider("local");
+  const text = "child abuse";
+  assert.equal((await provider.checkText({ text })).status, "BLOCKED");
+  assert.equal((await provider.checkText({ text, blockedTerms: [] })).status, "PASSED");
+  const input = { text: "Blue sky", blockedTerms: ["  ", " blue "], reviewTerms: ["SKY"] };
+  assert.equal((await provider.checkText(input)).status, "BLOCKED");
+  assert.equal((await provider.checkText({ ...input, blockedTerms: [] })).status, "REVIEW_REQUIRED");
+  assert.equal((await provider.checkText({ ...input, text: "奥斯卡奖ask放假" })).status, "PASSED");
+});
+
 test("local image safety rejects invalid image bytes instead of trusting mime type", async () => {
   const provider = createSafetyProvider("local");
 
@@ -1899,6 +1915,13 @@ test("http safety provider sends uncertain provider failures to manual review", 
 test("default pending generation timeout is not shorter than the running timeout", () => {
   assert.equal(DEFAULT_PENDING_TASK_TIMEOUT_MS, DEFAULT_RUNNING_TASK_TIMEOUT_MS);
   assert.ok(DEFAULT_PENDING_TASK_TIMEOUT_MS >= 30 * 60 * 1000);
+});
+
+test("user-canceled generation tasks preserve the cancellation code and refund message", () => {
+  assert.deepEqual(generationFailure("USER_CANCELED"), {
+    code: "USER_CANCELED",
+    message: "已取消排队，本次扣除的积分已退回。"
+  });
 });
 
 test("createSafetyProvider resolves configured http third-party provider", () => {

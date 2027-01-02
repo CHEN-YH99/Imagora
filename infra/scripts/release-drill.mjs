@@ -38,15 +38,14 @@ async function checkProductionConfig() {
     ["QUEUE_PROVIDER", ["bullmq"]],
     ["STORAGE_PROVIDER", ["s3", "r2"]],
     ["MAILER_PROVIDER", ["smtp", "resend"]],
-    ["SAFETY_PROVIDER", ["http"]],
+    ["SAFETY_PROVIDER", ["http", "local"]],
     ["RATE_LIMIT_PROVIDER", ["redis"]],
     ["SESSION_COOKIE_SECURE", ["true"]]
   ];
   const requiredValues = [
     "WEB_ORIGIN",
     "S3_PUBLIC_BASE_URL",
-    "SAFETY_TEXT_ENDPOINT",
-    "SAFETY_IMAGE_ENDPOINT",
+    ...(process.env.SAFETY_PROVIDER?.trim() === "http" ? ["SAFETY_TEXT_ENDPOINT", "SAFETY_IMAGE_ENDPOINT"] : []),
     "OPENAI_TIMEOUT_MS",
     "OPENAI_MAX_RETRIES",
     "GENERATION_RUNNING_TIMEOUT_MS"
@@ -74,7 +73,7 @@ async function checkProductionConfig() {
   const problems = [];
 
   for (const [name, accepted] of required) {
-    const value = process.env[name];
+    const value = name === "SAFETY_PROVIDER" ? process.env[name]?.trim() : process.env[name];
     if (!value || !accepted.includes(value)) {
       problems.push(`${name} must be ${accepted.join(" or ")}`);
     }

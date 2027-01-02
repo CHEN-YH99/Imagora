@@ -109,7 +109,7 @@ pnpm run dev:worker    # Worker 任务消费（出图靠它）
 | 数据存储 | JSON 文件（`data/imagora-store.json`），不需要 Postgres。即便 `DATA_STORE=prisma`，开发环境下 Prisma 连不上也会自动回退 JSON store |
 | 任务队列 | 内存内联（`QUEUE_PROVIDER=inline`），不需要 Redis |
 | 图片存储 | base64 内联（`STORAGE_PROVIDER=inline`），不落磁盘 |
-| 出图 | 没有任何启用线路时走 `mock` 并返回占位图；可使用环境线路、旧版 OpenAI Key，或在后台配置持久线路 |
+| 出图 | 本地没有启用线路时走 `mock` 并返回占位图。可通过环境变量或后台持久线路配置生图中转 |
 | 支付 | `mock`，模拟下单，不真实收费 |
 | 邮件 | 验证码/邮件直接打印到控制台，不真发信 |
 | 安全审核 | `local`，本地关键词 + 图片格式校验 |
@@ -117,7 +117,7 @@ pnpm run dev:worker    # Worker 任务消费（出图靠它）
 
 新用户注册需要邀请码。管理员登录后，在管理后台的「邀请码」中一次可生成 1 至 50 个码，完整码仅在生成时显示，请及时复制分发。每个码只能成功注册一个账号，未使用的码可以撤销。注册成功后请查收验证邮件，再前往登录。所有已有账号（包括管理员）登录时均无需邀请码。
 
-也就是说：**只想在本地把整套流程点一遍（注册、出图、积分、订单、后台）——什么密钥都不用配。** 本地没有配置任何生图线路时会返回占位图；要出真图，可以在 `.env` 配 `IMAGE_CHANNELS` 或 `OPENAI_API_KEY`，也可以在后台添加持久线路。
+本地体验注册、占位图、积分、订单和后台流程无需密钥。要生成真实图片，可以在后台添加持久线路，或通过 `IMAGE_CHANNELS` 配置中转。单线路也可以同时设置 `OPENAI_BASE_URL` 和 `OPENAI_API_KEY`。
 
 ### 用 Postgres + Redis 跑（可选，贴近生产形态）
 
@@ -169,19 +169,20 @@ docker compose -f infra/docker-compose.yml up -d
 | `WEB_ORIGIN` | 前端地址 | `http://127.0.0.1:3100` |
 | `DATABASE_URL` | PostgreSQL 连接串 | - |
 | `REDIS_URL` | Redis 连接串 | - |
-| `IMAGE_PROVIDER_DEFAULT` | 默认图片 Provider（`mock` / `openai`） | 自动：有可用 `IMAGE_CHANNELS` 或 `OPENAI_API_KEY` 则 `openai`，否则 `mock` |
+| `IMAGE_PROVIDER_DEFAULT` | 默认图片 Provider（`mock` / `openai`） | 本地有可用线路时使用 `openai` 兼容接口，否则使用 `mock` |
 | `IMAGE_MODEL_DEFAULT` | 默认图片模型（如 `openai:gpt-image-2`） | Provider 内置默认 |
-| `IMAGE_CHANNELS` | 部署级生图 API 通道池：地址、密钥或 `apiKeyEnv`、优先级、启用状态 | 未配置时读取后台持久线路，再兼容旧 OpenAI 配置 |
+| `IMAGE_CHANNELS` | 每条中转线路都要填写 `baseUrl` 和密钥或 `apiKeyEnv` | 优先于单线路环境变量，可与后台线路并用 |
 | `IMAGE_CHANNEL_CONFIG_KEY` | 后台持久线路与临时线路凭据的服务端加密密钥；生产环境至少 32 个字符，API 与 Worker 必须相同 | 本地开发自动生成共享加密密钥，无需手工填写 |
 | `IMAGE_CHANNEL_CONFIG_KEY_VERSION` | 当前加密密钥版本；轮换时用于标记新密文 | `v1` |
 | `IMAGE_CHANNEL_CONFIG_KEY_PREVIOUS` / `_VERSION` | 轮换期间用于解密旧密文，完成重新加密后移除 | - |
 | `IMAGE_MODELS` | 模型目录：展示名、上游模型、请求格式、绑定通道、价格及能力 | 兼容旧的 GPT Image 2 / Mock 模式 |
-| `OPENAI_API_KEY` | OpenAI API Key | - |
+| `OPENAI_BASE_URL` | 单线路的生图中转地址，如 `https://relay.example/v1` | 无默认地址 |
+| `OPENAI_API_KEY` | 生图中转的 API Key | - |
 | `STORAGE_PROVIDER` | 存储 Provider（`inline` / `filesystem` / `s3` / `r2`） | `inline` |
 | `PAYMENT_PROVIDER` | 支付 Provider（`mock` / `stripe`） | `mock` |
 | `DATA_STORE` | 数据存储方式（非 `prisma` 即走 JSON 文件） | `prisma`（开发环境连不上会自动回退 JSON） |
 | `QUEUE_PROVIDER` | 队列 Provider（`inline` / `bullmq`） | `inline` |
-| `SAFETY_PROVIDER` | 安全审核 Provider（`local` / `http`） | `local` |
+| `SAFETY_PROVIDER` | `local` 使用后台词表，`http` 调用外部审核 | 开发默认 `local`，生产必须明确指定 |
 | `CAPTCHA_PROVIDER` | 验证码 Provider；生产环境必须使用 `turnstile` | 本地/测试为 `builtin` |
 | `TURNSTILE_SITE_KEY` | Cloudflare Turnstile 公开 Site Key；生产必填，拒绝测试密钥和占位值 | - |
 | `TURNSTILE_SECRET_KEY` | Turnstile 服务端 Secret Key；生产必填，仅传给 API 容器 | - |
@@ -191,7 +192,7 @@ docker compose -f infra/docker-compose.yml up -d
 
 前端通过 `/api/auth/captcha-config` 获取公开 Site Key，配置加载失败时禁止登录和注册，可点击重新加载；不会退回内置 SVG 验证码。升级后旧登录重试 Cookie 需要重新完成人机验证，通过后仍可在有限次数内重试密码。
 
-兼容说明：旧字段 `AI_PROVIDER`、`OPENAI_IMAGE_MODEL` 仍可识别，但新配置统一建议使用 `IMAGE_PROVIDER_DEFAULT`、`IMAGE_MODEL_DEFAULT`。存在启用的后台持久线路、有效环境通道池或 `OPENAI_API_KEY` 时，系统默认使用 `openai` 兼容接口适配器；否则默认走 `mock`。
+旧字段 `AI_PROVIDER`、`OPENAI_IMAGE_MODEL` 仍可识别。新配置使用 `IMAGE_PROVIDER_DEFAULT`、`IMAGE_MODEL_DEFAULT`。`openai` 表示兼容接口，生图只使用显式配置的中转地址，拒绝 `openai.com` 及其子域名。
 
 多 API、多模型的完整配置示例见 [多模型生图配置](docs/多模型生图配置.md)。后台“生图模型”面板分为数据库持久线路与标签页临时试连。持久线路适合正式运营，由管理员创建、编辑、启停、试连或删除，凭据只在服务端加密保存；临时线路用于个人试用，仍按当前用户和标签页租约隔离，关闭标签页或刷新后需要重新填写 Key。临时凭据在最后一次续期 120 秒后失效，由每 15 秒运行的清理任务移除；已经发送给上游的请求不会因此自动撤销。
 
@@ -203,7 +204,7 @@ URL 历史仅在本浏览器保存，规范化后去重。API Key 不写入浏�
 
 核心业务模块均采用 Provider 抽象，通过环境变量切换实现：
 
-- **AI Provider**：`mock`（开发用）/ `openai`（生产用），模型通过 `IMAGE_MODEL_DEFAULT` 选择；如果未显式指定 Provider，本地会在检测到 `OPENAI_API_KEY` 时自动切到 `openai`
+- **AI Provider** 支持 `mock`（开发用）和 `openai`（中转兼容接口），模型通过 `IMAGE_MODEL_DEFAULT` 选择。
 - **Storage Provider**：`inline`（本地文件）/ `s3`、`r2`（S3 兼容存储）
 - **Payment Provider**：`mock`（模拟支付）/ `stripe`（Stripe 真实支付）
 - **Queue Provider**：`inline`（内存队列）/ `bullmq`（Redis 队列）
@@ -304,13 +305,13 @@ docker compose -f infra/docker-compose.prod.yml build
 - 从 `.env.production.example` 复制到部署平台的环境变量/Secret 管理处，并替换所有示例值；不要把真实密钥写回仓库。
 - `DATABASE_URL`：指向生产 PostgreSQL
 - `REDIS_URL`：指向生产 Redis
-- `IMAGE_PROVIDER_DEFAULT=openai`，并至少配置一条可用生图线路：后台持久线路、`IMAGE_CHANNELS` 环境线路，或旧版 `OPENAI_API_KEY`
-- 新 PostgreSQL 库首次启动时还没有后台持久线路，先临时保留一条环境线路（`IMAGE_CHANNELS` 或 `OPENAI_API_KEY`）让 API 与 Worker 启动；登录后台添加并试连持久线路后，再移除环境线路并同时重启 API 与 Worker。已有持久线路的数据库可跳过这一步。
+- API 和 Worker 使用相同的 `IMAGE_PROVIDER_DEFAULT=openai` 和生图中转线路。新库首次启动时配置 `IMAGE_CHANNELS`，或同时设置 `OPENAI_BASE_URL` 和 `OPENAI_API_KEY`。已有启用的后台持久线路时可省略环境线路。
 - 可选：`IMAGE_MODEL_DEFAULT=openai:gpt-image-2`
 - `STORAGE_PROVIDER=s3` 或 `STORAGE_PROVIDER=r2` + S3 兼容存储配置
 - `PAYMENT_PROVIDER=stripe` + Stripe 相关配置
 - `MAILER_PROVIDER=smtp` + `SMTP_HOST` / `SMTP_USER` / `SMTP_PASSWORD` / `SMTP_FROM`
-- `SAFETY_PROVIDER=http` + `SAFETY_TEXT_ENDPOINT` / `SAFETY_IMAGE_ENDPOINT`
+- API 和 Worker 都设为 `SAFETY_PROVIDER=local` 时，正向和反向提示词按后台启用的词表检查。拦截优先于复核，未命中则通过。图片仅校验格式和文件内容特征，不识别画面。中转供应商仍可按自己的规则拒绝生成。
+- 选择 `SAFETY_PROVIDER=http` 时才需要 `SAFETY_TEXT_ENDPOINT` 和 `SAFETY_IMAGE_ENDPOINT`。仓库的生产 Compose 模板目前固定使用此模式。
 - `SESSION_COOKIE_SECURE=true`
 
 ### P0 生产就绪检查
@@ -321,7 +322,7 @@ docker compose -f infra/docker-compose.prod.yml build
 pnpm run p0:check
 ```
 
-它会强制执行生产配置、构建产物、备份恢复和灰度清单检查。真实 OpenAI、S3/R2、Stripe、SMTP、第三方安全审核必须在灰度环境拿真实账号与密钥再做 smoke，不能用本地 mock 结果冒充。
+它会检查生产配置、构建产物、备份恢复和灰度清单。在灰度环境中还需验证生图中转、S3/R2、邮件及已启用的支付服务。仅在 `SAFETY_PROVIDER=http` 时需要验证外部审核服务。
 
 最终灰度签收使用强制外部验收入口：
 

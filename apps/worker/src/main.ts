@@ -81,7 +81,9 @@ imageChannelCleanupTimer.unref();
 const generationMaintenanceRunner = createGenerationMaintenanceRunner(store);
 const openAiProvider = new OpenAiImageGenerationProvider({
   async resolveChannels() {
-    const checkedChannels = (await imageChannelConfigStore.read()).map(({ name, baseUrl }) => ({ name, baseUrl }));
+    const checkedChannels = (await imageChannelConfigStore.read())
+      .filter((channel) => channel.enabled)
+      .map(({ name, baseUrl }) => ({ name, baseUrl }));
     await Promise.all(checkedChannels.map((channel) => assertSafeImageChannelBaseUrl(channel.baseUrl)));
     // DNS 检查期间页面可能已经关闭，发出请求前只使用仍存活且地址未变化的线路。
     const activeChannels = (await imageChannelConfigStore.read()).filter((channel) =>
@@ -931,8 +933,10 @@ function validateProductionConfig(): void {
   requireProductionValue("S3_ACCESS_KEY_ID");
   requireProductionValue("S3_SECRET_ACCESS_KEY");
   requireProductionValue("S3_PUBLIC_BASE_URL");
-  requireProductionValue("SAFETY_TEXT_ENDPOINT");
-  requireProductionValue("SAFETY_IMAGE_ENDPOINT");
+  if (requireProductionSetting("SAFETY_PROVIDER", "http", "local") === "http") {
+    requireProductionValue("SAFETY_TEXT_ENDPOINT");
+    requireProductionValue("SAFETY_IMAGE_ENDPOINT");
+  }
   requireProductionValue("GENERATION_RUNNING_TIMEOUT_MS");
   requireProductionSetting("DATA_STORE", "prisma");
   requireProductionSetting("QUEUE_PROVIDER", "bullmq");
@@ -941,7 +945,6 @@ function validateProductionConfig(): void {
   assertProductionOpenAiGenerationConfig();
   requireProductionGenerationRunningTimeout();
   requireProductionSetting("STORAGE_PROVIDER", "s3", "r2");
-  requireProductionSetting("SAFETY_PROVIDER", "http");
 }
 
 function requireProductionValue(name: string): string {
@@ -952,11 +955,12 @@ function requireProductionValue(name: string): string {
   return value;
 }
 
-function requireProductionSetting(name: string, ...allowedValues: string[]): void {
+function requireProductionSetting(name: string, ...allowedValues: string[]): string {
   const value = requireProductionValue(name);
   if (!allowedValues.includes(value)) {
     throw new Error(`Unsafe production config: ${name} must be ${allowedValues.join(" or ")}`);
   }
+  return value;
 }
 
 function requireProductionNumber(name: string): number {

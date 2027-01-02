@@ -6,6 +6,7 @@ import {
   DEFAULT_CHANNEL_COOLDOWN_MS,
   DEFAULT_CHANNEL_FAILURE_THRESHOLD,
   OpenAiImageGenerationProvider,
+  assertSafeImageChannelBaseUrl,
   assertSafeOpenAiRemoteImageUrl,
   createChannelHealthStore,
   createResilientChannelHealthStore,
@@ -14,7 +15,8 @@ import {
   parseImageChannels,
   readChannelHealthSettings,
   resolveChannelHealthProvider,
-  resolveImageChannels
+  resolveImageChannels,
+  setManagedImageChannels
 } from "../packages/ai-providers/dist/index.js";
 
 const onePixelPngBase64 =
@@ -77,6 +79,47 @@ test("parseImageChannels normalizes priority, enabled flag and rejects bad confi
       ),
     /duplicate channel name/
   );
+});
+
+test("image channels require an explicit relay and reject direct official endpoints", async () => {
+  const channel = { name: "primary", apiKey: "synthetic", priority: 0, enabled: true };
+  assert.throws(() => resolveImageChannels({ OPENAI_API_KEY: channel.apiKey }), /OPENAI_BASE_URL/);
+  assert.throws(() => parseImageChannels(JSON.stringify([channel])), /baseUrl/);
+  const baseUrl = "https://API.OpenAI.com./v1";
+  assert.throws(() => resolveImageChannels({ OPENAI_API_KEY: channel.apiKey, OPENAI_BASE_URL: baseUrl }), /relay/);
+  assert.throws(() => parseImageChannels(JSON.stringify([{ ...channel, baseUrl }])), /relay/);
+  assert.throws(() => setManagedImageChannels([{ ...channel, baseUrl }]), /relay/);
+  await assert.rejects(assertSafeImageChannelBaseUrl(baseUrl), /relay/);
+  await assert.rejects(assertSafeOpenAiRemoteImageUrl("https://api.openai.com/file.png"), /relay/);
+  try {
+    setManagedImageChannels([{ ...channel, baseUrl, enabled: false }]);
+    assert.ok(!resolveImageChannels().some((entry) => entry.baseUrl === baseUrl));
+  } finally {
+    setManagedImageChannels([]);
+  }
+});
+
+test("image relay uses the configured model, path and key reference", async (t) => {
+  const gateway = await startImageGateway(() => ({ status: 200, body: { data: [{ b64_json: onePixelPngBase64 }] } }));
+  t.after(() => gateway.close());
+  const channels = resolveImageChannels({
+    OPENAI_API_KEY: "synthetic-image-key",
+    IMAGE_CHANNELS: JSON.stringify([
+      { name: "mengma", baseUrl: gateway.baseUrl, apiKeyEnv: "OPENAI_API_KEY", upstreamModel: "gpt-image-2.6-flare" }
+    ])
+  });
+  const provider = new OpenAiImageGenerationProvider({
+    channels,
+    healthStore: createChannelHealthStore({ provider: "memory" })
+  });
+  t.after(() => provider.close());
+  const result = await provider.generateImage(baseInput);
+  assert.deepEqual(result.channels, ["mengma"]);
+  assert.equal(gateway.requests.length, 1);
+  assert.equal(gateway.requests[0].authorization, "Bearer synthetic-image-key");
+  assert.equal(gateway.requests[0].url, "/v1/images/generations");
+  assert.equal(gateway.requests[0].body.model, "gpt-image-2.6-flare");
+  assert.equal(gateway.requests[0].body.response_format, "b64_json");
 });
 
 test("resolveImageChannels falls back to legacy single OPENAI_API_KEY config", () => {

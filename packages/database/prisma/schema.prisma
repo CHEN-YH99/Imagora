@@ -250,6 +250,7 @@ model GenerationTask {
   @@index([conversationId, createdAt(sort: Desc), id(sort: Desc)])
   @@index([userId, createdAt(sort: Desc)])
   @@index([userId, status, createdAt(sort: Desc), id(sort: Desc)])
+  @@index([modelProvider, modelName, startedAt(sort: Desc)])
   @@index([referenceImageId])
   @@index([status, createdAt])
   @@map("generation_tasks")
@@ -519,4 +520,14 @@ model AlertNotification {
 
   @@index([alertId, createdAt(sort: Desc)])
   @@map("alert_notifications")
+}
+
+model SiteAnnouncement {
+  id        String   @id
+  enabled   Boolean  @default(false)
+  title     String   @default("")
+  content   String   @default("")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  @@map("site_announcements")
 }

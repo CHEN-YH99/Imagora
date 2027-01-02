@@ -30,7 +30,7 @@ Equivalent direct command:
 docker compose -f infra/docker-compose.prod.yml up -d --build
 ```
 
-新 PostgreSQL 库首次启动时，先通过 `IMAGE_CHANNELS` 或 `OPENAI_API_KEY` 提供至少一条环境线路；登录管理后台添加并试连持久线路后，再移除环境线路并同时重启 API 与 Worker。已有持久线路的数据库可直接使用数据库线路。
+新 PostgreSQL 库首次启动时，用 `IMAGE_CHANNELS` 或 `OPENAI_BASE_URL` 和 `OPENAI_API_KEY` 的组合提供至少一条生图中转线路。已有启用的后台持久线路时可省略环境线路。单线路部署请把模板中的地址换成中转地址，程序会拒绝 `openai.com` 及其子域名。
 
 Default services:
 
@@ -56,14 +56,15 @@ IMAGE_PROVIDER_DEFAULT=openai
 PAYMENT_PROVIDER=stripe
 STORAGE_PROVIDER=s3 # or r2
 MAILER_PROVIDER=smtp
-SAFETY_PROVIDER=http
+SAFETY_PROVIDER=local
 ```
 
 Required provider settings:
 
 ```text
-OPENAI_API_KEY=... # 可以留空，前提是数据库中已有启用的持久线路，或设置 IMAGE_CHANNELS
-IMAGE_CHANNELS=... # 可选；API 与 Worker 必须使用同一份环境线路
+OPENAI_BASE_URL=https://relay.example/v1 # 单线路时填写实际中转地址
+OPENAI_API_KEY=... # 中转密钥
+IMAGE_CHANNELS=... # 可选，每条线路必须提供 baseUrl，配置后优先于单线路环境变量
 IMAGE_CHANNEL_CONFIG_KEY=... # 必填，强随机值且至少 32 个字符；API 与 Worker 完全一致
 IMAGE_CHANNEL_CONFIG_KEY_VERSION=v1
 IMAGE_MODEL_DEFAULT=openai:gpt-image-2
@@ -78,8 +79,6 @@ SMTP_HOST=smtp.example.com
 SMTP_USER=...
 SMTP_PASSWORD=...
 SMTP_FROM=noreply@example.com
-SAFETY_TEXT_ENDPOINT=https://safety.example.com/text
-SAFETY_IMAGE_ENDPOINT=https://safety.example.com/image
 SESSION_COOKIE_SECURE=true
 NEXT_PUBLIC_PAYMENT_PROVIDER=stripe
 ```
@@ -88,7 +87,11 @@ NEXT_PUBLIC_PAYMENT_PROVIDER=stripe
 
 Legacy compatibility remains for `AI_PROVIDER` and `OPENAI_IMAGE_MODEL`, but new deployments should use `IMAGE_PROVIDER_DEFAULT` and `IMAGE_MODEL_DEFAULT`.
 
-`mock`, `inline`, `console`, `local`, and JSON store are only acceptable for local demos and smoke checks. Do not accept paid traffic until OpenAI or another real AI provider, S3/R2-compatible object storage, Stripe webhook signature verification, SMTP delivery, third-party HTTP safety review, Prisma/PostgreSQL, and secure cookies are configured.
+Railway 独立部署时，先更新 API 和 Worker，再为两个服务设置相同的 `SAFETY_PROVIDER=local`。此模式忽略外部审核地址和令牌，按后台启用的拦截词、复核词依次检查正反向提示词。空词表表示没有启用的规则。图片只做格式和文件特征检查，无法识别画面内容。生图中转仍可能按供应商规则拒绝生成。
+
+如果选择 `SAFETY_PROVIDER=http`，两个服务都必须配置 `SAFETY_TEXT_ENDPOINT` 和 `SAFETY_IMAGE_ENDPOINT`。当前 `infra/docker-compose.prod.yml` 固定使用 HTTP 审核，单改环境文件无法切换该模板的审核模式。
+
+生产环境仍需使用真实的生图中转、对象存储、邮件服务、Prisma/PostgreSQL 和安全 Cookie。启用支付时还要验证 Stripe 的 webhook 签名。
 
 ## Runtime Checks
 
@@ -195,7 +198,7 @@ PostgreSQL 16.16，12 万张合成图，普通账号 700 张，大账号 5 万�
 
 `pnpm run release:drill` performs a local gray-release rehearsal without deploying: it verifies the production configuration checklist, build artifacts, JSON backup/restore hashing, and rollback checklist. Missing real provider credentials are warnings by default because local development cannot invent external accounts; set `RELEASE_DRILL_STRICT=1` before an actual gray release to fail on those gaps.
 
-`pnpm run p0:check` 是 P0 生产就绪入口。它会以严格模式运行 `release:drill`，并明确标出外部 Provider smoke 的边界：没有灰度环境时，`external-provider-smoke` 只能是 manual，因为真实 OpenAI、S3/R2、Stripe、SMTP、第三方安全审核不能靠本地 mock 结果验收。
+`pnpm run p0:check` 会以严格模式运行 `release:drill`。生图中转、S3/R2、邮件服务和已开启的支付功能需要在灰度环境中联调。仅在 `SAFETY_PROVIDER=http` 时需要联调外部审核服务。没有实际联调记录时，`external-provider-smoke` 保持 `manual`。
 
 最终灰度 P0 签收前，先对已部署的灰度环境运行 smoke 和 load 检查：
 
@@ -344,6 +347,14 @@ Never delete the PostgreSQL volume or JSON store during rollback. Data rollback 
 4. Keep `FEATURE_UPLOADS_ENABLED=false` if file validation is suspected to be broken.
 
 ## Database Migration Notes
+
+生产环境使用 Prisma/PostgreSQL 时，先将 `DATABASE_URL` 指向目标数据库，再把已提交的迁移作为一次性发布步骤执行。此步骤应在 API 启动前完成，API 启动本身不会自动应用迁移：
+
+```bash
+pnpm --filter ./packages/database run prisma:migrate-deploy
+```
+
+本地性能测试库也使用该迁移命令。不要在生产环境用 `prisma:push` 代替已提交的迁移。
 
 For Prisma checkpoints:
 

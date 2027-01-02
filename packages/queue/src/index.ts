@@ -9,6 +9,7 @@ export interface GenerationQueueJob {
 export interface GenerationQueue {
   provider: "inline" | "bullmq";
   enqueueGenerationTask(job: GenerationQueueJob): Promise<void>;
+  removeGenerationTask(taskId: string): Promise<boolean>;
   close(): Promise<void>;
 }
 
@@ -32,8 +33,13 @@ export interface GenerationQueueProducerSettings {
 
 export interface GenerationQueueClient {
   add(name: string, job: GenerationQueueJob, options: JobsOptions): Promise<unknown>;
+  getJob(jobId: string): Promise<GenerationQueueJobHandle | null | undefined>;
   close(): Promise<void>;
   on(event: "error", listener: (error: Error) => void): unknown;
+}
+
+export interface GenerationQueueJobHandle {
+  remove(): Promise<void>;
 }
 
 export type GenerationQueueClientFactory = (
@@ -46,6 +52,10 @@ export class InlineGenerationQueue implements GenerationQueue {
 
   async enqueueGenerationTask(_job: GenerationQueueJob): Promise<void> {
     return;
+  }
+
+  async removeGenerationTask(_taskId: string): Promise<boolean> {
+    return false;
   }
 
   async close(): Promise<void> {
@@ -78,6 +88,32 @@ export class BullMqGenerationQueue implements GenerationQueue {
     }
   }
 
+  async removeGenerationTask(taskId: string): Promise<boolean> {
+    if (this.closed) {
+      throw new Error("Generation queue is closed");
+    }
+
+    const queue = this.queue ?? this.createQueue();
+    let job: GenerationQueueJobHandle | null | undefined;
+    try {
+      job = await queue.getJob(taskId);
+    } catch (error) {
+      await this.invalidateQueue(queue);
+      throw error;
+    }
+    if (!job) return false;
+    try {
+      await job.remove();
+      return true;
+    } catch (error) {
+      // BullMQ rejects removal after a worker has locked the job. The task is already
+      // canceled transactionally, so the worker will skip it and this client stays healthy.
+      if (isLockedGenerationJobError(error)) throw error;
+      await this.invalidateQueue(queue);
+      throw error;
+    }
+  }
+
   async close(): Promise<void> {
     this.closed = true;
     const queue = this.queue;
@@ -105,6 +141,10 @@ export class BullMqGenerationQueue implements GenerationQueue {
       // Preserve the enqueue failure; the broken client has already been detached.
     }
   }
+}
+
+function isLockedGenerationJobError(error: unknown): boolean {
+  return error instanceof Error && error.message.includes("is locked by another worker");
 }
 
 function createBullMqQueueClient(redisUrl: string, settings: GenerationQueueProducerSettings): GenerationQueueClient {

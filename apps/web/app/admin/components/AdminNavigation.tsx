@@ -3,6 +3,7 @@ import {
   FileText,
   Image,
   LayoutDashboard,
+  Megaphone,
   Settings,
   ShieldCheck,
   ShoppingCart,
@@ -18,6 +19,7 @@ export const adminSections = [
   { id: "orders", label: "订单", description: "查询订单，处理对账与退款", icon: ShoppingCart },
   { id: "plans", label: "套餐", description: "维护套餐价格、积分与上架状态", icon: CreditCard },
   { id: "models", label: "模型与线路", description: "管理生图模型与临时 API 线路", icon: Settings },
+  { id: "announcement", label: "网站公告", description: "编辑访客进入网站时展示的公告", icon: Megaphone },
   { id: "moderation", label: "安全审核", description: "复核安全事件与用户申诉", icon: ShieldCheck },
   { id: "audit", label: "审计", description: "按操作人、动作和对象追踪记录", icon: FileText }
 ] as const;

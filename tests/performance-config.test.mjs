@@ -107,6 +107,9 @@ test("bullmq producer discards a failed client and recreates it for recovery", a
           throw new Error("redis unavailable");
         }
       },
+      async getJob() {
+        return null;
+      },
       async close() {
         this.closed = true;
         if (clientIndex === 0) {
@@ -149,6 +152,82 @@ test("bullmq producer discards a failed client and recreates it for recovery", a
   await assert.rejects(queue.enqueueGenerationTask(job), /Generation queue is closed/);
 });
 
+test("bullmq producer removes a queued task by job id", async () => {
+  const { BullMqGenerationQueue } = await import("../packages/queue/dist/index.js");
+  const lookups = [];
+  const removed = [];
+  let availableJob = {
+    async remove() {
+      removed.push("task-cancel");
+    }
+  };
+  const queue = new BullMqGenerationQueue(
+    "redis://queue.test:6379",
+    { commandTimeoutMs: 250, maxRetriesPerRequest: 1 },
+    () => ({
+      async add() {},
+      async getJob(jobId) {
+        lookups.push(jobId);
+        return availableJob;
+      },
+      async close() {},
+      on() {
+        return this;
+      }
+    })
+  );
+
+  assert.equal(await queue.removeGenerationTask("task-cancel"), true);
+  availableJob = undefined;
+  assert.equal(await queue.removeGenerationTask("task-missing"), false);
+  assert.deepEqual(lookups, ["task-cancel", "task-missing"]);
+  assert.deepEqual(removed, ["task-cancel"]);
+  await queue.close();
+});
+
+test("bullmq producer keeps a locked job client and recreates a failed removal client", async () => {
+  const { BullMqGenerationQueue } = await import("../packages/queue/dist/index.js");
+  const clients = [];
+  const queue = new BullMqGenerationQueue(
+    "redis://queue.test:6379",
+    { commandTimeoutMs: 250, maxRetriesPerRequest: 1 },
+    () => {
+      const index = clients.length;
+      const client = {
+        closed: false,
+        async add() {},
+        async getJob() {
+          return {
+            async remove() {
+              if (index === 0 && clients[0].removeCalls++ === 0) {
+                throw new Error("Job task-locked could not be removed because it is locked by another worker");
+              }
+              if (index === 0) throw new Error("redis unavailable");
+            }
+          };
+        },
+        removeCalls: 0,
+        async close() {
+          this.closed = true;
+        },
+        on() {
+          return this;
+        }
+      };
+      clients.push(client);
+      return client;
+    }
+  );
+
+  await assert.rejects(queue.removeGenerationTask("task-locked"), /locked by another worker/);
+  assert.equal(clients[0].closed, false);
+  await assert.rejects(queue.removeGenerationTask("task-redis-error"), /redis unavailable/);
+  assert.equal(clients[0].closed, true);
+  assert.equal(await queue.removeGenerationTask("task-recovered"), true);
+  assert.equal(clients.length, 2);
+  await queue.close();
+});
+
 test("concurrent failures from an old bullmq client do not close its replacement", async () => {
   const { BullMqGenerationQueue } = await import("../packages/queue/dist/index.js");
   const firstFailure = deferred();
@@ -172,6 +251,9 @@ test("concurrent failures from an old bullmq client do not close its replacement
           if (clientIndex === 0) {
             await (this.addCalls === 1 ? firstFailure.promise : secondFailure.promise);
           }
+        },
+        async getJob() {
+          return null;
         },
         async close() {
           this.closeCalls += 1;

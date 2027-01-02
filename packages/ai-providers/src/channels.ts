@@ -39,8 +39,7 @@ export function withManagedImageChannelScope<T>(names: string[], action: () => T
 }
 
 /**
- * 读取渠道池。优先 IMAGE_CHANNELS（JSON 数组），未配置时回落到单渠道的
- * OPENAI_API_KEY / OPENAI_BASE_URL，保证既有部署零改动升级。
+ * 优先读取 IMAGE_CHANNELS，单渠道需要同时提供 OPENAI_API_KEY 和 OPENAI_BASE_URL。
  */
 export function resolveImageChannels(
   env: Partial<Record<string, string | undefined>> = process.env
@@ -68,6 +67,9 @@ export function resolveAllImageChannels(
 
 /** 更新由管理后台保存的运行时线路；凭据保留在服务端内存和持久层，不进入模型快照。 */
 export function setManagedImageChannels(channels: ImageChannelConfig[]): void {
+  for (const channel of channels) {
+    if (channel.enabled) assertRelayHost(new URL(channel.baseUrl));
+  }
   managedImageChannels = structuredClone(channels).map((channel) => ({
     ...channel,
     managedSource: channel.expiresAt === undefined ? "persistent" : "temporary"
@@ -77,6 +79,7 @@ export function setManagedImageChannels(channels: ImageChannelConfig[]): void {
 /** 校验管理后台的上游地址不会指向本机或私有网络。 */
 export async function assertSafeImageChannelBaseUrl(value: string): Promise<void> {
   const url = new URL(value);
+  assertRelayHost(url);
   const hostname = normalizeHostname(url.hostname);
   const allowLocalhost = process.env.NODE_ENV !== "production";
   if (isLocalHostname(hostname)) {
@@ -193,6 +196,7 @@ function legacySingleChannel(env: Partial<Record<string, string | undefined>>): 
   if (!apiKey) {
     return [];
   }
+  if (!env.OPENAI_BASE_URL?.trim()) throw new Error("OPENAI_BASE_URL is required for the image relay");
   return [
     {
       name: "default",
@@ -232,14 +236,22 @@ function mergeManagedChannels(
   return [...environmentChannels, ...visibleChannels];
 }
 
+export function assertRelayHost(url: URL): void {
+  if (/(^|\.)openai\.com\.*$/i.test(url.hostname)) {
+    throw new Error("Image channels must use a relay URL");
+  }
+}
+
 function normalizeBaseUrl(value: string | undefined, index: number, name: string): string {
-  const raw = value?.trim() || "https://api.openai.com/v1";
+  const raw = value?.trim();
+  if (!raw) throw new Error(`IMAGE_CHANNELS[${index}] (${name}): baseUrl is required for the image relay`);
   let url: URL;
   try {
     url = new URL(raw);
   } catch {
     throw new Error(`IMAGE_CHANNELS[${index}] (${name}): baseUrl is not a valid URL`);
   }
+  assertRelayHost(url);
   if (url.username || url.password || url.search || url.hash) {
     throw new Error(
       `IMAGE_CHANNELS[${index}] (${name}): baseUrl must not contain credentials, a query string, or a fragment`
