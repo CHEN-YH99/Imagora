@@ -12,7 +12,7 @@ const fullSizeImageUrl = `data:image/svg+xml,${encodeURIComponent(
 const captchaSvg =
   '<svg xmlns="http://www.w3.org/2000/svg" width="180" height="130"><rect width="180" height="130" fill="#f8fafc"/><rect x="66" y="42" width="48" height="48" rx="8" fill="#10b981"/></svg>';
 
-type GenerationOutcome = "success" | "failed" | "recoverAfterPollingError" | "historyCompletesAfterNavigation";
+type GenerationOutcome = "success" | "failed" | "historyCompletesAfterNavigation";
 
 type MockOptions = {
   generationOutcome?: GenerationOutcome;
@@ -1602,17 +1602,33 @@ test("生成任务覆盖创建、轮询、成功和失败状态", async ({ page 
 
 test("生成任务轮询短暂失败后无需刷新也会继续显示结果", async ({ page }) => {
   const completion = deferred();
-  const state = await setupApiMocks(page, {
-    generationOutcome: "recoverAfterPollingError",
-    completionGate: completion.promise
+  const state = await setupApiMocks(page);
+  let taskPolls = 0;
+  await page.route("**/api/generation/tasks/task-e2e", async (route) => {
+    taskPolls += 1;
+    if (taskPolls === 1) {
+      await fulfillError(route, "Temporary task polling failure", 503);
+      return;
+    }
+    await completion.promise;
+    const createdTask = state.tasks.find((task) => task.id === "task-e2e")!;
+    await fulfillData(route, {
+      task: { ...createdTask, status: "SUCCEEDED", completedAt: now, updatedAt: now },
+      images: [createGeneratedImage("image-e2e", "task-e2e")]
+    });
   });
 
   await page.goto("/generate");
   await page.getByRole("textbox", { name: "图片描述", exact: true }).fill("电影感茶杯广告图，薄荷色轮廓光");
+  const taskResponse = page.waitForResponse((response) => {
+    const request = response.request();
+    return request.method() === "POST" && new URL(request.url()).pathname === "/api/generation/tasks";
+  });
   await page.getByRole("button", { name: "发送生成" }).first().click();
+  await taskResponse;
+  await expect.poll(() => taskPolls).toBeGreaterThanOrEqual(2);
   await expect(page.getByRole("status", { name: "第 1 张图片正在生成" })).toBeVisible();
 
-  await expect.poll(() => state.generationTaskPolls).toBeGreaterThanOrEqual(2);
   completion.resolve();
   await expect(page.locator(".chat-image-card img")).toHaveCount(1, { timeout: 10_000 });
   await expect(page.locator(".chat-image-card img").first()).toBeVisible();
@@ -3436,14 +3452,6 @@ async function setupApiMocks(page: Pick<Page, "route">, options: MockOptions = {
     if (method === "GET" && /^\/api\/generation\/tasks\/[^/]+$/.test(path)) {
       state.generationTaskPolls += 1;
       const taskId = path.split("/").at(-1) ?? "task-e2e";
-      if (
-        taskId === "task-e2e" &&
-        generationOutcome === "recoverAfterPollingError" &&
-        state.generationTaskPolls === 1
-      ) {
-        await fulfillError(route, "Temporary task polling failure", 503);
-        return;
-      }
       if (taskId === "task-failed" || generationOutcome === "failed") {
         const failed = {
           ...createTask(taskId, "触发失败场景的广告图", state.generationTaskPolls > 1 ? "FAILED" : "RUNNING"),
