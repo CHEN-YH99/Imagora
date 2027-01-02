@@ -1,6 +1,7 @@
 import { PaymentAvailability } from "../components/PaymentAvailability";
 import type { Metadata, Viewport } from "next";
 import { ImageChannelLifecycle } from "../components/ImageChannelLifecycle";
+import { GenerationReminderCenter } from "../components/GenerationReminderCenter";
 import "./globals.css";
 
 export const metadata: Metadata = {
@@ -23,6 +24,7 @@ export default function RootLayout({
     <html lang="zh-CN" data-scroll-behavior="smooth">
       <body>
         <ImageChannelLifecycle />
+        <GenerationReminderCenter />
         <PaymentAvailability>{children}</PaymentAvailability>
       </body>
     </html>

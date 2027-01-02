@@ -13,6 +13,7 @@ import {
   type Task
 } from "../../lib/api";
 import { consumeGenerationDraft, saveGenerationDraft } from "../../lib/generateDrafts";
+import { trackGenerationTask } from "../../lib/generationReminders";
 import { useImageModelCatalog } from "../generate/hooks/useImageModelCatalog";
 import {
   buildReferenceImageLabels,
@@ -313,6 +314,7 @@ export function useChatComposer(
         method: "POST",
         body: { ...body, clientRequestId }
       });
+      trackGenerationTask(result.task);
       saveChatDraft(pendingKey, "");
       if (!source) saveChatDraft(draftKey, "");
       if (!mounted.current) return false;

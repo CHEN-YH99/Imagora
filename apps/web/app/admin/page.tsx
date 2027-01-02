@@ -3,7 +3,7 @@
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { Suspense, useEffect, useMemo, useRef, useState } from "react";
 import { RefreshCw } from "lucide-react";
-import { AppFrame, ConfirmDialog, InlineNotice, Panel, ToastContainer } from "../../components/AppFrame";
+import { AppFrame, ConfirmDialog, InlineNotice, Panel } from "../../components/AppFrame";
 import { workspaceButton } from "../../components/WorkspacePage";
 import { toast } from "sonner";
 import {
@@ -1358,8 +1358,6 @@ function AdminWorkspace() {
         onClose={() => setSelectedDetail(null)}
         onRequestRefund={requestOrderRefund}
       />
-
-      <ToastContainer />
     </AppFrame>
   );
 }
