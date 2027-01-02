@@ -445,7 +445,7 @@ export function ConfirmDialog({
         <h2 className="text-lg font-semibold text-white" id={titleId}>
           {title}
         </h2>
-        <p className="mt-2 text-sm leading-6 text-white/66" id={descriptionId}>
+        <p className="mt-2 break-words text-sm leading-6 text-white/66" id={descriptionId}>
           {description}
         </p>
         {children ? <div className="mt-4">{children}</div> : null}

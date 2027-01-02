@@ -309,6 +309,7 @@ export const adjustCreditSchema = z.object({
     .int()
     .refine((value) => value !== 0, { message: "amount 不能为 0" })
     .refine((value) => Math.abs(value) <= 100000, { message: "单次调整不能超过 100000 积分" }),
+  expectedBalance: z.number().int().optional(),
   reason: z.string().min(3).max(240),
   confirm: z.boolean().optional(),
   // 幂等键由客户端在发起操作时生成一次，防止重复提交/网络重试把同一笔调整叠加执行

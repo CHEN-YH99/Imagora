@@ -2740,10 +2740,13 @@ test("用户表格在窄屏上可以筛选和操作长邮箱账号", async ({ pa
   const toggle = table.getByRole("button", { name: /^(管理|收起)$/ });
   const measureWidths = () =>
     table.evaluate((node) => ({ table: node.clientWidth, userColumn: node.querySelector("th")!.clientWidth }));
-  for (const width of [1440, 1024, 768, 375]) {
+  for (const width of [1440, 1024, 768, 375, 320]) {
     await page.setViewportSize({ width, height: 850 });
     if ((await toggle.getAttribute("aria-expanded")) === "true") await toggle.click();
     const widthsBeforeExpand = await measureWidths();
+    await table.getByRole("button", { name: "修改余额" }).click();
+    await expect(table.getByLabel("新余额")).toBeFocused();
+    await expect.poll(measureWidths).toEqual(widthsBeforeExpand);
     await toggle.click();
     await expect(table.getByRole("button", { name: "调整积分" })).toBeVisible();
     await expect.poll(measureWidths).toEqual(widthsBeforeExpand);
@@ -2752,6 +2755,13 @@ test("用户表格在窄屏上可以筛选和操作长邮箱账号", async ({ pa
       .poll(() => table.evaluate((node) => node.parentElement!.scrollWidth <= node.parentElement!.clientWidth))
       .toBe(true);
   }
+  await table.getByRole("button", { name: "修改余额" }).click();
+  await table.getByLabel("新余额").fill("200");
+  await table.getByRole("button", { name: "下一步" }).click();
+  const review = page.getByRole("dialog");
+  await expect(review).toContainText(user.email);
+  expect(await review.evaluate((node) => node.scrollWidth <= node.clientWidth)).toBe(true);
+  await review.getByRole("button", { name: "取消" }).click();
   await page.getByLabel("用户排序").selectOption("balance:asc");
   await expect(table.getByRole("button", { name: "管理", exact: true })).toBeVisible();
   await table.getByRole("button", { name: "详情" }).click();

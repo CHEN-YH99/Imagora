@@ -38,6 +38,30 @@ test("api and worker reject production demo seeding before connecting to storage
   }
 });
 
+test("api and worker only require safety endpoints for explicit http mode in production", async (t) => {
+  for (const entry of ["apps/api/dist/main.js", "apps/worker/dist/main.js"]) {
+    for (const [provider, expected] of [
+      ["local", /IMAGORA_SEED_DEMO_DATA must be disabled/],
+      ["http", /SAFETY_TEXT_ENDPOINT is required/],
+      ["", /SAFETY_PROVIDER is required/],
+      ["off", /SAFETY_PROVIDER must be http or local/]
+    ]) {
+      await t.test(entry + " " + JSON.stringify(provider), async () => {
+        // 让通过全部生产配置校验的进程在连接数据库前停下来。
+        const env = productionApiEnv({
+          SAFETY_PROVIDER: provider,
+          SAFETY_TEXT_ENDPOINT: "",
+          SAFETY_IMAGE_ENDPOINT: "",
+          IMAGORA_SEED_DEMO_DATA: "true"
+        });
+        const result = await runProcess(process.execPath, [entry], env);
+        assert.notEqual(result.code, 0);
+        assert.match(result.stderr, expected);
+      });
+    }
+  }
+});
+
 test("api rejects bearer session auth in production config", async () => {
   const env = productionApiEnv({ ALLOW_BEARER_SESSION_AUTH: "true" });
 
@@ -415,6 +439,128 @@ test("generation creation remains durable and idempotent when redis enqueue is u
     api.kill();
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test("queued generation cancellation refunds once, hides foreign tasks and rejects running tasks", async (t) => {
+  const fixture = await createRetryFixture(t);
+  const other = await register(fixture.baseUrl, fixture.storePath, {
+    email: `cancel-other-${randomUUID()}@imagora.local`,
+    password: "CancelOther123!"
+  });
+  const startingCredits = (await get(fixture.baseUrl, "/api/users/me/credits", fixture.session)).data.account.balance;
+  const created = await post(
+    fixture.baseUrl,
+    "/api/generation/tasks",
+    {
+      clientRequestId: randomUUID(),
+      prompt: "Queued cancellation test image",
+      style: "realistic",
+      aspectRatio: "1:1",
+      quantity: 1,
+      quality: "draft"
+    },
+    fixture.session
+  );
+  const taskId = created.data.task.id;
+  const cancelPath = `/api/generation/tasks/${taskId}/cancel`;
+
+  const foreign = await postRaw(fixture.baseUrl, cancelPath, {}, other.session);
+  assert.equal(foreign.status, 404);
+  assert.equal(foreign.payload.error.code, "NOT_FOUND");
+
+  const canceled = await postRaw(fixture.baseUrl, cancelPath, {}, fixture.session);
+  assert.equal(canceled.status, 200, JSON.stringify(canceled.payload));
+  assert.equal(canceled.payload.data.task.status, "CANCELED");
+  assert.equal(canceled.payload.data.task.failureCode, "USER_CANCELED");
+  assert.equal(canceled.payload.data.task.refundedCredits, created.data.task.creditCost);
+  assert.equal(canceled.payload.data.balanceAfter, startingCredits);
+
+  const repeated = await postRaw(fixture.baseUrl, cancelPath, {}, fixture.session);
+  assert.equal(repeated.status, 200, JSON.stringify(repeated.payload));
+  assert.equal(repeated.payload.data.task.refundedCredits, created.data.task.creditCost);
+  const canceledStore = await readStore(fixture.storePath);
+  assert.equal(
+    canceledStore.creditLedgerEntries.filter(
+      (entry) =>
+        entry.sourceId === taskId && entry.type === "REFUND" && entry.idempotencyKey === `task-refund:${taskId}`
+    ).length,
+    1
+  );
+
+  const running = await post(
+    fixture.baseUrl,
+    "/api/generation/tasks",
+    {
+      clientRequestId: randomUUID(),
+      prompt: "Running task must not be canceled",
+      style: "realistic",
+      aspectRatio: "1:1",
+      quantity: 1,
+      quality: "draft"
+    },
+    fixture.session
+  );
+  await updateStoreJson(fixture.storePath, (data) => {
+    const task = data.generationTasks.find((item) => item.id === running.data.task.id);
+    task.status = "RUNNING";
+    task.startedAt = new Date().toISOString();
+  });
+  const runningCancel = await postRaw(
+    fixture.baseUrl,
+    `/api/generation/tasks/${running.data.task.id}/cancel`,
+    {},
+    fixture.session
+  );
+  assert.equal(runningCancel.status, 409);
+  assert.equal(runningCancel.payload.error.code, "TASK_NOT_CANCELABLE");
+  const finalStore = await readStore(fixture.storePath);
+  assert.equal(finalStore.generationTasks.find((item) => item.id === running.data.task.id).status, "RUNNING");
+  assert.equal(
+    finalStore.creditLedgerEntries.filter((entry) => entry.sourceId === running.data.task.id && entry.type === "REFUND")
+      .length,
+    0
+  );
+});
+
+test("queued generation cancellation succeeds when redis cannot remove the job", async (t) => {
+  const redisPort = await reserveUnusedPort();
+  const fixture = await createRetryFixture(t, {
+    QUEUE_PROVIDER: "bullmq",
+    REDIS_URL: `redis://127.0.0.1:${redisPort}`,
+    GENERATION_QUEUE_COMMAND_TIMEOUT_MS: "100",
+    GENERATION_ENQUEUE_RECONCILE_INTERVAL_MS: "60000"
+  });
+  const startingCredits = (await get(fixture.baseUrl, "/api/users/me/credits", fixture.session)).data.account.balance;
+  const created = await post(
+    fixture.baseUrl,
+    "/api/generation/tasks",
+    {
+      clientRequestId: randomUUID(),
+      prompt: "Cancel while redis is unavailable",
+      style: "realistic",
+      aspectRatio: "1:1",
+      quantity: 1,
+      quality: "draft"
+    },
+    fixture.session
+  );
+
+  const canceled = await postRaw(
+    fixture.baseUrl,
+    `/api/generation/tasks/${created.data.task.id}/cancel`,
+    {},
+    fixture.session
+  );
+  assert.equal(canceled.status, 200, JSON.stringify(canceled.payload));
+  assert.equal(canceled.payload.data.task.status, "CANCELED");
+  assert.equal(canceled.payload.data.balanceAfter, startingCredits);
+  const stored = await readStore(fixture.storePath);
+  assert.equal(stored.generationTasks.find((task) => task.id === created.data.task.id).status, "CANCELED");
+  assert.equal(
+    stored.creditLedgerEntries.filter((entry) => entry.sourceId === created.data.task.id && entry.type === "REFUND")
+      .length,
+    1
+  );
 });
 
 test("generation retries are idempotent across API instances and recover from unavailable enqueue", async (t) => {
@@ -1984,6 +2130,22 @@ test("api and worker complete generation and enforce admin safety rules", async 
     });
     assert.equal(promotedAdminAccess.status, 200);
 
+    for (const target of [admin.data.user, otherUser.data.user]) {
+      const path = `/api/admin/users/${target.id}/credits/adjust`;
+      const expectedBalance = sortedUsers.data.users.find((user) => user.id === target.id).balance;
+      const change = { expectedBalance, amount: 5, reason: "测试管理员余额修改", clientRequestId: crypto.randomUUID() };
+      assert.equal((await postRaw(baseUrl, path, change, demoSession)).status, 403);
+      const adjusted = await post(baseUrl, path, change, adminSession);
+      assert.equal(adjusted.data.account.balance, expectedBalance + 5);
+      const replay = await post(baseUrl, path, change, adminSession);
+      assert.equal(replay.data.account.balance, expectedBalance + 5);
+      const stale = await postRaw(baseUrl, path, { ...change, clientRequestId: crypto.randomUUID() }, adminSession);
+      assert.equal(stale.status, 409);
+      assert.equal(stale.payload.error.code, "CONFLICT");
+      const details = await get(baseUrl, `/api/admin/users/${target.id}`, adminSession);
+      assert.equal(details.data.account.balance, expectedBalance + 5);
+    }
+
     const selfRoleChange = await fetch(`${baseUrl}/api/admin/users/${admin.data.user.id}/role`, {
       method: "PATCH",
       headers: {
@@ -3152,7 +3314,7 @@ for (const storageProvider of ["inline", "filesystem"]) {
   });
 }
 
-test("api and worker complete generation with openai provider flow", async () => {
+test("api and worker complete generation via a relay without contacting external safety in local mode", async () => {
   const dir = await mkdtemp(join(tmpdir(), "imagora-api-openai-"));
   const port = 4700 + Math.floor(Math.random() * 400);
   const storePath = join(dir, "store.json");
@@ -3191,6 +3353,9 @@ test("api and worker complete generation with openai provider flow", async () =>
     ORDER_PENDING_TTL_MINUTES: "30",
     WORKER_POLL_INTERVAL_MS: "300",
     QUEUE_PROVIDER: "inline",
+    SAFETY_PROVIDER: "local",
+    SAFETY_TEXT_ENDPOINT: `http://127.0.0.1:${openAiServer.port}/moderate/text`,
+    SAFETY_IMAGE_ENDPOINT: `http://127.0.0.1:${openAiServer.port}/moderate/image`,
     IMAGE_PROVIDER_DEFAULT: "openai",
     IMAGE_MODEL_DEFAULT: "openai:gpt-image-2",
     OPENAI_API_KEY: "sk-test",
@@ -3215,7 +3380,7 @@ test("api and worker complete generation with openai provider flow", async () =>
       "/api/generation/tasks",
       {
         clientRequestId,
-        prompt: "A realistic product showcase on a white studio background",
+        prompt: "奥斯卡奖ask放假",
         style: "product_photography",
         aspectRatio: "1:1",
         quantity: 2,
@@ -3253,7 +3418,7 @@ test("api and worker complete generation with openai provider flow", async () =>
       assert.equal(body.output_format, "png");
       assert.equal(body.size, "1024x1024");
       assert.equal(body.quality, "medium");
-      assert.match(body.prompt, /A realistic product showcase/);
+      assert.match(body.prompt, /奥斯卡奖ask放假/);
       assert.match(body.prompt, /Style: product photography/);
       assert.match(body.prompt, /Aspect ratio: 1:1/);
     }
@@ -3991,6 +4156,7 @@ function productionApiEnv(overrides = {}) {
     DATABASE_URL: "postgresql://imagora:imagora@db.example:5432/imagora",
     REDIS_URL: "redis://redis.example:6379",
     OPENAI_API_KEY: "sk-test",
+    OPENAI_BASE_URL: "https://relay.example/v1",
     IMAGE_CHANNEL_CONFIG_KEY: "production-test-key-with-32-characters",
     S3_ENDPOINT: "https://s3.example",
     S3_BUCKET: "imagora",

@@ -1,4 +1,5 @@
 import { assertSafeImageChannelBaseUrl, parseImageChannels, resolveAllImageChannels } from "@imagora/ai-providers";
+import { siteAnnouncementStore } from "@imagora/database";
 import {
   imageChannelConfigStore,
   imageModelDiscovery,
@@ -111,6 +112,17 @@ const persistentImageChannelPatchSchema = z
 
 const persistentImageChannelParamSchema = z.object({ channelName: persistentImageChannelNameSchema }).strict();
 
+const siteAnnouncementSchema = z
+  .object({
+    enabled: z.boolean(),
+    title: z.string().trim().max(120),
+    content: z.string().trim().max(10_000)
+  })
+  .strict()
+  .refine((value) => !value.enabled || (value.title.length > 0 && value.content.length > 0), {
+    message: "启用公告时，标题和内容均不能为空。"
+  });
+
 function safeAdminGenerationTask(task: GenerationTask): GenerationTask {
   const { failureCode, failureMessage } = publicGenerationTask(task);
   return { ...task, failureCode, failureMessage };
@@ -123,6 +135,7 @@ function safeAdminGenerationIncident(incident: OperationalIncident): Operational
 }
 
 export function registerAdminRoutes(app: ApiRouteApp, context: ApiRouteContext): void {
+  const announcementStore = context.siteAnnouncementStore ?? siteAnnouncementStore;
   const {
     AppError,
     adjustCreditSchema,
@@ -315,6 +328,33 @@ export function registerAdminRoutes(app: ApiRouteApp, context: ApiRouteContext):
     }
     throw error;
   }
+
+  app.get("/api/admin/site-announcement", async (request, reply) => {
+    await requireAdminSession(request);
+    reply.header("Cache-Control", "no-store");
+    return envelope(request, { announcement: await announcementStore.read() });
+  });
+
+  app.patch("/api/admin/site-announcement", async (request) => {
+    const { user: admin } = await requireAdminSession(request);
+    const input = siteAnnouncementSchema.parse(request.body);
+    const before = await announcementStore.read();
+    const announcement = await announcementStore.update(input);
+    await store.update((data) => {
+      audit(
+        data,
+        admin.id,
+        "site-announcement.update",
+        "SITE_ANNOUNCEMENT",
+        "site",
+        null,
+        { enabled: before.enabled, title: before.title, contentLength: before.content.length },
+        { enabled: announcement.enabled, title: announcement.title, contentLength: announcement.content.length },
+        request
+      );
+    });
+    return envelope(request, { announcement });
+  });
 
   app.get("/api/admin/generation/models", async (request, reply) => {
     const { user } = await requireAdminSession(request);
@@ -873,7 +913,8 @@ export function registerAdminRoutes(app: ApiRouteApp, context: ApiRouteContext):
         input.amount,
         admin.id,
         `admin-adjust:${input.clientRequestId}`,
-        input.reason
+        input.reason,
+        input.expectedBalance
       );
       if (applied) {
         audit(

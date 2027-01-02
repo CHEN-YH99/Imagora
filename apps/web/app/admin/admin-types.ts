@@ -85,7 +85,14 @@ export type ConfirmState =
   | { kind: "reconcile" }
   | { kind: "user-status"; userId: string; userEmail: string; nextStatus: User["status"] }
   | { kind: "user-role"; userId: string; userEmail: string; nextRole: User["role"] }
-  | { kind: "credit-adjust"; userId: string; userEmail: string; amount: number; clientRequestId: string }
+  | {
+      kind: "credit-adjust";
+      userId: string;
+      userEmail: string;
+      expectedBalance: number;
+      amount: number;
+      clientRequestId: string;
+    }
   | {
       kind: "image-visibility";
       imageId: string;
