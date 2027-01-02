@@ -2,7 +2,18 @@
 
 import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
-import { ClipboardPaste, Copy, Download, ExternalLink, Heart, Pencil, RotateCcw, Sparkles, Upload } from "lucide-react";
+import {
+  CircleX,
+  ClipboardPaste,
+  Copy,
+  Download,
+  ExternalLink,
+  Heart,
+  Pencil,
+  RotateCcw,
+  Sparkles,
+  Upload
+} from "lucide-react";
 import { toast } from "sonner";
 import {
   apiFetch,
@@ -30,6 +41,7 @@ export function GenerationTurn({
   onReuse,
   onEditImage,
   onRetry,
+  onCancel,
   onFill,
   onResend,
   onImageChange,
@@ -45,6 +57,7 @@ export function GenerationTurn({
   onReuse: (task: Task) => void;
   onEditImage: (imageId: string, task: Task) => Promise<void>;
   onRetry: (task: Task) => void;
+  onCancel: (task: Task) => Promise<void>;
   onFill: (prompt: string, referenceImageId?: string) => void | Promise<void>;
   onResend: (task: Task, prompt: string) => Promise<boolean>;
   onImageChange: (image: GeneratedImage) => void;
@@ -109,6 +122,23 @@ export function GenerationTurn({
           </span>
         </div>
         <GenerationTaskActivity task={task} images={images} quantity={task.quantity} />
+        {task.status === "PENDING" && (
+          <div className="chat-turn-actions">
+            <button
+              type="button"
+              disabled={Boolean(working)}
+              onClick={() =>
+                void run("cancel", async () => {
+                  await onCancel(task);
+                  toast.success("已取消排队，积分已退回");
+                })
+              }
+            >
+              <CircleX size={14} />
+              {working === "cancel" ? "正在取消…" : "取消排队"}
+            </button>
+          </div>
+        )}
         <div className={`chat-image-grid ${task.quantity === 1 ? "chat-image-single" : ""}`}>
           {images.map((image, index) => (
             <div key={image.id} className="chat-image-card">
